@@ -116,7 +116,7 @@ struct _FpDeviceEgis0575
   Egis0575MFeatureSet *verify_gallery;  /* unpacked enrolled feature frames */
   guint         verify_gallery_n;
   guint8       *embedded_cal;      /* v2 template's calibration block: fallback when the sensor read is broken */
-  gboolean      cal_recovery_adopted; /* adopted embedded cal this action; first structured frame disproves or clears it */
+  gboolean      cal_recovery_adopted; /* reused calibration still awaiting a structured frame */
 
   Egis0575MFeatureSet *enroll_feats;    /* heap: 12 sets exceed the GObject instance limit */
   guint         enroll_stage;
@@ -2043,7 +2043,7 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
       if (has_valid_data)
         {
           /* Adopted-calibration recovery self-check: imaging after the
-           * embedded-block upload must produce structured frames. A uniform
+           * reused calibration upload must produce structured frames. A uniform
            * frame (e.g. the all-0xFF failure observed 2026-09-15) means the
            * adoption failed — discard it and fall back to patient re-reads
            * instead of hanging the action on a dead sensor pipeline. */
@@ -2766,15 +2766,39 @@ cal_status_poll_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data,
 
   if (self->cal_poll_iters++ > EGIS0575_CAL_POLL_MAX_ITERS)
     {
+      int state = fpi_ssm_get_cur_state (transfer->ssm);
+
+      /* If the reset did not complete, don't reuse an unverified block. */
+      if (self->cal_recovery_adopted)
+        {
+          self->cal_recovery_adopted = FALSE;
+          g_clear_pointer (&self->calibration, g_free);
+        }
+
       /* Same bounded patience as broken calibration reads: post-session
        * states can stall the phase polls entirely (observed 2026-09-15/16
        * after rapid session clusters); re-running the chain after a pause
-       * recovers. With a calibration block already in hand (adopted or
-       * cached) SM_CAL_START takes the fast re-arm path. */
+       * can recover. */
       if (self->cal_read_recoveries < EGIS0575_CAL_READ_MAX_RECOVERIES)
         {
           self->cal_read_recoveries++;
           self->cal_poll_iters = 0;
+
+          /* The template already contains the sensor's calibration. If
+           * acquiring a fresh block keeps stalling, try resetting and
+           * uploading the saved block once, then validate the warmup frame. */
+          if (self->cal_read_recoveries == 2 &&
+              (state == SM_CAL_POLL_2_RESP || state == SM_CAL_POLL_4_RESP) &&
+              !self->calibration && self->embedded_cal)
+            {
+              fp_warn ("Calibration status poll stalled; trying the template's calibration after reset");
+              self->calibration = g_memdup2 (self->embedded_cal, EGIS0575_IMGSIZE);
+              self->cal_recovery_adopted = TRUE;
+              fpi_ssm_jump_to_state_delayed (transfer->ssm, SM_PRE_RESET,
+                                             EGIS0575_CAL_REREAD_DELAY_MS);
+              return;
+            }
+
           fp_warn ("Calibration status poll did not converge; retrying chain (%u/%d)",
                    self->cal_read_recoveries, EGIS0575_CAL_READ_MAX_RECOVERIES);
           fpi_ssm_jump_to_state_delayed (transfer->ssm, SM_CAL_START,
@@ -3040,10 +3064,13 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
         }
       else if (self->calibration)
         {
-          /* Cal block already cached this session: re-arm the sensor by
-           * re-uploading it (POST_RESET -> 73 14 ec -> write -> ack). */
-          fp_dbg ("Calibration cached; re-arming sensor");
-          fpi_ssm_jump_to_state (ssm, SM_POST_RESET);
+          /* A fresh action can reopen an idle sensor that accepts the cached
+           * block without producing images. Reset before uploading it, as
+           * on the full calibration path, and validate the first frame. */
+          fp_dbg ("Calibration cached; resetting sensor before re-upload");
+          self->cal_poll_iters = 0;
+          self->cal_recovery_adopted = TRUE;
+          fpi_ssm_jump_to_state (ssm, SM_PRE_RESET);
         }
       else
         {
@@ -3407,6 +3434,12 @@ loop_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
   self->running = FALSE;
   self->capture_ssm = NULL;
   self->cancel_watchdog_armed = FALSE;
+  if (self->cal_recovery_adopted)
+    {
+      self->cal_recovery_adopted = FALSE;
+      g_clear_pointer (&self->calibration, g_free);
+    }
+
   /* A watchdog source left pending (re-armed just before wind-down) must not
    * fire into a later action. */
   g_clear_pointer (&self->cancel_watchdog_source, g_source_destroy);
@@ -3691,7 +3724,7 @@ close_poll_cb (FpDevice *dev, gpointer user_data)
  * killed, test harness) cannot leak the ~110 KB enroll gallery et al.
  * The calibration block is deliberately NOT dropped here: it survives close
  * as a host-side cache (Windows behaves the same way, protocol.md §4C) —
- * SM_CAL_START re-uploads it instead of re-running the read-out chain.
+ * SM_CAL_START resets the sensor and re-uploads it instead of re-reading it.
  * It is dropped by the sensor-health watchdog, the broken-block check,
  * and dispose. The verify-feedback cache likewise survives close (it only
  * pays off across actions within the fprintd process) and is dropped by

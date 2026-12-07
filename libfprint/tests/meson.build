@@ -322,6 +322,10 @@ if 'virtual_image' in drivers
     ]
 endif
 
+if 'egis0575' in drivers
+    unit_tests += ['egis0575', 'egis0575-matcher', 'egis0575-engine', 'egis0575-quality']
+endif
+
 unit_tests_deps = { 'fpi-assembling' : [cairo_dep] }
 
 foreach test_name: unit_tests
@@ -350,11 +354,41 @@ foreach test_name: unit_tests
     endif
 
     basename = 'test-' + test_name
+    test_sources = [basename + '.c']
+    if test_name in ['egis0575', 'egis0575-matcher']
+        test_sources += files('../libfprint/drivers/egis0575-matcher.c')
+    endif
+    if test_name in ['egis0575-engine', 'egis0575-quality', 'egis0575']
+        test_sources += files('../libfprint/drivers/egis0575-engine.c')
+    endif
+    if test_name in ['egis0575-quality', 'egis0575']
+        test_sources += files('../libfprint/drivers/egis0575-quality.c')
+    endif
+    test_deps = [libfprint_private_dep] + extra_deps
+    test_link_whole = [test_utils]
+    if test_name == 'egis0575-matcher'
+        # Pure synthetic scorer tests need only GLib and the actual matcher.
+        test_deps = [glib_dep, mathlib_dep]
+        test_link_whole = []
+    endif
+    if test_name in ['egis0575-engine', 'egis0575-quality']
+        # Pure synthetic extraction tests: GLib for the harness, maths for the
+        # frame generator.
+        test_deps = [glib_dep, mathlib_dep]
+        test_link_whole = []
+    endif
+    test_link_args = []
+    if test_name in ['egis0575-engine', 'egis0575-quality']
+        # Only direct allocations in the engine/classifier are fault-injected;
+        # GLib's own allocations in the test harness are not wrapped.
+        test_link_args = ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc']
+    endif
     test_exe = executable(basename,
-        sources: basename + '.c',
-        dependencies: [ libfprint_private_dep ] + extra_deps,
+        sources: test_sources,
+        dependencies: test_deps,
         c_args: common_cflags,
-        link_whole: test_utils,
+        link_args: test_link_args,
+        link_whole: test_link_whole,
         install: installed_tests,
         install_dir: installed_tests_execdir,
     )

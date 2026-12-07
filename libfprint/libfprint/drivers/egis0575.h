@@ -123,7 +123,8 @@ static const Packet EGIS0575_POST_INIT_PACKETS[] = {
  * 5356-byte payload — sending it bare (as the Animeshz PRE_INIT table does)
  * wedges the transport on the second attempt.
  *
- * Flow: PHASE_1 -> poll 60 2d until resp[5]==0x05 -> PHASE_3 ->
+ * Flow: PRE_RESET -> poll 60 00 until resp[5]!=0x00 ->
+ *       PHASE_1 -> poll 60 2d until resp[5]==0x05 -> PHASE_3 ->
  *       poll 60 35 until resp[5]==0x00 -> PHASE_5 -> 72 14 ec (read cal) ->
  *       PRE_RESET -> poll 60 00 until resp[5]!=0x00 -> POST_RESET ->
  *       73 14 ec + write 5356 bytes + ack -> POST_CALIBRATION polling.

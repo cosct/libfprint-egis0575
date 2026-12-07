@@ -15,9 +15,13 @@ NBISLIB := ../libfprint/builddir/libfprint/libnbis.a
 GLIBCF  := $(shell pkg-config --cflags glib-2.0)
 GLIBLD  := $(shell pkg-config --libs glib-2.0)
 
-.PHONY: all clean
+.PHONY: all clean check
 
 all: egis0575-matcher-test egis0575-feedback-eval
+
+# Synthetic-only: the evaluator refuses --self-test with --storage/datasets.
+check: egis0575-feedback-eval
+	./egis0575-feedback-eval --self-test
 
 egis0575-matcher-test: egis0575-matcher-test.c \
                        $(DRV)/egis0575-matcher.c $(DRV)/egis0575-matcher.h

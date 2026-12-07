@@ -94,9 +94,9 @@ flat_field (const uint8_t *img, int w, int h, double *out)
    * the window is clamped and the divisor is the clamped count. This is
    * deliberately NOT the Python reference's np.pad(mode="edge") + fixed
    * 225 divisor (which replicates border pixels instead); the C behaviour
-   * is the one the shipped thresholds were validated with, and the known
-   * C/Python border difference is tracked in the research repo docs
-   * (docs/comparison.md §6). */
+   * was used for the historical threshold calibration, not validation of
+   * the current correspondence policy. The known C/Python border difference
+   * is tracked in the research repo docs (docs/comparison.md §6). */
   for (int y = 0; y < h; y++)
     {
       int y0 = y - 7, y1 = y + 8;
@@ -413,11 +413,28 @@ egis0575_m_score_ex (const Egis0575MFeatureSet *probe,
 
   if (votes_out)
     *votes_out = 0;
-  if (n1 < EGIS0575_M_MIN_MATCHED || n2 < EGIS0575_M_MIN_MATCHED)
+  /* Conservative input policy, shared by strict and relaxed scoring.
+   * Validate counts before indexing either fixed-capacity feature array. */
+  if (n1 < EGIS0575_M_MIN_FEATURES || n1 > EGIS0575_M_MAX_FEATURES ||
+      n2 < EGIS0575_M_MIN_FEATURES || n2 > EGIS0575_M_MAX_FEATURES)
     return 0;
+  for (int i = 0; i < n1; i++)
+    if (probe->f[i].orient >= EGIS0575_M_N_ORIENT)
+      return 0;
+  for (int j = 0; j < n2; j++)
+    if (gallery->f[j].orient >= EGIS0575_M_N_ORIENT)
+      return 0;
 
   int best_h[EGIS0575_M_MAX_FEATURES], best_j[EGIS0575_M_MAX_FEATURES];
+  int best_tied[EGIS0575_M_MAX_FEATURES] = { 0 };
+  int reverse_h[EGIS0575_M_MAX_FEATURES], reverse_i[EGIS0575_M_MAX_FEATURES];
+  int reverse_tied[EGIS0575_M_MAX_FEATURES] = { 0 };
 
+  for (int j = 0; j < n2; j++)
+    {
+      reverse_h[j] = 512;
+      reverse_i[j] = -1;
+    }
   for (int i = 0; i < n1; i++)
     {
       best_h[i] = 512;
@@ -429,23 +446,49 @@ egis0575_m_score_ex (const Egis0575MFeatureSet *probe,
             {
               best_h[i] = hh;
               best_j[i] = j;
+              best_tied[i] = 0;
             }
+          else if (hh == best_h[i])
+            best_tied[i] = 1;
+
+          if (hh < reverse_h[j])
+            {
+              reverse_h[j] = hh;
+              reverse_i[j] = i;
+              reverse_tied[j] = 0;
+            }
+          else if (hh == reverse_h[j])
+            reverse_tied[j] = 1;
         }
     }
 
-  /* translation cluster: count (qx,qy) buckets, pick most common */
-  int best_cnt = 0, best_qx = 0, best_qy = 0;
+  /* Only plausible, reciprocal, unique nearest neighbours may choose the
+   * translation. Reciprocity guarantees at most one vote per gallery target;
+   * equal nearest distances in either direction are not broken by ordering.
+   * Keep the raw NN arrays intact for the unexplained-feature penalty below. */
+  int candidates[EGIS0575_M_MAX_FEATURES], n_candidates = 0;
   for (int i = 0; i < n1; i++)
     {
-      if (best_j[i] < 0)
+      int j = best_j[i];
+      if (j < 0 || best_h[i] > EGIS0575_M_HAMMING_BUDGET ||
+          best_tied[i] || reverse_tied[j] || reverse_i[j] != i)
         continue;
+      candidates[n_candidates++] = i;
+    }
+  if (n_candidates < EGIS0575_M_MIN_MATCHED)
+    return 0;
+
+  /* translation cluster: count (qx,qy) buckets, pick most common */
+  int best_cnt = 0, best_qx = 0, best_qy = 0;
+  for (int c = 0; c < n_candidates; c++)
+    {
+      int i = candidates[c];
       int qx = floordiv8 (probe->f[i].x - gallery->f[best_j[i]].x);
       int qy = floordiv8 (probe->f[i].y - gallery->f[best_j[i]].y);
       int cnt = 0;
-      for (int k = 0; k < n1; k++)
+      for (int other = 0; other < n_candidates; other++)
         {
-          if (best_j[k] < 0)
-            continue;
+          int k = candidates[other];
           int kx = floordiv8 (probe->f[k].x - gallery->f[best_j[k]].x);
           int ky = floordiv8 (probe->f[k].y - gallery->f[best_j[k]].y);
           if (kx == qx && ky == qy)
@@ -462,14 +505,12 @@ egis0575_m_score_ex (const Egis0575MFeatureSet *probe,
   double cx = best_qx * 8.0 + 4.0, cy = best_qy * 8.0 + 4.0;
   int inl[EGIS0575_M_MAX_FEATURES], n_inl = 0;
 
-  for (int i = 0; i < n1; i++)
+  for (int c = 0; c < n_candidates; c++)
     {
-      if (best_j[i] < 0)
-        continue;
+      int i = candidates[c];
       double dx = (probe->f[i].x - gallery->f[best_j[i]].x) - cx;
       double dy = (probe->f[i].y - gallery->f[best_j[i]].y) - cy;
-      if (best_h[i] <= EGIS0575_M_HAMMING_BUDGET &&
-          fabs (dx) <= pos_tol_px && fabs (dy) <= pos_tol_px)
+      if (fabs (dx) <= pos_tol_px && fabs (dy) <= pos_tol_px)
         inl[n_inl++] = i;
     }
   if (n_inl < EGIS0575_M_MIN_MATCHED)
@@ -512,9 +553,9 @@ egis0575_m_score_ex (const Egis0575MFeatureSet *probe,
   if (good < EGIS0575_M_MIN_MATCHED)
     return 0;
 
-  /* unexplained-feature penalty (second-chance NN); features with no
-   * plausible NN at all (best_j < 0, every distance exactly 512) are
-   * skipped, matching the Python reference's bj<0 drop */
+  /* Preserve the historical unexplained-feature penalty over ALL raw
+   * forward NNs, including pairs excluded as ambiguous or over budget.
+   * As before, skip only best_j < 0 (every distance exactly 512). */
   for (int i = 0; i < n1; i++)
     if (best_j[i] >= 0 && best_h[i] > 256)
       score -= best_h[i] / 2;
@@ -522,4 +563,287 @@ egis0575_m_score_ex (const Egis0575MFeatureSet *probe,
   if (votes_out)
     *votes_out = good;
   return score;
+}
+
+/* ---- numeric diagnostics ------------------------------------------------ */
+
+static const int diag_nn_level[EGIS0575_M_DIAG_NN_LEVELS] = {
+  0, 32, 64, 96, EGIS0575_M_HAMMING_BUDGET, 150, 200, 256
+};
+
+void
+egis0575_m_diag_set (const Egis0575MFeatureSet *set,
+                     Egis0575MSetDiag           *out)
+{
+  out->n = set->n;
+  out->pop_min = 512;
+  out->pop_max = 0;
+  out->pop_mean = 0;
+  out->zero = 0;
+  out->dup = 0;
+
+  for (int i = 0; i < set->n; i++)
+    {
+      int bits = 0;
+
+      for (int b = 0; b < EGIS0575_M_DESC_BYTES; b++)
+        bits += __builtin_popcount ((unsigned int) set->f[i].desc[b]);
+
+      if (bits < out->pop_min)
+        out->pop_min = bits;
+      if (bits > out->pop_max)
+        out->pop_max = bits;
+      out->pop_mean += bits;
+      if (bits == 0)
+        out->zero++;
+      for (int j = 0; j < i; j++)
+        if (hamming512 (set->f[i].desc, set->f[j].desc) == 0)
+          {
+            out->dup++;
+            break;
+          }
+    }
+  if (set->n > 0)
+    out->pop_mean /= set->n;
+}
+
+static void
+diag_translation (const Egis0575MFeatureSet *probe,
+                  const Egis0575MFeatureSet *gallery,
+                  const int                 *candidates,
+                  int                        n_candidates,
+                  const int                 *best_j,
+                  double                    *cx,
+                  double                    *cy)
+{
+  int best_cnt = 0, best_qx = 0, best_qy = 0;
+
+  for (int c = 0; c < n_candidates; c++)
+    {
+      int i = candidates[c];
+      int qx = floordiv8 (probe->f[i].x - gallery->f[best_j[i]].x);
+      int qy = floordiv8 (probe->f[i].y - gallery->f[best_j[i]].y);
+      int cnt = 0;
+
+      for (int other = 0; other < n_candidates; other++)
+        {
+          int k = candidates[other];
+          int kx = floordiv8 (probe->f[k].x - gallery->f[best_j[k]].x);
+          int ky = floordiv8 (probe->f[k].y - gallery->f[best_j[k]].y);
+
+          if (kx == qx && ky == qy)
+            cnt++;
+        }
+      if (cnt > best_cnt)
+        {
+          best_cnt = cnt;
+          best_qx = qx;
+          best_qy = qy;
+        }
+    }
+
+  *cx = best_qx * 8.0 + 4.0;
+  *cy = best_qy * 8.0 + 4.0;
+}
+
+/* sum(128-h) over the orientation-consistent inliers, before the
+ * unexplained-feature penalty. Same expressions as egis0575_m_score_ex() so
+ * the diagnostic score cannot drift from the verdict on rounding. */
+static int
+diag_consistent (const Egis0575MFeatureSet *probe,
+                 const Egis0575MFeatureSet *gallery,
+                 const int                 *inl,
+                 int                        n_inl,
+                 const int                 *best_j,
+                 const int                 *best_h,
+                 int                       *good_out)
+{
+  int ang_cnt[2 * EGIS0575_M_N_ORIENT - 1] = { 0 };
+  int mode_k = 0, mc = 0;
+  int score = 0, good = 0;
+  double mode_deg;
+
+  for (int k = 0; k < n_inl; k++)
+    {
+      int i = inl[k];
+      int d = probe->f[i].orient - gallery->f[best_j[i]].orient;
+
+      ang_cnt[d + EGIS0575_M_N_ORIENT - 1]++;
+    }
+  for (int d = 0; d < 2 * EGIS0575_M_N_ORIENT - 1; d++)
+    if (ang_cnt[d] > mc)
+      {
+        mc = ang_cnt[d];
+        mode_k = d - (EGIS0575_M_N_ORIENT - 1);
+      }
+  mode_deg = 180.0 * mode_k / EGIS0575_M_N_ORIENT;
+
+  for (int k = 0; k < n_inl; k++)
+    {
+      int i = inl[k];
+      double a1 = 180.0 * probe->f[i].orient / EGIS0575_M_N_ORIENT;
+      double a2 = 180.0 * gallery->f[best_j[i]].orient / EGIS0575_M_N_ORIENT;
+      double dm = fmod (a1 - a2 - mode_deg, 360.0);
+      double dang;
+
+      if (dm < 0)
+        dm += 360.0;
+      dang = dm > 360.0 - dm ? 360.0 - dm : dm;
+      if (dang <= EGIS0575_M_ANGLE_TOL_DEG)
+        {
+          score += 128 - best_h[i];
+          good++;
+        }
+    }
+
+  *good_out = good;
+  return score;
+}
+
+void
+egis0575_m_diag (const Egis0575MFeatureSet *probe,
+                 const Egis0575MFeatureSet *gallery,
+                 Egis0575MDiag             *out)
+{
+  int n1 = probe->n, n2 = gallery->n;
+  int best_h[EGIS0575_M_MAX_FEATURES], best_j[EGIS0575_M_MAX_FEATURES];
+  int best_tied[EGIS0575_M_MAX_FEATURES] = { 0 };
+  int reverse_h[EGIS0575_M_MAX_FEATURES], reverse_i[EGIS0575_M_MAX_FEATURES];
+  int reverse_tied[EGIS0575_M_MAX_FEATURES] = { 0 };
+  int candidates[EGIS0575_M_MAX_FEATURES], n_candidates = 0;
+  int inl[EGIS0575_M_MAX_FEATURES], n_inl = 0, good = 0;
+  double cx, cy;
+
+  memset (out, 0, sizeof (*out));
+  if (n1 < EGIS0575_M_MIN_FEATURES || n1 > EGIS0575_M_MAX_FEATURES ||
+      n2 < EGIS0575_M_MIN_FEATURES || n2 > EGIS0575_M_MAX_FEATURES)
+    return;
+  for (int i = 0; i < n1; i++)
+    if (probe->f[i].orient >= EGIS0575_M_N_ORIENT)
+      return;
+  for (int j = 0; j < n2; j++)
+    if (gallery->f[j].orient >= EGIS0575_M_N_ORIENT)
+      return;
+
+  egis0575_m_diag_set (probe, &out->set[0]);
+  egis0575_m_diag_set (gallery, &out->set[1]);
+  out->nn_min = 512;
+
+  for (int j = 0; j < n2; j++)
+    {
+      reverse_h[j] = 512;
+      reverse_i[j] = -1;
+    }
+  for (int i = 0; i < n1; i++)
+    {
+      best_h[i] = 512;
+      best_j[i] = -1;
+      for (int j = 0; j < n2; j++)
+        {
+          int hh = hamming512 (probe->f[i].desc, gallery->f[j].desc);
+
+          if (hh < best_h[i])
+            {
+              best_h[i] = hh;
+              best_j[i] = j;
+              best_tied[i] = 0;
+            }
+          else if (hh == best_h[i])
+            best_tied[i] = 1;
+
+          if (hh < reverse_h[j])
+            {
+              reverse_h[j] = hh;
+              reverse_i[j] = i;
+              reverse_tied[j] = 0;
+            }
+          else if (hh == reverse_h[j])
+            reverse_tied[j] = 1;
+        }
+      if (best_h[i] <= EGIS0575_M_HAMMING_BUDGET)
+        out->n_fwd++;
+      if (best_j[i] < 0)
+        continue;
+      if (best_h[i] < out->nn_min)
+        out->nn_min = best_h[i];
+      for (int l = 0; l < EGIS0575_M_DIAG_NN_LEVELS; l++)
+        if (best_h[i] <= diag_nn_level[l])
+          out->nn_le[l]++;
+    }
+
+  /* Strict policy: mirrors egis0575_m_score_ex(). */
+  for (int i = 0; i < n1; i++)
+    {
+      int j = best_j[i];
+
+      if (j < 0 || best_h[i] > EGIS0575_M_HAMMING_BUDGET ||
+          best_tied[i] || reverse_tied[j] || reverse_i[j] != i)
+        continue;
+      candidates[n_candidates++] = i;
+    }
+  out->n_cand = n_candidates;
+
+  if (n_candidates >= EGIS0575_M_MIN_MATCHED)
+    {
+      diag_translation (probe, gallery, candidates, n_candidates, best_j, &cx, &cy);
+      for (int c = 0; c < n_candidates; c++)
+        {
+          int i = candidates[c];
+          double dx = (probe->f[i].x - gallery->f[best_j[i]].x) - cx;
+          double dy = (probe->f[i].y - gallery->f[best_j[i]].y) - cy;
+
+          if (fabs (dx) <= EGIS0575_M_POS_TOL_PX && fabs (dy) <= EGIS0575_M_POS_TOL_PX)
+            inl[n_inl++] = i;
+        }
+      out->n_inl = n_inl;
+
+      if (n_inl >= EGIS0575_M_MIN_MATCHED)
+        {
+          int score = diag_consistent (probe, gallery, inl, n_inl, best_j, best_h, &good);
+
+          out->n_good = good;
+          if (good >= EGIS0575_M_MIN_MATCHED)
+            {
+              for (int i = 0; i < n1; i++)
+                if (best_j[i] >= 0 && best_h[i] > 256)
+                  score -= best_h[i] / 2;
+              out->score = score;
+            }
+        }
+    }
+
+  /* Pre-hardening policy: every forward NN votes on the translation and the
+   * budget applies to the inliers only. */
+  n_candidates = 0;
+  for (int i = 0; i < n1; i++)
+    if (best_j[i] >= 0)
+      candidates[n_candidates++] = i;
+
+  diag_translation (probe, gallery, candidates, n_candidates, best_j, &cx, &cy);
+  n_inl = 0;
+  for (int c = 0; c < n_candidates; c++)
+    {
+      int i = candidates[c];
+      double dx = (probe->f[i].x - gallery->f[best_j[i]].x) - cx;
+      double dy = (probe->f[i].y - gallery->f[best_j[i]].y) - cy;
+
+      if (best_h[i] <= EGIS0575_M_HAMMING_BUDGET &&
+          fabs (dx) <= EGIS0575_M_POS_TOL_PX && fabs (dy) <= EGIS0575_M_POS_TOL_PX)
+        inl[n_inl++] = i;
+    }
+  out->legacy_inl = n_inl;
+
+  if (n_inl >= EGIS0575_M_MIN_MATCHED)
+    {
+      int score = diag_consistent (probe, gallery, inl, n_inl, best_j, best_h, &good);
+
+      out->legacy_good = good;
+      if (good >= EGIS0575_M_MIN_MATCHED)
+        {
+          for (int i = 0; i < n1; i++)
+            if (best_j[i] >= 0 && best_h[i] > 256)
+              score -= best_h[i] / 2;
+          out->legacy_score = score;
+        }
+    }
 }

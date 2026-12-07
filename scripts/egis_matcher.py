@@ -5,18 +5,22 @@
   1. 平场归一化（背景除法近似：减局部均值）
   2. 梯度张量 → 兴趣点（3×3 极大值 + NMS）
   3. 每点方向（梯度角）+ 11×11 金字塔权重方向直方图描述子 → 二值化
-  4. 海明 NN + Lowe 比率 + 中值平移几何一致性投票（Windows 参数：≥5 票）
+  4. 双向互为唯一海明 NN（双向拒绝最近距离并列、先过滤海明预算）+
+     平移簇及方向一致性投票（≥5 票；两侧特征数均须 11..120）
+
+评分刻度仍独立于 C 实现；历史阈值未经新对应策略验证，不能据此推断 FAR/FRR。
 
 用法：
   python3 scripts/egis_matcher.py <gallery_dir> <probe_dir>
 """
 import argparse
+import math
 import pathlib
 import sys
 
-import numpy as np
-
+# Conservative containment policy, not a claim of Windows-engine identity.
 MIN_FEATURES = 11
+MAX_FEATURES = 120
 MIN_MATCHED = 5
 HAMMING_BUDGET = 115        # 512bit 顶档描述子（Windows 原值 115/512）
 ANGLE_TOL_DEG = 12
@@ -48,6 +52,7 @@ def oriented_filter_bank(img):
     旋转回原坐标；逐像素取 |response| 最大者。
     """
     import cv2
+    import numpy as np
     H, W = img.shape
     best = np.full((H, W), -1e18)
     best_ang = np.zeros((H, W))
@@ -76,11 +81,13 @@ def oriented_filter_bank(img):
 
 def build_weights():
     """DLL 0x40130 起的 11 抽头金字塔核（峰值425那条）外积成 11x11。"""
+    import numpy as np
     k425 = np.array([57, 118, 207, 308, 392, 425, 392, 308, 207, 118, 57], np.float64)
     k392 = np.array([53, 109, 191, 285, 362, 392, 362, 285, 191, 109, 53], np.float64)
     return np.outer(k425, k392) / 425.0
 
 def load_pgm(p):
+    import numpy as np
     d = p.read_bytes()
     pos, tok = 0, []
     # 头：4 个 token（P5 w h maxval），支持 '#' 注释行
@@ -111,6 +118,7 @@ def load_pgm(p):
 
 def preprocess(img):
     """平场归一化（减 15x15 局部均值，边缘 replicate）。"""
+    import numpy as np
     from numpy.lib.stride_tricks import sliding_window_view
     pad = np.pad(img, 7, mode="edge")
     win = sliding_window_view(pad, (15, 15))
@@ -120,6 +128,7 @@ def preprocess(img):
 
 def extract_features(img):
     """取向滤波器组版本：兴趣点取滤波响应极大值，方向取获胜取向。"""
+    import numpy as np
     flat = preprocess(img)
     enhanced, orient_map = oriented_filter_bank(flat)
 
@@ -139,7 +148,7 @@ def extract_features(img):
     for x, y in pts:
         if all((x-kx)**2 + (y-ky)**2 >= 36 for kx, ky in kept):
             kept.append((x, y))
-        if len(kept) >= 120:
+        if len(kept) >= MAX_FEATURES:
             break
 
     # 梯度（用于描述子直方图）
@@ -168,22 +177,40 @@ def extract_features(img):
     return feats
 
 def popcount_hamming(a, b):
-    return np.count_nonzero(a != b)
+    if hasattr(a, "sum") and hasattr(b, "sum"):
+        return int((a != b).sum())
+    return sum(x != y for x, y in zip(a, b))
 
 def match_score(f1, f2):
-    """Windows 风格评分：Σ(128−h) 簇内贡献 − 未解释特征惩罚(−h/2)。"""
-    if len(f1) < MIN_MATCHED or len(f2) < MIN_MATCHED:
+    """研究评分：Σ(128−h) 簇内贡献 − 原始 NN 未解释惩罚；非 C 数值对拍。"""
+    if not (MIN_FEATURES <= len(f1) <= MAX_FEATURES
+            and MIN_FEATURES <= len(f2) <= MAX_FEATURES):
         return 0, 0
-    nn = []
-    for x1, y1, a1, d1 in f1:
-        best, bj = 512, -1
-        for j, (x2, y2, a2, d2) in enumerate(f2):
+    # Python features store winning filter angles in degrees, not C indices.
+    if any(not math.isfinite(f[2]) or not 0 <= f[2] < 180 for fs in (f1, f2) for f in fs):
+        return 0, 0
+
+    best_h, best_j = [512] * len(f1), [-1] * len(f1)
+    best_tied = [False] * len(f1)
+    reverse_h, reverse_i = [512] * len(f2), [-1] * len(f2)
+    reverse_tied = [False] * len(f2)
+    for i, (_, _, _, d1) in enumerate(f1):
+        for j, (_, _, _, d2) in enumerate(f2):
             h = popcount_hamming(d1, d2)
-            if h < best:
-                best, bj = h, j
-        if bj < 0:
-            continue  # 全部描述子等距（如全同）：无可信 NN
-        nn.append(((x1, y1, a1), f2[bj], best))
+            if h < best_h[i]:
+                best_h[i], best_j[i], best_tied[i] = h, j, False
+            elif h == best_h[i]:
+                best_tied[i] = True
+            if h < reverse_h[j]:
+                reverse_h[j], reverse_i[j], reverse_tied[j] = h, i, False
+            elif h == reverse_h[j]:
+                reverse_tied[j] = True
+
+    # Filter BEFORE translation voting. Exact reciprocity allows each gallery
+    # target at most one vote; a tie in either direction discards the pair.
+    nn = [(f1[i][:3], f2[j], best_h[i]) for i, j in enumerate(best_j)
+          if j >= 0 and best_h[i] <= HAMMING_BUDGET
+          and not best_tied[i] and not reverse_tied[j] and reverse_i[j] == i]
     if len(nn) < MIN_MATCHED:
         return 0, 0
 
@@ -194,8 +221,7 @@ def match_score(f1, f2):
     (cbx, cby), _ = votes2.most_common(1)[0]
     cx, cy = cbx * 8 + 4, cby * 8 + 4
     inl = [(p, f2f, h) for p, f2f, h in nn
-           if h <= HAMMING_BUDGET
-           and abs((p[0] - f2f[0]) - cx) <= POS_TOL_PX
+           if abs((p[0] - f2f[0]) - cx) <= POS_TOL_PX
            and abs((p[1] - f2f[1]) - cy) <= POS_TOL_PX]
     if len(inl) < MIN_MATCHED:
         return 0, 0
@@ -209,29 +235,135 @@ def match_score(f1, f2):
     if len(good) < MIN_MATCHED:
         return 0, 0
     score = sum(128 - h for _, _, h in good)
-    # 二次机会惩罚：NN 海明 > 256 的 probe 特征未被画廊解释
-    for p, f2f, h in nn:
-        if h > 256:
+    # Preserve penalties for ALL raw forward NNs, including ambiguous and
+    # over-budget pairs. As before, only all-distance-512 cases (j < 0) skip.
+    for j, h in zip(best_j, best_h):
+        if j >= 0 and h > 256:
             score -= h // 2
     return len(good), score
 
+def _walsh_bits(word):
+    """512-bit test descriptor whose pairwise Hamming distance is 256."""
+    return tuple(bin((word + 1) & bit).count("1") % 2 == 1
+                 for bit in range(512))
+
+def _flip(bits, count):
+    return tuple(not bit if i < count else bit for i, bit in enumerate(bits))
+
+def _pairs(count):
+    gallery, probe = [], []
+    for i in range(count):
+        x, y = 100 + (i % 12) * 12, 100 + (i // 12) * 12
+        gallery.append((x, y, float(i % 11 * 180 // 11), _walsh_bits(i)))
+        probe.append((x + 4, y + 4, float(i % 11 * 180 // 11), _walsh_bits(i)))
+    return probe, gallery
+
+def _scatter_tail(probe, gallery, first):
+    for i in range(first, len(probe)):
+        x, y, ang, bits = probe[i]
+        probe[i] = (gallery[i][0] + 80 + 32 * i, gallery[i][1] + 80, ang, bits)
+
+def _expect(probe, gallery, score, votes, label, reverse=True):
+    got_votes, got_score = match_score(probe, gallery)
+    if (got_score, got_votes) != (score, votes):
+        raise AssertionError(f"{label}: got score={got_score} votes={got_votes}, "
+                             f"expected {score}/{votes}")
+    if reverse:
+        rev_votes, rev_score = match_score(gallery, probe)
+        if (rev_score, rev_votes) != (score, votes):
+            raise AssertionError(f"{label} reversed: got {rev_score}/{rev_votes}, "
+                                 f"expected {score}/{votes}")
+
+def self_test():
+    """Synthetic-only policy regressions; no image or template is read."""
+    for count in (10, 121):
+        probe, gallery = _pairs(11)
+        if count > len(probe):
+            probe = probe * (count // len(probe) + 1)
+            probe = probe[:count]
+        _expect(probe[:count], gallery, 0, 0, f"count {count}")
+    probe, gallery = _pairs(11)
+    _expect(probe, gallery, 11 * 128, 11, "perfect pairs")
+
+    # Five probes reuse one gallery descriptor: scoring may not count five
+    # votes for one template feature, even at distance 50 (old 5*78=390).
+    zeros, ones = (False,) * 512, (True,) * 512
+    gallery = [(100, 100, 0.0, zeros)]
+    gallery += [(100 + i * 12, 200, 0.0, ones) for i in range(10)]
+    probe = [(100 + i, 104, 0.0, _flip(zeros, 50 + i)) for i in range(5)]
+    probe += [(100 + i * 12 + 80, 280, 0.0, ones) for i in range(6)]
+    _expect(probe, gallery, 0, 0, "many-to-one", reverse=False)
+
+    # Equidistant nearest neighbors in either direction are ambiguous.
+    for reverse in (False, True):
+        probe, gallery = _pairs(11)
+        _scatter_tail(probe, gallery, 5)
+        for i in range(5):
+            if reverse:
+                probe[5 + i] = (probe[5 + i][0], probe[5 + i][1], probe[5 + i][2],
+                                probe[i][3])
+            else:
+                gallery[5 + i] = (gallery[5 + i][0], gallery[5 + i][1],
+                                  gallery[5 + i][2], gallery[i][3])
+        _expect(probe, gallery, 0, 0, "reverse tie" if reverse else "forward tie")
+
+    # The Hamming budget is inclusive at 115 and strict above it.
+    for budget, score, votes in ((HAMMING_BUDGET, 11 * (128 - HAMMING_BUDGET), 11),
+                                 (HAMMING_BUDGET + 1, 0, 0)):
+        probe, gallery = _pairs(11)
+        gallery = [(x, y, a, _flip(b, budget)) for x, y, a, b in gallery]
+        _expect(probe, gallery, score, votes, f"budget {budget}")
+
+    # At least five independent reciprocal pairs must survive clustering.
+    for first, score, votes in ((4, 0, 0), (5, 5 * 128, 5)):
+        probe, gallery = _pairs(11)
+        _scatter_tail(probe, gallery, first)
+        _expect(probe, gallery, score, votes, f"pair floor {first}")
+
+    # Raw-NN penalties survive correspondence filtering (C parity: -890/5).
+    probe, gallery = _pairs(11)
+    _scatter_tail(probe, gallery, 5)
+    for i in range(11):
+        one = tuple(bit == i for bit in range(512))
+        gallery[i] = (gallery[i][0], gallery[i][1], gallery[i][2], one)
+        bits = one if i < 5 else ones
+        probe[i] = (probe[i][0], probe[i][1], probe[i][2], bits)
+    _expect(probe, gallery, 5 * 128 - 6 * (511 // 2), 5, "unexplained penalty",
+            reverse=False)
+
+    print("egis_matcher self-test: OK (synthetic policy regressions)")
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("gallery_dir", type=pathlib.Path)
-    ap.add_argument("probe_dir", type=pathlib.Path)
+    ap.add_argument("gallery_dir", type=pathlib.Path, nargs="?")
+    ap.add_argument("probe_dir", type=pathlib.Path, nargs="?")
+    ap.add_argument("--self-test", action="store_true",
+                    help="运行纯合成对应策略回归，不读取任何图像/模板")
     ap.add_argument("--threshold", type=int, default=244,
-                    help="单帧画廊分数阈值（实测：真min254/假max438→配合双帧一致；"
-                         "注意与 C 引擎刻度不同，驱动阈值为 300）")
+                    help="Python 独立刻度的历史单帧阈值（新对应策略下未经验证；"
+                         "不等同于 C 驱动阈值 335）")
     ap.add_argument("--agree", type=int, default=150,
                     help="一致判定的单帧分数下限")
+    ap.add_argument("--all-probes", action="store_true",
+                    help="评估全部 probe；默认复现驱动：最多 6 个 probe，"
+                         "首个通过即停")
     args = ap.parse_args()
 
+    if args.self_test:
+        self_test()
+        return
+    if not args.gallery_dir or not args.probe_dir:
+        ap.error("gallery_dir 和 probe_dir 为必需参数（或用 --self-test）")
+
     gallery = [extract_features(load_pgm(p)) for p in sorted(args.gallery_dir.glob("gallery-*.pgm"))]
-    gallery = [g for g in gallery if len(g) >= MIN_FEATURES]
+    gallery = [g for g in gallery if MIN_FEATURES <= len(g) <= MAX_FEATURES]
     print(f"画廊: {len(gallery)} 帧有足够特征")
 
     verdict = "NO-MATCH"
-    for p in sorted(args.probe_dir.glob("probe-*.pgm")):
+    probes = sorted(args.probe_dir.glob("probe-*.pgm"))
+    if not args.all_probes:
+        probes = probes[:6]      # driver EGIS0575_VERIFY_PROBE_FRAMES
+    for p in probes:
         f = extract_features(load_pgm(p))
         scores = [match_score(f, g)[1] for g in gallery]
         best = max(scores) if scores else 0
@@ -240,6 +372,7 @@ def main():
         print(f"{p.name}: best={best} 一致帧={agree} {'✓' if ok else '✗'}")
         if ok:
             verdict = "MATCH"
+            break                # driver finalizes on the first matching probe
     print(f"\n判定: {verdict}")
 
 if __name__ == "__main__":

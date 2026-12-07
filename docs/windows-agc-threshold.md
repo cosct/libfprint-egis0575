@@ -3,9 +3,10 @@
 > **状态：静态分析定案 + 移植落地（2026-10-04）。** 两版本交叉验证
 > （acerdrv v3.7.1.1 Ghidra 反编译 + 2021 Animeshz 档案逐指令对照），
 > 核心算法双版本同构；标"推断"处为反编译语义解读，未逐指令验证。
-> §2.4 AGC 闭环与 §4.1 二次机会已随驱动实现并真机验证（本机）；
-> §3.3 自适应阈值论证为不可移植。本文是协议/引擎文档的补篇，
-> 不改变任何已定案结论。
+> §2.4 AGC 闭环与 §4.1 legacy 二次机会的本机验证属于旧版本历史证据，
+> 不替代当前真机验收；两者当前均默认关闭。§3.3 自适应阈值不移植论证基于
+> legacy 分数标定，不是 v5 的标定或完整 Windows parity 结论。当前 v5 matcher、
+> 可选图像 rescue 和原生质量的边界见 [windows-engine-pipeline.md](windows-engine-pipeline.md)。
 > [English version](windows-agc-threshold.en.md)
 
 ## 1. 方法与材料
@@ -175,12 +176,12 @@ Windows 机制依赖其分数结构的大余量（base 660 与判定门 735 之�
 
 ## 4. 次要保真项
 
-1. **低票二次机会（2026-10-04 已实施，默认开）**：分数过线但票数
-   不足时重匹配一次。Windows 用旋转补偿（`FUN_18000efd0`，参
+1. **低票二次机会（2026-10-04 已实施，默认关）**：仅在
+   `EGIS0575_SECOND_CHANCE=1` 时，对分数过线但票数不足的结果重匹配一次。Windows 用旋转补偿（`FUN_18000efd0`，参
    [0x16]=5）；本驱动对应物 = `probe_matches_gallery` 在 best ≥ 阈值
    而 agree 帧不足时，用加倍几何容差（12px/24°，
-   `EGIS0575_M_SC_*`）重算 agree——best 分仍取自严格档，FAR 侧被
-   不变阈值封顶。离线回放（tools/egis0575-feedback-eval，36 可评分
+   `EGIS0575_M_SC_*`）重算 agree——best 分仍取自严格档，但这不证明 FAR
+   或安全性。历史旧 matcher 离线回放（tools/egis0575-feedback-eval，36 可评分
    运行）：**救回 1 个真手指运行**（verify-run-194308-5，best=403
    过线但 agree 不足，此前误判 NO-MATCH），**冒充侧零翻转**。
    `EGIS0575_SECOND_CHANCE=0` 关闭。
@@ -221,7 +222,7 @@ Windows 机制依赖其分数结构的大余量（base 660 与判定门 735 之�
 | `fp_tz_secure_set_power_off` | v3.7.1.1 RVA 0xa074（日志行 0x244）：读 0x40 判模式 → `61 0c 22 / 61 0b 03 / 61 0a fc`（+可选 `61 09 43`） | **不是深下电命令**，就是重挂收尾；与 SHUTDOWN_PACKETS 尾族一致。`98/90` 命令族维持 P3 不动 |
 | 重挂前奏 | 0x9f4c（行 0x22e）：`61 0a f4 / 61 0c 44 / 61 40 00` + 0x40 轮询 | 与 CAL_PHASE_5/POST_RESET 值一致，无需改 |
 | `DeviceIdleEnabled/DefaultIdleTimeout/ResumingDetectModeParameterTuningEnabled` | 2021 `FUN_180014280`（注册表读取，空闲等待超时 + 恢复重调检测参数） | 三档占空比轮询 + 重挂序列等价（protocol §7 结论不变） |
-| 质量门 | v3.7.1.1 `FUN_18001c230`（AcceptSampleData）：iResult→RejectDetail 9/7、`count_image_type_identifier()≠3`→5 | 与 windows-enrollment §3 一致；其判别器（`FUN_180004410`，重采样+查表出 type/amp/score）为专用实现，Stage-2 门已真机验证，等价可选 |
+| 质量门 | v3.7.1.1 `FUN_18001c230`（AcceptSampleData）：iResult→RejectDetail 9/7；此处保留调用方在特征提取成功、`ProcessIdToSessionId` 成功且进程会话等于 `WTSGetActiveConsoleSessionId()` 时才执行 `count_image_type_identifier()≠3`→5；非无条件门，也未证明仅适用于 PBA | 原生 model-5 分类已提供为 v5 默认关闭的 `EGIS0575_ENGINE_QUALITY=shadow\|native` 试验路由：shadow 只观测，native 用 class 3 加基础防护替代 Stage-2。class 3 尚有适用域缺口，未证实上述调用条件是实际帧分歧的原因；有限本机检查及限制见 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)，不构成质量、活体或 FAR/FRR 验收 |
 | 传感器适配器 | EgisTouchFPSensor0575.dll 仅转发 SensorStatus（WINBIO_SENSOR_REJECT 一处） | 无新可移植项 |
 
 ## 7. 证据索引

@@ -1,11 +1,28 @@
 # EgisTec EH575 (1c7a:0575) USB Wire Protocol
 
-> **Status: settled.** This document is the protocol baseline used to develop
-> the EH575 driver. All entries are cross-validated across four sources;
-> entries marked "verified on hardware" were confirmed in live sessions on
-> 2026-09-12/13. The driver ships from
-> [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575)
-> (the `libfprint/` subtree) · AUR package `libfprint-egis0575`.
+> **SECURITY / 安全: historical false acceptance reported.** A user reported
+> `fprintd verify-match` with a different/un-enrolled finger on local `0.2.2-1.1`.
+> The exact cause is unproven; treat that build as unsafe and do not rely on it
+> for authentication. This supersedes earlier KDE-grade or “security verified”
+> global claims. The current system package remains `0.2.2-10`, PAM is untouched,
+> and new fixes are not system-installed. Limited local build-check tests with a
+> newly enrolled independent v5 template have completed; see
+> [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
+> Acceptance remains incomplete. Historical statistics, re-enrollment, and these
+> small checks do not establish safety or FAR/FRR.
+>
+> **Protocol evidence is separate from repair status**: four-source comparisons
+> and dated USB observations remain the protocol baseline. Matcher/background/
+> enrollment gates, legacy/v3, and v5 engine payloads are implemented. Driver,
+> legacy-matcher, engine extraction/matcher/rescue, native-quality, offline-tool,
+> and Python synthetic policy suites pass; unit suites also have recorded
+> ASan/UBSan passes. Synthetic tests are not hardware/FAR proof. Legacy/v3 retains
+> 335/150/650 without recalibration; v5 keeps 5/660. Image-resampling rescue uses
+> only live verify-time probe images, and native quality offers shadow/native
+> routing; both default off, require explicit experimental settings, and leave
+> v5 templates unchanged. The driver
+> ships from [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575)
+> (`libfprint/` subtree); a single SF314-43 report is not a general fix result.
 > [中文版](protocol.md)
 
 Four-source cross-validation: the topni1 fork (hardware-verified), the
@@ -91,7 +108,9 @@ implementation).
 ### A. Calibration flow (topni1's flow; **required** for EH575 imaging — production path)
 
 ```
-A. Read calibration (fresh read on first open; cached host-side across closes afterwards — see §4C/§7)
+A. Full initialization on every new action (old valid block kept only as last_session_cal fallback)
+   0. PRE_RESET_PACKETS (the existing 3 packets, including 97 00 00)
+      → poll 60 00 until resp[5]!=0x00 before starting the read chain
    1. PHASE_1 (16 packets: register config + AGC settings)
    2. Poll 60 2d until resp[5]==0x05
    3. PHASE_3 (2 packets: 62 67 03 / 63 33 03 73 10 01)
@@ -155,16 +174,27 @@ sensor firmware runs its own built-in calibration (corroborated by the
 DLL's strings: fp_tz_secure_pre_calibrate, tz_calibrate_dvr,
 et5xx_calibrate_bad_pixel, Zone1/Zone2 bad-pixel statistics,
 vdm hw/target mean); topni1's route A simply reads that result out (72)
-and feeds it back explicitly. This driver originally followed topni1's shape (fresh read and upload per
-open); as of v0.2.1 the calibration block is cached host-side: it survives
-close (dropped by the watchdog/broken-check/dispose paths) and later opens
-re-upload it directly via 73 14 ec, with the sensor-health watchdog as the
-invalidation trigger (Windows-shaped; see §7). As of 2026-09-15 (template
-v2) the block is additionally persisted inside the enrolled template:
-fprintd's print storage takes over the role of Windows' registry cache, so
-when the sensor-side read is invalidated (the post-session all-zero block
-of §8 item 3) the template's copy is uploaded instead, recovering
-instantly.
+and feeds it back explicitly. This driver originally followed topni1's shape
+(fresh read and upload per open). The v0.2.1 fast path cached calibration
+across closes and directly re-uploaded it on later opens; that startup
+policy has now been replaced by **recovery fallback only**. Every new action
+saves the old valid block as `last_session_cal` and runs the full
+reset/poll/read/reset/upload chain rather than skipping the fresh read.
+The precal reset reuses the existing `PRE_RESET_PACKETS` and `60 00`
+completion poll, not a new reset packet. Capture-budget re-arming within
+the same action may still be upload-only: neither a new action nor every
+individual poll should be confused with that re-arm.
+Historically, template v2 (2026-09-15) added embedded calibration. This repair's
+v3 preserves that fallback capability but rejects incompatible v1/v2 (§6, local
+template boundary); never bypass version rejection to extract old calibration.
+On the second corrupt read, prefer a valid v3 template-embedded copy, otherwise
+the previous-session copy, through the full initialization chain and first-warmup
+check (§8 item 3).
+Calibration reads must return all 5356 bytes; transfer errors or short reads
+(including zero bytes) discard the active buffer without replacing the previous
+valid fallback. Every full-chain entry clears the background and restarts the
+three-frame warmup, including mid-action watchdog recovery, so adopted-block
+checks are not bypassed after reinitialization.
 
 ## 5. Capture loop
 
@@ -186,15 +216,68 @@ instantly.
 - Software criteria, compared:
   - topni1: mean squared adjacent-pixel difference in the open interval
     (100, 1000)
-  - championswimmer (adopted by this driver): a three-gate presence test
-    after warm-background subtraction — coverage ≥18% AND intensity ≥10
+  - championswimmer's three-gate framework (adopted by this driver): current
+    `calculate_finger_heuristics` uses `ABS(val-bg)` with a background, or the
+    original value without one. Only differences/values `>15` contribute to
+    coverage and intensity; presence requires coverage ≥18% AND intensity ≥10
     AND raw_finger_pixels ≥800 (EGIS0575_PRESENCE_MIN_*, egis0575.h).
-    Validated on an EH575 dataset: empty frames peaked at 17% coverage vs
-    finger frames bottoming at 19% — a clean margin (56 finger / 450 empty
-    frames). Frame *usability* is a separate Stage-2 quality gate (after
+    Historical EH575 data: empty frames peaked at 17% coverage vs finger frames
+    bottoming at 19% (56 finger / 450 empty frames). This old-pipeline margin
+    does not apply to the new signed-centered preprocessing and needs re-testing.
+    Frame *usability* normally has a separate Stage-2 quality gate (after
     median denoise + stretch5: grain <6%, 0<minutiae<10, ridge >4000 —
-    see the Stage-2 comment block in egis0575.h)
+    see the Stage-2 comment block in egis0575.h). Only explicit v5
+    `EGIS0575_ENGINE_QUALITY=native` substitutes model-5 class 3 plus basic
+    guards; `shadow` observes only and both experiments default off.
   - python: np.std > 31.0
+
+### Background/enrollment and local template boundary (implemented, synthetic regressions pass, hardware validation pending; not USB wire format)
+
+- Images use `CLAMP(128+val-bg,0,255)`, retaining raw values without a background
+  and copying row-end pixels for padding. Warmup requires **three consecutive
+  full, nonuniform idle frames with `std<10`** and reuses the existing PHANTOM
+  four-second deadline; failure returns a clean remove-finger/retry error.
+  Stuck presence beyond four seconds must not refresh from structured frames:
+  keep waiting for genuine lift/an idle baseline.
+- A synthetic-feature reproducer in the actual legacy/v3 C matcher scores **390 > 335**
+  by reusing one gallery feature for many probe points, even with second chance
+  off. This is not complete NBIS+USB false-accept proof or the full cause of
+  the live report. Hardening requires reciprocal **unique** nearest neighbors
+  before clustering, rejecting ties in both directions, with **11..120** features
+  in each set. For rejected low-feature/duplicate enrollment candidates, the first
+  three consecutive rejections request a retry; the fourth fails enrollment,
+  never forces acceptance. Stage-2 polling failures do not consume this budget.
+- Legacy/v3 retains best **335** / agreement **150** / same-spot reject **650**, without
+  lowering or recalibrating them for the new pipeline/matcher. Feedback and
+  second chance default **OFF**, enabled only by exact
+  `EGIS0575_VERIFY_FEEDBACK=1` / `EGIS0575_SECOND_CHANCE=1`. Teaching requires
+  the same probe to pass strictly against original `n_enrolled` frames with its
+  own best **≥365 (335+30)**, not another probe's action success or taught-frame
+  self-authorization. Original enrolled frames remain anchors.
+- **v3 is a local host template version, not a sensor wire format**: keep tuple
+  `(yaa(qqyay)ay)` with version **3** explicitly tagging the signed-centered
+  pipeline and new matcher policy, fixed default geometry, and embedded
+  calibration fallback. Loading rejects per-frame counts <11 or >120,
+  order-independent duplicate frames, duplicate coordinates, invalid
+  orientations, and out-of-image coordinates. Nondefault
+  `EGIS0575_ACTIVE_WIDTH` is capture-only; enroll/verify return `NOT_SUPPORTED`.
+  Old v1/v2 lack a preprocessing tag and are incompatible: `DATA_INVALID`, never
+  auto-delete/migrate or read users' raw data. Only after the user decides may
+  they manually delete old enrollment and re-enroll. No new system install has
+  occurred; legacy/v3 hardware validation remains pending. The separate limited
+  [local v5 checks](windows-engine-pipeline.md#8-local-hardware-checks) do not
+  validate legacy/v3, and re-enrollment alone proves no safety.
+- **v5 is a separate local host engine template**: explicit `EGIS0575_ENGINE=1`
+  selects v5 enrollment, storing model-5 feature payloads in `(y aay)`; verification
+  dispatches by template type. Any valid probe/gallery pair meeting
+  `votes >= 5 && score >= 660` succeeds immediately; otherwise at most 6 probes
+  are collected. An opened press turn finalizes on lift or when a frame callback
+  detects the 1400 ms turn timeout: a valid probe without a passing pair (including
+  zero/low votes) means `NO_MATCH`; no valid probe means `RETRY`. Untouched idle
+  verify keeps waiting. The 1400 ms turn limit is not a whole-action deadline.
+  Rescue explicitly retains only live probe image context, never serializes it,
+  and remains compatible with existing v5 payloads. Enrollment still uses local
+  fixed 12-stage/overlap-rejection rules, not a full Windows enrollment port.
 
 ## 7. Windows online behavior, observed (2026-09-13, vmware-0.pcap, 57 s session)
 
@@ -214,17 +297,20 @@ duty after finger activity, dropping to
 500 ms / ~3% after 30 s of quiet) + the in-driver sensor-health watchdog
 (10-minute prophylactic re-init + weak-press degradation detection that
 automatically re-runs the calibration chain) + the host-side calibration
-cache surviving close (Windows-shaped, §4C); hard hangs still use the
+fallback (new actions still run full initialization, §4C); hard hangs still use the
 manual `scripts/reset-sensor.sh`.
 
-## 8. Known pitfalls (all verified on hardware, 2026-09-12/13)
+## 8. Known pitfalls (historical hardware observations, new fixes pending validation)
 
 1. **Per-claim quota on 5356-byte bulk reads**: as reported for topni1.
    Verified countermeasure: after releasing and re-claiming the interface,
    **re-upload calibration** (POST_RESET → 73 14 ec → write 5356 B → ack →
-   POST_CAL): 156 recycles in 20 s with zero timeouts. The per-claim
-   budget was relaxed from 6 frames to 200; pushing harder (1865
-   re-uploads in 3.5 min) hangs the firmware — see comparison.md §7
+   POST_CAL): 156 recycles in 20 s with zero timeouts. The local per-claim
+   defensive budget was relaxed from 6 frames to 200; pushing harder (1865
+   re-uploads in 3.5 min) hangs the firmware — see comparison.md §7. This is not
+   an established hardware read ceiling. The cumulative counter persists across
+   actions and resets only after a successful initial claim or re-claim, never
+   on action reset
 2. **Bulk endpoint FIFO residue desynchronizes the next session**: if a
    process exits mid-response, the next process times out on the very
    first PHASE_1 packet. Countermeasure: `USBDEVFS_RESET` soft reset
@@ -235,18 +321,19 @@ manual `scripts/reset-sensor.sh`.
    and rebuilt by the firmware in the background over seconds-to-minutes
    (in-chain 97 soft resets do not speed it up; an in-driver USB port reset
    actually wedges the chain's polls for minutes, so plain waiting is the
-   reliable heal)) — the driver auto-recovers (final design 2026-09-15:
-   immediate re-read to absorb transient corruption → the v2 template's
-   embedded calibration copy runs the full open chain (register phases +
-   97 reset + upload, with a structure self-check on the first warmup
-   frame that falls back to re-reads on failure) — the Windows host-side
-   cache carried through fprintd storage → without an embedded copy,
-   patient 1 Hz re-reads until the firmware rebuild finishes;
-   phase-poll non-convergence (seen after rapid session clusters,
-   2026-09-16) joins the same retry chain, failing only after 7
-   recoveries; every read logs its head/tail
-   bytes to distinguish "FIFO-residue frame data" from "firmware-side
-   invalid block")
+   reliable heal)) — these observations are retained as history. Current
+   recovery (expanded tests/hardware regression still awaiting confirmation):
+   immediately re-read after the first corrupt block; on the second, prefer
+   valid v3 template-embedded calibration,
+   otherwise the previous-session (`last_session_cal`) copy. Re-run reset/poll
+   and register phases, substitute the copy for the `72` read, then reset and
+   upload. If the adopted block's first warmup is all 0 or all FF, reject it,
+   clear current and last caches, and resume bounded re-reads rather than
+   waiting forever in warmup. Without a usable copy or after failed adoption,
+   re-read at 1 Hz. Phase-poll non-convergence (seen after rapid session
+   clusters on 2026-09-16) joins the same retry chain; the recovery cap remains
+   7. Each read logs its head/tail bytes as clues to "FIFO-residue frame data"
+   versus "firmware-side invalid block", not standalone proof of either cause.
 4. No calibration → all-zero frames (§4B); bare `73 14 ec` deadlocks the
    transport on the second attempt
 5. `63 01 02 0f 03` responds with 9 bytes (§2)
@@ -279,14 +366,21 @@ manual `scripts/reset-sensor.sh`.
    in-driver keep-alive probing cannot intercept it — the correct fix lives
    in power management, not in the protocol layer
 
-## 9. System-level acceptance (2026-09-13 00:39)
+## 9. Historical system integration (2026-09-13 00:39, not current security acceptance)
 
-With the sensor healthy, the full fprintd chain: `probes=1
-best_score=1086/300 => MATCH` (pre-fix engine + old threshold 300 —
-the current threshold is 335; see windows-engine-tables §7),
-coverage 51%. Early-exit verdict (~2 s),
-multi-probe collection, and the dual-frame agreement rule all work (see
-windows-engine-tables.md for the matcher and its threshold calibration).
+With the sensor healthy, the full fprintd chain once recorded
+`probes=1 best_score=1086/300 => MATCH` (pre-fix engine + old threshold 300;
+this repair retains 335 without new-policy recalibration, see
+windows-engine-tables §7), coverage 51%, early exit ~2 s. It shows the old
+early-exit/multi-probe/dual-frame paths ran, not validation of the new
+preprocessing/matcher or FAR. Historical local `0.2.2-1.1` received a live
+cross-finger `verify-match` report and must be treated as unsafe; its exact
+root cause is unproven. The current system package remains `0.2.2-10`, PAM is
+untouched, and new fixes are not system-installed. Separate build-check tests
+with a newly enrolled independent v5 template provide
+[limited local hardware results](windows-engine-pipeline.md#8-local-hardware-checks),
+not completed acceptance, FAR/FRR, Windows parity, SF314-43/-59 acceptance, or
+legacy/v3 validation.
 
 ## 10. Not yet reverse-engineered
 

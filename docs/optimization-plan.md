@@ -1,168 +1,77 @@
-# 优化计划（基于 2026-09-13 逆向结果）
+# EH575 当前优化计划与验收边界
 
-> **状态 2026-10-12**：**停用 EH575 的 USB runtime autosuspend**——
-> 2026-10-11 生产事故（闲置 1.5h 唤醒失败 → 固件假死、枚举风暴拖死同
-> xHCI 控制器上的其他设备、唯彻底冷启动可恢复）。包级修复：EH575 进入
-> `fprint-list-udev-hwdb.c` denylist（v0.2.3-3）；主机侧三层兜底见
-> protocol §8 第 7 条。教训：此类枚举级故障发生在 libusb open 之前，
-> 驱动协议层无法拦截，修法在电源管理层。
->
-> **状态 2026-10-04**：新增落地（本轮，master 未发布）——
-> **验证低票二次机会**（默认开，`EGIS0575_SECOND_CHANCE=0` 关：best 过线
-> 而 agree 不足时加倍容差重匹配一次；离线 36 运行救回 1 个真手指运行、
-> 冒充零翻转，见 windows-agc-threshold §4.1）与
-> **逐帧 AGC 强度闭环**（`EGIS0575_AGC=1` 启用、默认关：Windows
-> et5xx_fetch_dynamic_intensity 移植，遥测搭采集表既有包便车、健康传感器
-> 零额外流量，rail 条件才写 61 0f/61 12；真机 20s+15min soak 验证
-> mid-range 稳定零写入，见 windows-agc-threshold §2.4）。71 包字节动态化
-> 拆为 `EGIS0575_AGC_71`（默认关，溯源未定）。**阈值自适应论证为当前
-> 标定下不可移植（不做）**——机制实为防锤击滞回，方向与 FRR 相反，
-> 见 windows-agc-threshold §3.3。
->
-> **状态 2026-09-14**：P2-D ✅、P1-B ✅（标定报告
-> docs/enroll-sim-calibration.txt，阈值 650 落地）、P1-A ✅（缓存生命周期
-> 补全）、P2-C ✅（真机已验证 0.25s→0.52s 降档）。新增落地（master 未发布，
-> 针对"解锁慢、偶发重按"）：verify/enroll 动作开始/手指事件后 15s 内 120ms 快速轮询
-> （EGIS0575_ACTIVE_FRAME_DELAY_MS）、按压稳定窗 400→250ms
-> （EGIS0575_FINGER_SETTLE_MS 可调）、验证模板回馈内存版（原 P3 研究项，
-> 默认开，EGIS0575_VERIFY_FEEDBACK=0 关闭；细节见 comparison §6
-> 差异节）、校准块损坏自动恢复（立即重读 → v2 模板内嵌副本 → 1Hz 耐心重读，
-> 上限 7 次；2026-09-14/15 实测"会话后全零块"形态：固件校准 RAM 失效后
-> 由固件后台秒~分钟级重建，97 软复位不能加速、驱动内 USB 端口复位
-> 反而使轮询数分钟不收敛，见 protocol §8 第 3 条）。
-> 待办：P1-B4 真机录入回归
-> （`./scripts/test-enroll-verify.sh enroll` 后同点重按 3~4 次
-> 验证拒绝）与打包后的 fprintd 全链路复测；回馈的 FAR 余量扩样本复核。
+本文件描述当前代码的事实状态和下一步工作。它不把历史单机数字当作 FAR/FRR 证明，也不把 Windows DLL 的局部移植写成完整 parity。
 
-> 工作计划文档（非定案参考；已收录入 docs/README.md 双语索引）。
-> 依据：docs/protocol.md §2/§4C/§7（CET300 命令集、Windows 会话实际序列、
-> 校准持久化真相）、docs/windows-enrollment.md（Windows 录入机制）。
-> 每项标注来源、价值、风险、验收标准。
+## 当前实现
 
-## 优先级总览
+- 采集：EH575 采用 press snapshot，原始帧为 103×52；当前驱动使用全宽 103 列。每 claim 的本地防护预算为 200 次读帧，计数跨 action 保留；仅成功的首次 claim 或 re-claim 清零，action reset 不重置该预算。这不是已证实的硬件读帧上限。
+- 背景：有背景时使用 `ABS(value-background)>15` 检测变化，图像使用 `CLAMP(128+value-background,0,255)`；无背景时保留原值。启动需要连续 3 个低扩散空闲帧建立基线。
+- 校准：每个新 action 运行完整的校准读取、复位、上传链。有效校准块只作为 `last_session_cal` fallback；模板内嵌校准和上一会话副本都要经过完整复位链和首帧检查。
+- 图像质量：中值去噪、p5..p99 stretch、grain/ridge/minutiae Stage-2 NBIS 门。Stage-2 失败帧继续轮询，不推进录入阶段，也不消耗下述连续拒绝候选预算。
+- v3 legacy 路径：本地 tuple `(yaa(qqyay)ay)`，匹配门是旧路径的 `335/150` 族；v1/v2 被拒绝。录入同位置近似使用 `egis0575_m_score`，默认门 650，`EGIS0575_ENROLL_SIM_THRESHOLD` 可调，0 仅关闭分数门；另有与特征排列顺序无关的精确重复检查，分数门关闭时仍有效。
+- v5 engine 路径：`EGIS0575_ENGINE=1` 启用，模板为 `(y aay)`，每帧保存型号 5 engine 序列化 feature payload。驱动判决保持 `votes >= 5 && score >= 660`；达到该门的单个 probe 会立即成功收尾，未达到时最多收集 6 个 probe。录入去重使用本地平移桶描述子重叠分（桶内累加 `128 - Hamming distance`），固定门 650，不受 legacy 环境变量控制；与 legacy 650 没有相同尺度的标定依据。
+- v5 matcher 已实现 Windows `FUN_18000ab80` 的普通分支和 `FUN_18000a6c0` 的图像重算 rescue：gallery 顺序最近/次近邻、完整 Hamming 距离配合 `115` 最佳距离门、`700/1024` 歧义门、碰撞替换、唯一 probe、角度/位置模式、未匹配扣分和重算描述子均有 DLL 合成对拍。驱动仅在验证期显式 `EGIS0575_ENGINE_RESCUE=1` 时保留 probe 图像上下文；默认 feature-record 路径不改变模板格式。
+- v5 默认仍先运行 Stage-2 NBIS 门，再从同一 raw frame 运行 engine；设置 `EGIS0575_ENGINE_QUALITY=shadow` 只观测原生质量分类，`native` 才以原生 model-5 class 3 替代 v5 Stage-2 门。两种开关都默认关闭。本轮 shadow 中 5 张成功匹配帧全部为非 3 类，当前 native 规则会挡住这些帧，故暂停替换；Windows 原调用另有活动控制台会话条件，不能把 Linux 的无条件 class-3-only 门视为完整对齐。具体证据及限制见 [本轮本机验证](windows-engine-pipeline.md#8-local-hardware-checks)。
+- 录入保持 12 阶段，每阶段保留首个通过本路径质量、去重及必要序列化检查的候选；未启用复合质量排名（composite quality rank）、多候选择优或已接纳帧替换。libfprint 有 `fpi_device_set_nr_enroll_stages()`；保留 12 是本地选择，动态阶段数的 fprintd/前端行为仍需验证，不是框架只能静态设置。
+- 两条录入路径各使用本地连续拒绝候选预算 4：Stage-2 通过后的候选因本路径特征数量、去重、engine 提取或序列化检查失败而拒绝时，不入池、不推进阶段；前三次报 `FP_DEVICE_RETRY_GENERAL`，第四次以 `FP_DEVICE_ERROR_GENERAL` 结束录入，绝不强制接纳，接纳候选后清零。它不是总尝试次数上限，也不是 Windows `MAX_ENROLL_TRY` / `REDUNDANT_*` 的完整复刻；Windows 已观察的 `HIGHLY_SIMILARITY` 不入池但计数增加，与 Linux 拒绝时不推进阶段不同。
+- feedback、second chance、AGC 默认关闭，只能由精确环境变量 `=1` 显式打开。
+- 电源和生命周期：EH575 禁用 runtime autosuspend；捕获结束有 shutdown；cancel、close、校准超时和长时间轮询有边界处理。
 
-| 编号 | 项目 | 价值 | 工作量 | 风险 |
-|---|---|---|---|---|
-| P1-B | 录入相似帧拒绝（HIGHLY_SIMILARITY 移植） | **高**（精度/覆盖） | 1 天含标定 | 中 |
-| P1-A | 校准内存缓存 + 快路径 open | 中（鲁棒性为主） | 半天 | 中低 |
-| P2-C | 静默期自适应轮询 | 中（失敏缓解） | 0.5 小时 | 低 |
-| P2-D | SSM 状态名日志 | 低（可观测性） | 0.5 小时 | 无 |
-| P3-* | 研究项（不进驱动） | — | — | — |
+## 近期已完成
 
----
+- Windows 型号 5 提取链已在 `libfprint/libfprint/drivers/egis0575-engine.c` 逐函数移植，并有合成 golden vectors。
+- issue #1 中发现的双向背景差分和 signed remap 已进入当前驱动。
+- PR #3 的跨 action 校准 reset/fallback 方向已进入当前驱动。
+- v5 payload 解析已有尺寸、通道、记录长度、特征数量和版本校验。
+- 录入不可用/重复候选使用上述连续拒绝上限；Stage-2 轮询失败不计入该预算。
+- v5 verify 在任一有效 probe 对 gallery 达到 `votes >= 5 && score >= 660` 时逐帧成功收尾。已开始的按压回合若抬指或在收到帧时触发 1400ms 回合超时：存在至少一个有效 probe 但没有通过 pair 时为 `NO_MATCH`（包括零票/低票）；没有有效 probe 时为 `RETRY`。真正尚未开始接触的 idle verify 保持等待。该 1400ms 检查不是包含 USB、校准和关闭的全 action deadline。取消或异常后的 engine gallery/probes/raw 会在下一次非 VERIFY action 前清理，避免残留状态进入录入或 capture。
+- v5 engine 的 success/no-match/retry 已抽成纯 verdict 规则并有边界测试；所有 pair 的最大 votes 独立于最高 score pair 记录。普通 v3 的 335/150 判决仍是另一套路径。
 
-## P1-B 录入相似帧拒绝
+## 录入候选可观测性（当前主实现）
 
-**来源**：windows-enrollment.md §3/§6——Windows 的 UpdateEnrollment 对
-每帧做 HIGHLY_SIMILARITY 判定（SIMILARITY_THRESHOLD 门），同位置重复
-按压**不入池**，等效提示换位置。
+统一 debug 行 `Enroll candidate:` 仅记录观测，不改变门限、12 阶段或首个合格非重复候选即接纳的策略：
 
-**问题**：我们 12 帧模板库可以全部来自同一按压点（test-enroll-verify.sh
-虽提示换位置但不强制），位置覆盖退化 → 偏心验证按压分数下降（真机
-冒充余量仅 15 分的一部分原因）。
+- 上下文：`action=enroll`、`path=v3/v5`、`stage=N/12` 和 `candidate`。后者是当前阶段的 **Stage-2 评估计数**，包含 Stage-2 失败后继续轮询的帧，不是独立按压数或拒绝预算。
+- 原因：`reason=stage2-reject/features-low/features-high/exact-duplicate/same-spot/engine-extract-failed/serialize-failed/accept`。`features-high`、`exact-duplicate` 适用于 legacy；`engine-extract-failed`、`serialize-failed` 适用于 engine。v5 使用同位置重叠门，没有单独的精确重复检查。
+- 质量：`stage2=accept/retry`、`grain` 百分比、`ridge` 像素数、NBIS `minutiae` 数、p5..p99 `stretch` 端点；另记 `features` 和适用时的 engine `binarize` status。未提取或不适用的值为 -1；binarize status 是观测字段，不是新增质量门，也不能据此声称与 DLL 原生质量等价。
+- 重叠：`similarity`、`threshold`、`pairs`、`matched_stage` 关联当前路径的分数、门限、对应配对数与已记录的重叠/重复阶段（1 起，0 表示未记录匹配）。v5 分数与 pairs 来自同一最高分平移桶，再取已录帧中的最高分；不能将该分数与 legacy 分数横向比较。尚未评估时的零值也不是候选独立性的证明。
+- 预算：`rejects=N/4` 是本路径连续拒绝计数。`stage2-reject` 只增加 Stage-2 评估计数，不消耗该预算；`accept` 在清零预算后记录。第四个被拒候选终止录入，不存在“拒绝四次后照收”。
 
-**实现**（改动集中在 `on_frame_accepted_enroll`）：
-1. 新帧通过 Stage-2 质量门后、写入 `enroll_feats[enroll_stage]` 前，
-   对已录各帧跑 `egis0575_m_score(new, pooled[i])`；任一分数 ≥
-   `EGIS0575_ENROLL_SIM_THRESHOLD` → 拒绝入池。
-2. 拒绝时：`enroll_stage` 不推进，`fpi_device_enroll_progress` 带
-   `fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER)`（提示挪位置）。
-3. **先标定后启用**：写 `scripts/calibrate-enroll-sim.py`，用 datasets/
-   现有数据集统计两类分布——同人跨按压帧对分（下界）vs 同点重复按压
-   帧对分（上界），取分离点。预期两分布有重叠区，阈值取跨按压分布的
-   P90 保守值；`EGIS0575_ENROLL_SIM_THRESHOLD` env 可调，0 = 关闭。
-4. **防卡死**（对应 Windows 的 MAX_ENROLL_TRY）：连续 4 帧被拒后本阶段
-   放宽接受（接受并 fp_dbg 记录），保证录入总能完成。
+该诊断不转储原始图像或描述子，但指标仍可能敏感，不能宣称匿名或隐私无风险；其他独立调试转储功能不由此关闭。
 
-**验收**：
-- 标定脚本输出两分布报告（留档 docs/ 或 datasets 报告）
-- 真机录入 12 帧，模板库两两分均值下降（覆盖更广的离线证据）
-- 录入总按压次数 ≤ 16（12 + 最多 4 次拒绝）
-- 真机 verify 4/4 通过（与当前基线持平或更好）
+历史 `enroll-sim-calibration.txt` 的 23 次按压 / 130 帧仅对应旧 legacy 数据集：同按压 312 对的 p10=1889，同指跨按压 39 对最大 642，650 对后者误拒 0/39。它不是当前 matcher 的安全证明，不是真实 FAR/FRR，更不是 v5 重叠分或两个 650 同尺度的标定。
 
-**风险**：阈值错标伤录入体验 → 用保守值 + env 逃生门 + 连续拒绝放宽。
+证据锚：本地 `libfprint/libfprint/drivers/egis0575.c` 的 `log_enroll_candidate`、`enroll_observe_stage2`、`enroll_reject_candidate`、`enroll_frame_is_usable`、`engine_prepare_enroll_candidate` 和 `engine_similarity`；动态阶段 API 见 `libfprint/libfprint/fpi-device.c`。Windows 观察及差异见 [windows-enrollment.md](windows-enrollment.md) §3/§6。以上是源代码/既有文档范围内的描述，不替代真机验收。
 
-## P1-A 校准内存缓存 + 快路径 open
+## 下一步
 
-**来源**：protocol.md §4C——Windows 从不跑标定链（PHASE_1/3/5 + 72 读），
-每会话只用 8 条命令上传**主机侧缓存**的校准块；传感器上电自标定。
+1. **模板和生命周期测试**：继续补齐 v5 payload round-trip、截断、错误 header、错误尺寸、异常 count、dispatch、cancel/dispose 和短 probe finalize 的纯合成测试。
+2. **采集质量可观测性验收**：在授权回归中核对上述录入原因、每阶段 Stage-2 评估计数和连续拒绝预算；结合已有 engine 的 probe/gallery 数、best score/votes 诊断定位失败，不改变门限，也不因新增日志就宣称真机验收完成。
+3. **质量选择优化（研究，未启用）**：研究在固定门限下保留更高质量的录入帧和 probe 帧，优先使用现有 Stage-2/原生质量观测和日志，不放宽 minutiae、特征数量或匹配阈值。复合质量排名尚未实现为接纳策略，当前仍保留首个合格非重复候选；原生 class 3 对拍不等于真机质量或活体能力通过。
+4. **真实设备验收（部分完成）**：本机 SFX14-41G 已用独立 v5 模板检查默认质量路由、shadow、rescue 开启和取消收尾，见 [限定结果](windows-engine-pipeline.md#8-local-hardware-checks)。仍缺同序 rescue 关闭对照、跨设备与 fprintd/PAM 集成验收；用户选择暂时保留默认配置、不继续开关实验。native 替换因 shadow 分歧暂停，AGC 也未验证。未修改系统安装或 PAM。原始帧和模板不入仓库，统计按需记录并审查后分享；指标仍可能敏感，不能保证匿名。
 
-**诚实定位**：实测我们的完整 A 链只要 ~385ms（settle 150 + 校准链 176 +
-上传/POST_CAL ~60），快路径延迟收益仅 150–200ms，用户无感。真实收益：
-- **鲁棒性**：二次 open 跳过 72 读 → 消除"校准块损坏检测→重试"路径
-  的再次暴露（§8.3 的损坏只在读取时发生）
-- **总线流量**：少 ~38 包 + 一次 5356B 读，降低传感器负担
-- 与已验证机制同型：claim 回收重传校准（20s 156 次零超时）证明
-  "73 重传即恢复成像"，无需 97 复位——这正是 Windows 快路径的原理
+## 安全约束
 
-**实现**：
-1. `egis0575_finish_close` 保留 `self->calibration`（进程内缓存；
-   注释"sensor state across close is unknown"的担忧已被 §4C 证据推翻）
-2. `dev_open`：有缓存 → 新增 `SM_FAST_OPEN` 路径：AGC 寄存器写（61
-   0a/0c/50 族，取自 POST_RESET 表）→ `73 14 ec` 上传缓存 → `60 40` 式
-   确认轮询（复用现有 60 00 轮询）→ POST_CAL 头 → 预热帧
-3. **失效条件**（回退完整 A 链）：传感器健康看门狗触发、超时恢复
-   （timeout_recoveries）、校准块损坏标志、transport wedge 恢复后
-4. 不做磁盘持久化（驱动写文件上游不可行——审查 A2 的教训；进程内
-   缓存已获主要收益，fprintd 常驻进程生命周期内有效）
+- 不降低 `660/5`，不通过“所有输入拒绝”伪造修复。
+- 不默认开启 feedback、second chance 或 AGC。
+- 不把历史 335/150/650、单机样本或旧 feedback 回放当作当前安全证明。
+- 不读取、迁移或自动删除用户模板；不修改 PAM。
+- 合成测试证明代码路径，不证明真实 FAR/FRR。
 
-**验收**：probe.sh 连续两轮 open，第二轮日志无 PHASE_1/72 读；
-enroll→verify 端到端回归通过；人为触发看门狗（EGIS0575_PGM 长会话）
-后回退完整链并恢复。
+## 可复现门禁
 
-## P2-C 静默期自适应轮询
+无设备环境至少运行：
 
-**来源**：protocol.md §7——Windows 占空比 <0.1%（静默期零轮询）；
-我们固定 230ms（~7%）是 §8.6 长会话失敏的诱因之一。fprintd 语义要求
-报手指状态 → 不能照抄静默，但可以分档。
+```sh
+meson setup build-ci libfprint \
+  -D introspection=false -D doc=false -D installed-tests=false \
+  -D gtk-examples=false
+meson compile -C build-ci
+meson test -C build-ci --suite=unit-tests --print-errorlogs
+meson test -C build-ci egis0575 egis0575-matcher egis0575-engine egis0575-quality --print-errorlogs
+make -C tools egis0575-feedback-eval
+./tools/egis0575-feedback-eval --self-test
+python3 scripts/egis_matcher.py --self-test
+```
 
-**实现**：无手指活动 ≥30s → 轮询间隔放宽到 500ms（占空比 ~3%）；
-任何手指事件/动作开始 → 立即回 230ms。改动点：帧循环的 delay 常量
-变动态值（一个 idle-since 时间戳 + 两档间隔）。
-
-**验收**：30 分钟 soak（无指）日志统计两档分布；期间随时录入仍能在
-~1s 内响应（500ms 档的手指响应延迟可接受）；失敏发生率对比历史。
-
-## P2-D SSM 状态名日志
-
-journal 里 `SM_STATES_NUM entering state N` 无状态名——`fpi_ssm_new`
-的 state_name 回调没接。补一个状态名表（SM_* → 字符串），可观测性
-收益，零风险，与上述任一项同车提交。
-
-## P3 研究项（独立于驱动，不进生产代码）
-
-- **`98 00` / `90 00` 命令真机探测**：DLL 的 fp_tz_secure_set_power_off
-  路径疑似 `98 00`（纯写无响应）。用 tools/hwpoll.py 式独立脚本 A/B
-  探测（先 pcap 复核调用语境），若确认是下电命令 → 评估长静默期省电
-  （与 P2-C 组合）。风险：未知命令可能挂死传输 → 只在可 reset-sensor
-  的实验环境做
-- **验证期模板回馈**（Windows 'AE' blob，169959B）：~~涉及模板变异 +
-  上游不可行 → 仅作研究记录~~ **已实现进程内内存版**（2026-09-14，
-  master 未发布）：高置信匹配帧回授内存模板库（每指纹 16 帧上限，
-  同点去重，FIFO 只淘汰回授帧），随 fprintd 进程生命周期有效；磁盘
-  持久化与上游化仍不可行（同校准缓存的论证），fprintd 常驻
-  （`fprintd -t`）可跨会话保留。真机回归后评估 FRR 收益
-- **校准块布局逆向**（Zone1/Zone2 坏点表 + VDM 参数）：对驱动无直接
-  收益（透明 blob 已够用），仅当未来需要跨机型校准迁移时再投入
-
-## 明确不做（及理由）
-
-| 项 | 理由 |
-|---|---|
-| 变长录入（MIN/MAX_ENROLL_COUNT） | libfprint `nr_enroll_stages` 为类初始化静态值；现状"坏帧不推进"已近似，上游不可行 |
-| 校准磁盘持久化 | 驱动写文件上游不可行（审查 A2 教训）；进程内缓存已获主要收益 |
-| 中断端点 finger-down 通知 | Windows 实测未用（§7），固件能力存疑（EGIS_WAIT_INTERRUPT 字符串可能属非 USB 形态） |
-| 复刻 Windows 静默期零轮询 | fprintd 语义要求持续报手指状态 |
-| `60 01` 硬件在检 | 真机实测对按压无反应（§6，1199 次恒 0x01） |
-
-## 实施顺序与回归矩阵
-
-1. **P2-D**（半小时，热身 + 消除日志噪声）
-2. **P1-B 标定脚本 → 驱动实现 → 真机录入/验证回归**（核心项）
-3. **P1-A 快路径 → probe 双轮 + 看门狗回退验证**
-4. **P2-C 自适应轮询 → 30 分钟 soak**
-
-每步完成后回归矩阵：`bash -n` 全脚本、ninja 零警告、probe.sh 20s 健康
-三指标（预热 3 帧/零超时/干净取消）、enroll→verify 4 连测、（P1-A/C 后）
-30 分钟 soak。全部完成后按 v0.2.1 打 tag 发版（模板格式变更 + 本轮
-健壮性修复 + 优化一起进包）。
+sanitizer 构建执行同一组 EH575 测试。introspection/umockdev 回放、真实 USB、fprintd 全链路和安装后包验证属于独立环境，当前不由合成门禁替代。

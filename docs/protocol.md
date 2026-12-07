@@ -1,9 +1,23 @@
 # EgisTec EH575 (1c7a:0575) USB 通信协议
 
-> **状态：已定案。** 本文档是 EH575 驱动开发的协议基准，全部条目经四源交叉验证，
-> 其中标"真机验证"的条目在 2026-09-12/13 真机会话中确认。驱动随
-> [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575) 仓库分发
-> （`libfprint/` 子树）· AUR `libfprint-egis0575`。
+> **安全 / SECURITY：历史版本已报告实际误接受。** 用户曾在本地 `0.2.2-1.1`
+> 上用不同/未录入手指也得到 `fprintd verify-match`。确切根因尚未证实，该历史
+> 版本不安全，不应依赖其认证。此警告取代旧 KDE 级/安全已验证的全局结论。
+> 当前安装仍为 `0.2.2-10`，不是上述报告版本；本轮未替换系统库或改动 PAM。
+> 独立 `build-check` + 新 v5 模板已有有限本机正负检查，但安全验收未完成，见
+> [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)。历史统计
+> 不适用于新预处理/匹配器，既不是 FAR 保证，重录本身也不是安全证明。
+>
+> **协议证据与修复状态分开**：下文四源比对及标注日期的 USB 真机观测保留为
+> 协议基准；本轮背景/录入门、v3 legacy 路径和 v5 engine 路径均有代码与合成测试。
+> 驱动、legacy matcher、engine 提取/matcher/rescue、原生质量、离线工具及 Python
+> 合成策略自检通过，单测套件也有 ASan/UBSan 通过记录。合成测试不等于真机/FAR
+> 证明；legacy/v3 的 335/150/650 保留但未重标定。v5 保持 5/660；图像重算 rescue
+> 仅使用验证期实时 probe 图像，原生质量提供 shadow/native 路由，两者都默认关闭、
+> 仅以显式试验开关启用，不改变 v5 模板格式。
+> 驱动随 [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575)
+> （`libfprint/` 子树）分发；本轮主机经 DMI 核对为 Acer Swift SFX14-41G（EH575），
+> 不是 SF314-43/-59 验收，单机有限检查不能证明普遍修好。
 > [English version](protocol.en.md)
 
 四源交叉验证：topni1 fork（真机验证）、Animeshz 逆向档案（pcap + Ghidra）、
@@ -70,7 +84,9 @@ championswimmer EH577 工程（2026-06 最新）、python-egistec-eh575（独立
 ### A. 校准流程（topni1 流程；EH575 出图的**必要条件**，生产路径）
 
 ```
-A. 读校准（首次 open 现场读取；之后主机侧缓存、跨 close 复用，见 §4C/§7）
+A. 每个新 action 重新完整初始化（旧有效块仅保存为 last_session_cal fallback）
+   0. PRE_RESET_PACKETS（既有 3 包，含 97 00 00）
+      → 轮询 60 00 直到 resp[5]!=0x00，再开始读链
    1. PHASE_1（16 包，含寄存器配置 + AGC 设置）
    2. 轮询 60 2d 直到 resp[5]==0x05
    3. PHASE_3（2 包：62 67 03 / 63 33 03 73 10 01）
@@ -122,13 +138,20 @@ Windows 完整会话初始化只有 **8 条命令 + 5356 字节校准上传**，
 均为 0。传感器上电后固件自行运行内置标定（DLL 字符串佐证：
 fp_tz_secure_pre_calibrate、tz_calibrate_dvr、et5xx_calibrate_bad_pixel、
 Zone1/Zone2 坏点统计、vdm hw/target mean），topni1 的 A 链正是把这个
-结果读出来（72）再显式回传。我们的驱动最初与 topni1 同型（每 open 现读现传）；v0.2.1 起已实现
-主机侧校准块缓存：校准块跨 close 保留（传感器健康看门狗触发、损坏
-检测、dispose 时丢弃），后续 open 直接经 73 14 ec 回传、无需重跑读链，
-失效策略为看门狗触发时重读——与 Windows 同型（见 §7）。
-2026-09-15 起（模板 v2）校准块进一步随录入模板持久化：fprintd 的
-print 存储承担了 Windows 注册表缓存的角色，传感器侧读数失效
-（§8 第 3 条的会话后全零块）时直接上传模板内副本，恢复瞬时完成。
+结果读出来（72）再显式回传。我们的驱动最初与 topni1 同型（每 open 现读现传）；
+v0.2.1 曾采用跨 close 主机缓存、后续 open 直接上传的快路径，现已撤回为
+**仅作恢复 fallback**：每个新 action 把旧有效块保存到 `last_session_cal`，
+再运行 reset/poll/read/reset/upload 完整链，不以旧缓存跳过现场读取。
+precal reset 复用既有 `PRE_RESET_PACKETS` 与 `60 00` 完成轮询，不另造复位包。
+同 action 内捕获预算耗尽后的重 arm 仍可能走 upload-only，不能与新 action
+启动混同，也不表示每次 poll 都重读校准。
+历史上自 2026-09-15 的模板 v2 起，校准块随录入模板持久化。本轮 v3 保留
+该校准 fallback 能力，但不兼容旧 v1/v2（见 §6 本地模板边界）；不得为提取旧
+校准而绕过版本拒绝。破损读取第 2 次优先有效 v3 模板内嵌副本，否则用
+previous-session 副本，经完整初始化链恢复并检查首次 warmup（§8 第 3 条）。
+校准读取必须完整收到 5356 字节；传输出错或短读（含零字节）即丢弃当前缓冲，
+不覆盖上一有效 fallback。完整链入口清除背景并重新预热 3 帧，含同 action 的
+watchdog 恢复，避免中途重初始化绕过 adopted 块自检。
 
 ## 5. 采集循环
 
@@ -144,13 +167,52 @@ print 存储承担了 Windows 注册表缓存的角色，传感器侧读数失�
   真机实测对按压无反应（1199 次轮询恒 0x01），Windows 也不依赖它（§7）
 - 软件判据（各实现对比）：
   - topni1：相邻像素差平方均值 (100, 1000) 开区间
-  - championswimmer（本驱动采用）：暖背景扣除后三门同判存在——
+  - championswimmer 三门框架（本驱动采用）：当前
+    `calculate_finger_heuristics` 有背景时用 `ABS(val-bg)`、无背景用原值，
+    仅差值/原值 `>15` 的像素参与 coverage 与 intensity；三门同判存在——
     coverage ≥18% 且 intensity ≥10 且 raw_finger_pixels ≥800
-    （EGIS0575_PRESENCE_MIN_*，egis0575.h）。EH575 数据集验证：
-    无指帧 coverage 最高 17% vs 手指帧最低 19%，边界干净（56 指/450 空帧）。
-    帧"可用"另有 Stage-2 质量门（中值降噪+stretch5 后 grain<6%、
-    0<minutiae<10、ridge>4000，见 egis0575.h Stage-2 注释块）
+    （EGIS0575_PRESENCE_MIN_*，egis0575.h）。历史 EH575 数据集验证：
+    无指帧 coverage 最高 17% vs 手指帧最低 19%（56 指/450 空帧）；仅为旧
+    管线历史边界，不适用于新 signed-centered 预处理，须重测。
+    帧“可用”默认另有 Stage-2 质量门（中值降噪+stretch5 后 grain<6%、
+    0<minutiae<10、ridge>4000，见 egis0575.h Stage-2 注释块）；仅 v5 显式
+    `EGIS0575_ENGINE_QUALITY=native` 改用 model-5 class 3 加基础防护，`shadow`
+    只观测；两个试验模式默认关闭
   - python：np.std > 31.0
+
+### 本轮背景/录入与本地模板边界（已实现，合成回归通过，真机待验收；非 USB 线格式）
+
+- 图像用 `CLAMP(128+val-bg,0,255)`，无背景保持原值，padding 复制行末。
+  warmup 要求**连续 3 个完整、非均匀且 `std<10` 的空闲帧**；复用既有
+  PHANTOM 的 4 秒期限，未取得则干净失败并提示移开手指后重试。stuck-presence
+  超过 4 秒不得以结构化帧刷新背景，继续等真实抬手/空闲基线。
+- legacy/v3 的实际 C matcher 合成特征复现中，多 probe 点复用单一 gallery 特征可得
+  **390 > 335**，second chance 关闭也如此；这不是完整 NBIS+USB 误接受证明，
+  更未证明用户实际报告的全部根因。加固策略为聚类前**双向互为唯一最近邻**，
+  两方向均拒绝并列；双方均 **11..120** 特征。录入低特征/重复候选连续拒绝的
+  前三次提示重试，第四次失败，绝不强收；Stage-2 轮询失败不计入该候选预算。
+- legacy/v3 的 best **335** / agree **150** / 同点拒绝 **650** 不降，但未为新管线/匹配器
+  重标定。feedback 与 second chance 默认 **OFF**，分别仅精确
+  `EGIS0575_VERIFY_FEEDBACK=1` / `EGIS0575_SECOND_CHANCE=1` 开启。学习须同一
+  probe 对原始 `n_enrolled` 帧严格通过且自身 best **≥365（335+30）**；不以
+  其他 probe 的 action 成功授权，不由回授帧自证，原始录入帧始终锚定。
+- **v3 是主机本地模板版本，不是传感器 wire format**：tuple 仍为
+  `(yaa(qqyay)ay)`，版本 **3** 明确标记 signed-centered 管线与新 matcher 策略，
+  固定默认几何并保留内嵌校准 fallback。加载拒绝每帧特征数 <11 或 >120、重复帧
+  （与特征顺序无关）、重复坐标、非法取向及图像范围外坐标。非默认
+  `EGIS0575_ACTIVE_WIDTH` 仅供采集实验，enroll/verify 返回 `NOT_SUPPORTED`。
+  旧 v1/v2 无预处理标记且不兼容，报 `DATA_INVALID`；
+  绝不自动删除/迁移，也不读取用户原始数据。用户决定后才手动删除旧录入并
+  重录；本轮未系统安装，独立 v5 的有限正负本机检查不覆盖 legacy/v3 验收，
+  重录不代表安全。
+- **v5 是独立的主机本地 engine 模板**：显式 `EGIS0575_ENGINE=1` 选择 v5 录入，
+  `(y aay)` 保存 model-5 feature payload，验证按模板类型分派。任一有效 probe 与
+  gallery 帧同时达到 `votes >= 5 && score >= 660` 即成功早退，否则最多收集
+  6 个 probe。已开始的按压回合在抬指或帧回调检查到 1400ms 回合超时时收尾：有
+  有效 probe 但无通过 pair（含零票/低票）为 `NO_MATCH`，没有有效 probe 才为
+  `RETRY`；未接触的 idle verify 继续等待。1400ms 不是整个 action 的总期限。
+  rescue 仅以显式开关保留实时 probe 图像上下文，从不序列化，与既有 v5 payload
+  兼容。录入仍为本地固定 12 阶段和重叠拒绝策略，不是完整 Windows 录入移植。
 
 ## 7. Windows 在线行为实证（2026-09-13，vmware-0.pcap 57 秒会话分析）
 
@@ -167,29 +229,32 @@ print 存储承担了 Windows 注册表缓存的角色，传感器侧读数失�
 活动后空闲 230ms ~7% 占空比；静默 30 秒后降 500ms ~3% 占空比）+
 驱动内传感器健康看门狗
 （10 分钟预防性重初始化 + weak-press 失敏检测自动重跑校准链）+ 校准块
-跨 close 主机侧缓存（Windows 同型，§4C）；硬挂死
+主机侧 fallback（新 action 仍完整初始化，§4C）；硬挂死
 场景用手动 `scripts/reset-sensor.sh`。
 
-## 8. 已知陷阱（全部真机验证，2026-09-12/13）
+## 8. 已知陷阱（历史真机观测，新修复待验收）
 
 1. **每次 claim 的 5356 字节大读配额**：同 topni1 报告。对策已验证：接口
    release+re-claim 后**重传校准**（POST_RESET→73 14 ec→写 5356B→ack→POST_CAL），
-   20 秒 156 次回收零超时；每 claim 配额从 6 帧放宽到 200（更激进的重传
-   3.5 分钟 1865 次会导致固件挂死，见 comparison.md §7）
+   20 秒 156 次回收零超时；每 claim 的本地防护预算从 6 帧放宽到 200（更激进的
+   重传在 3.5 分钟内达 1865 次会导致固件挂死，见 comparison.md §7）。200 不是
+   已证实的硬件读帧上限；累计计数跨 action 保留，仅成功的首次 claim 或 re-claim
+   清零，action reset 不重置该预算
 2. **bulk 端点 FIFO 残留会错位后续会话**：进程在半截响应处退出后，下个
    进程 PHASE_1 第一包即超时。对策：`USBDEVFS_RESET` 软复位
    （scripts/reset-sensor.sh，uaccess ACL 即可，无需 root）
 3. 校准块读取有损坏案例（尾部 ≥100 相同字节，实测 0x3f；2026-09-14/15
    实测新形态：会话后读取返回**全零块** = 固件校准 RAM 失效，固件在后台
    以秒~分钟级重建（链内 97 软复位不能加速；驱动内 USB 端口复位反而使
-   后续轮询数分钟不收敛，plain 等待是可靠愈合方式））——驱动检测后
-   自动恢复（2026-09-15 定稿：先立即重读吸收瞬时损坏 → v2 模板内嵌
-   校准块副本走完整开链（寄存器相 + 97 复位 + 上传，首个预热帧做
-   结构自检，失败自动退回重读档）——Windows 主机缓存的 fprintd
-   存储形态 → 无内嵌副本时 1Hz 耐心重读直至固件重建完成；相位轮询
-   不收敛（快速连续会话簇后出现过，2026-09-16）同样进入该重试链，
-   上限 7 次仍失败才报错；每次读取记录头/尾字节供判别"FIFO 残留的
-   帧数据"与"固件侧无效块"两类成因）
+   后续轮询数分钟不收敛，plain 等待是可靠愈合方式））——以上保留为历史
+   观测。当前恢复策略（扩展单测/真机回归待确认）：首次破损立即重读；第 2 次
+   优先有效 v3 template-embedded，否则 previous-session（`last_session_cal`）副本，
+   重跑复位/轮询与寄存器相，再以副本替代 `72` 读，随后复位并上传。
+   adopted 块首次 warmup 若全 0 或全 FF，拒绝该块，清除 current 与 last
+   缓存并继续有上限重读，不在 warmup 无限等待；无可用副本或采用失败则
+   以 1Hz 重读。相位轮询不收敛（2026-09-16 快速连续会话簇后曾出现）
+   同样进入重试链，恢复上限仍为 7 次；每次读取记录头/尾字节，作为区分
+   "FIFO 残留的帧数据"与"固件侧无效块"的线索，而非单独定因证据。
 4. 无校准 → 全零帧（§4B）；`73 14 ec` 裸发二次挂死传输
 5. `63 01 02 0f 03` 响应 9 字节（§2）
 6. **长连续轮询渐进失敏**：>10 分钟级连续轮询使按压 coverage 从 50% 衰减
@@ -212,12 +277,16 @@ print 存储承担了 Windows 注册表缓存的角色，传感器侧读数失�
    故障发生在 libusb open 之前（枚举层），驱动内探活逻辑无从介入——
    正确修法在电源管理层，不在协议层
 
-## 9. 系统级验收（2026-09-13 00:39）
+## 9. 历史系统集成观测（2026-09-13 00:39，非当前安全验收）
 
-传感器健康态下 fprintd 全链路：`probes=1 best_score=1086/300 => MATCH`
-（修复前引擎 + 旧阈值 300——现行阈值 335，见 windows-engine-tables §7），
-coverage 51%。早退判定（~2s）+ 多 probe 收集 + 双帧一致判定全部生效
-（matcher 细节与阈值标定见 windows-engine-tables.md）。
+传感器健康态下 fprintd 全链路曾记录：`probes=1 best_score=1086/300 => MATCH`
+（修复前引擎 + 旧阈值 300——本轮保留 335，未按新策略重标定；见
+windows-engine-tables §7），coverage 51%，早退约 2s。此记录仅说明当时
+早退、多 probe 收集与双帧一致路径走通，不验证新预处理/匹配器或 FAR。
+历史本地版本 `0.2.2-1.1` 已有异指 `verify-match` 报告且不安全，确切根因未定案；
+当前安装仍为 `0.2.2-10`，本轮未替换系统库或改动 PAM。独立 `build-check` + 新 v5
+模板已有有限正负本机检查，但不构成 FAR/FRR、Windows parity 或 legacy/v3 验收，见
+[Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)。
 
 ## 10. 尚未逆向的部分
 

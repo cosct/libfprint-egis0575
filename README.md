@@ -1,46 +1,93 @@
 # libfprint-egis0575 — EgisTec EH575 (1c7a:0575) Linux 指纹驱动
 
 > [English version](README.en.md)
+>
+> **安全 / SECURITY：历史版本已报告实际误接受。** 用户曾在本地 `0.2.2-1.1`
+> 上使用不同/未录入手指也得到 `fprintd verify-match`。确切根因尚未证实；
+> 该历史版本不安全，请勿依赖其进行安全认证，并保留密码等替代认证方式。
+> 本警告取代旧版“达到 KDE 解锁水准/安全已验证”的全局结论。报告针对历史
+> `0.2.2-1.1`，不是当前安装的 `0.2.2-10`。本轮修复尚未系统安装，独立
+> `build-check` + 新 v5 模板已有有限本机检查，但安全验收仍未完成；重新录入
+> 本身不是安全证明。历史统计不适用于新的预处理/匹配器，不构成 FAR 保证。
 
-让 EgisTec EH575 指纹传感器（Acer SFX14-41G 等机型）在 Linux 上真正可用
-（识别精度达到 KDE 解锁水准）。驱动源码随本仓库分发（`libfprint/` 子树，
-含上游 libfprint 完整历史），逆向研究与工程决策全部留档 docs/，最终目标
-是产出可提交给 [libfprint 上游](https://gitlab.freedesktop.org/libfprint/libfprint)的驱动。
+本项目为 EgisTec EH575 指纹传感器（Acer SFX14-41G 等机型）开发 Linux 驱动。
+驱动源码随本仓库分发（`libfprint/` 子树，含上游 libfprint 完整历史），逆向
+研究与工程决策留档 docs/，最终目标是产出可提交给
+[libfprint 上游](https://gitlab.freedesktop.org/libfprint/libfprint)的驱动；
+目前不能宣称达到安全解锁标准。
 
 ## 安装
 
 - **Arch**：`yay -S libfprint-egis0575`（AUR 与本仓库同名同源）
 - **Debian / Fedora**：[GitHub Release](https://github.com/cosct/libfprint-egis0575/releases)
-  提供 `.deb` 与 `.rpm`（每个 `egis0575-v*` 标签自动构建发布）
+  提供 `.deb` 与 `.rpm`（每个 `egis0575-v*` 标签自动构建发布）。当前 Debian
+  打包的 `Version` 与 `Provides` 版本带 `1:` epoch，`.deb` 文件名不带 epoch
 - **本地开发**：`makepkg -f -i`（根目录 PKGBUILD，从工作树构建）
-- **⚠ 升级注意**：v0.2.0 的模板序列化丢失取向字段，该版本录入的指纹
-  无法通过新驱动验证——升级后请 `fprintd-delete` 删除旧指纹并重新录入
+- **模板升级边界**：v0.2.0 曾丢失取向字段；当前区分 **legacy/v3** 与
+  **engine/v5** 本地模板。旧 v1/v2 未标记预处理语义，与新管线不兼容，须报
+  `DATA_INVALID` 拒绝。不自动删除、迁移，也不读取用户原始指纹数据。只有用户
+  决定后才手动删除旧录入（如 `fprintd-delete`）并重新录入；这不代表误接受已修好。
 
-## 状态（2026-09-13）
+## 当前状态与历史证据
 
-- **驱动已可用**：press 采集架构 + Windows 引擎 matcher 移植，真机
-  （KDE 锁屏 / fprintd / Bitwarden polkit 解锁）验证通过；匹配器验证
-  数字（小样本单机：离线 6 同人/12 异人 FRR/FAR 0%，真机冒充分离余量
-  47——重标定后（阈值 335 vs 峰值 288）；修复前旧引擎为 15，已作废）见
-  [comparison §6/§9](docs/comparison.md#6-windows-引擎移植终局方案)
-- **v0.2.1 优化**：录入同点重复拒绝（Windows HIGHLY_SIMILARITY 移植，
-  阈值 650 真机验证拦截精准）、校准块跨 close 主机缓存（Windows 同型）、
-  两档空闲轮询（230/500ms）
-- **master 未发布**：解锁时延压缩（verify/enroll 动作开始/手指事件后 15s 内
-  120ms 快速轮询 + 按压稳定窗 400→250ms）、验证模板回馈（Windows 'AE' blob 的内存版：
-  高置信匹配帧回授模板库，进程生命周期内越用越贴合，
-  [comparison §6](docs/comparison.md#与-windows-原版的差异)）、
-  模板 v2 内嵌校准块（传感器侧读数失效时上传模板内副本瞬时恢复，见
-  [protocol §8 第 3 条](docs/protocol.md#8-已知陷阱全部真机验证2026-09-1213)；
-  **建议重录指纹获得 v2 模板**，v1 模板仍可正常验证）、
-  验证低票二次机会（默认开：best 过线而 agree 不足时加倍容差重匹配
-  一次，离线回放救回 1 个真手指运行、冒充零翻转，见
-  [windows-agc-threshold §4.1](docs/windows-agc-threshold.md)）、
-  逐帧 AGC 强度闭环（实验性默认关，`EGIS0575_AGC=1` 启用；验证阈值
-  自适应经复核论证不可移植、不做，同文档 §3.3）、**停用 EH575 的 USB
-  自动挂起**（2026-10-11 固件假死事故修复：包 hwdb 不再为 0575 标记
-  ID_AUTOSUSPEND；恢复方法与主机侧额外防护见下方故障排除）
-- **待办**：扩样本调优阈值、多机型反馈、上游化补丁
+- **历史集成结果（非安全验收）**：press 采集 + Windows 引擎移植曾在
+  KDE/fprintd/Bitwarden polkit 走通。旧管线单机离线 6 真/12 假比较的
+  FRR/FAR 0%、旧 C 标定 47 分分离余量（335 vs 288）仅适用于当时数据与
+  版本；不能用于新管线/匹配器，也不能抵消本次实际误接受报告。详见
+  [comparison §6/§9](docs/comparison.md#6-windows-引擎移植终局方案)。
+- **历史优化**：v0.2.1 同点拒绝阈值 650、230/500ms 空闲轮询；后续加入
+  120ms 活跃轮询、250ms 稳定窗、内嵌校准恢复副本及 USB 自动挂起防护。
+  旧跨 close 校准快路径已改为恢复 fallback；电源管理细节见故障排除。
+- **本轮修复已实现，合成回归通过，真机待验收**：互为唯一最近邻、特征数
+  门、反馈/二次机会默认关闭、录入重试上限失败、背景门加固、v3 模板边界，以及
+  Windows 提取链和 v5 engine payload。v5 matcher 已包含 DLL 普通分支和图像
+  重采样 rescue，但 rescue 仅在验证期显式开关下运行；原生 model-5 质量也仅以
+  shadow/native 试验开关提供。两者都没有真机 FAR/FRR 或 Windows 会话验收。
+  当前安装仍为 `0.2.2-10`，系统库与 PAM 均未改动；本地 `pkgrel=11` 仅表示
+  新的未发布构建。独立 `build-check` + 新 v5 模板已做有限本机检查，详情与
+  验收限制见 [Local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)；
+  不能外推到 legacy/v3、其他机型或 Windows parity。
+
+### 本次修复与验证边界（未发布、尚未系统安装）
+
+- **已知证据（legacy matcher）**：实际 C matcher 的合成特征复现中，多个 probe 点复用一个
+  gallery 特征可得 **390 > 335**，关闭 second chance 也会发生。这只证明
+  matcher 层缺陷，不是完整 NBIS+USB 误接受复现，尚未证明实际报告的全部根因。
+- **legacy/v3 待验收匹配策略**：聚类前仅保留双向互为**唯一**最近邻（两方向的
+  并列均拒绝），两组特征数均须在 **11..120**。不降阈值：best **335**、agree
+  **150**、录入同点拒绝 **650** 保留，但未按新管线/匹配器重标定；不是 v5 判决。
+- 在检用 `ABS(val-bg)>15`；图像用 `CLAMP(128+val-bg,0,255)`，无背景均
+  保持原值，padding 复制行末。warmup 须连续 3 个完整、非均匀且 `std<10`
+  的空闲帧，4 秒期限内未取得则干净失败并提示抬手重试；stuck-presence 超过
+  4 秒也不得吸收结构化帧，继续等抬手。低特征/重复录入候选连续拒绝的前三次
+  提示重试，第四次失败，绝不强收；Stage-2 轮询失败不计入该候选预算。
+- legacy/v3 的 feedback 与 second chance 默认 **OFF**，各自仅显式环境变量 `=1` 开启。
+  回授必须是**同一个 probe** 对原始 `n_enrolled` 帧严格通过，且自身分数
+  **≥365**；另一 probe 使 action 成功不构成回授资格。原始录入帧始终锚定。
+  回授去重同时检查与顺序无关的完全重复帧，不能靠“描述子高度重复使自匹配
+  <650”绕过同点门；验证日志的 best 分数现在只报告实际通过/被选中 probe。
+- **v3** 保留 tuple `(yaa(qqyay)ay)`，以版本 **3** 明确标记 signed-centered
+  预处理与新 matcher 策略，固定默认几何；旧 v1/v2 用 `DATA_INVALID` 拒绝。
+  加载时校验每帧 11..120 特征、重复帧（与顺序无关）/坐标、取向及图像边界，
+  保留校准 fallback（详见 protocol §6）。离线评测工具同样只读取 v3，并拒绝
+  旧格式及越界/重复帧。
+  每个新 action 仍完整 reset/poll/read/reset/upload；第 2 次破损读优先模板
+  副本，否则 `last_session_cal`，adopted 首帧全 0/FF 则清缓存并有上限重读。
+- **engine/v5 是独立路径**：显式 `EGIS0575_ENGINE=1` 选择 v5 录入，模板为
+  `(y aay)`，保存 model-5 feature payload；验证按模板类型分派，不套用 legacy
+  的 335/150 或反馈/second chance。任一有效 probe 对 gallery 同时达到
+  `votes >= 5 && score >= 660` 即成功早退，否则最多收集 6 个 probe。已开始的
+  按压回合在抬指或帧回调检查到 1400ms 回合超时时收尾：有有效 probe 但无通过
+  pair（包括零票/低票）为 `NO_MATCH`，没有有效 probe 才为 `RETRY`；未接触的
+  idle verify 继续等待。1400ms 不是整个 action 的总期限。rescue 仅使用显式保留的
+  实时 probe 图像，从不序列化，与现有 v5 payload 兼容。录入仍是本地固定 12 阶段
+  与重叠拒绝策略，未完整移植 Windows 的 HIGHLY_SIMILARITY/REDUNDANT、选帧或合并。
+- **合成回归结果**：驱动 `egis0575`、legacy matcher `egis0575-matcher`、engine
+  提取/匹配/rescue `egis0575-engine`、原生质量 `egis0575-quality`、离线工具
+  `--self-test` 及 Python `egis_matcher.py --self-test` 策略套件通过，单测套件
+  也有 ASan/UBSan 通过记录。测试只使用合成特征/帧，不是真机按压、用户模板或
+  FAR 证明。历史真实帧离线对拍不属于当前真机验收，其分数尺度也未作安全标定。
+  250ms 稳定窗、AGC 默认关不变。
 
 ## 文档导航
 
@@ -52,9 +99,10 @@
 | USB 通信协议与命令语义（CET300 命令集、初始化序列、未解项） | [protocol §2 命令与响应格式](docs/protocol.md#2-命令与响应格式) · [§4 初始化序列](docs/protocol.md#4-初始化序列) · [§10 尚未逆向的部分](docs/protocol.md#10-尚未逆向的部分) |
 | 为什么 swipe/NCC/Bozorth3/SigFM 全不行 | [comparison §5 匹配器实验史：七个方案为何全败](docs/comparison.md#5-匹配器实验史七个方案为何全败2026-09-12) |
 | 匹配器从哪来、系数提取与验证数字 | [windows-engine-tables](docs/windows-engine-tables.md) · [comparison §6 Windows 引擎移植](docs/comparison.md#6-windows-引擎移植终局方案) |
+| DLL 真实管线的逐函数移植与对拍 | [windows-engine-pipeline](docs/windows-engine-pipeline.md) |
 | Windows 怎么做录入（同点拒绝的出处） | [windows-enrollment](docs/windows-enrollment.md) |
 | Windows 实际怎么用传感器（校准缓存、占空比） | protocol §4C 会话实际序列 · §7 在线行为实证（[docs/protocol.md](docs/protocol.md)） |
-| 稳定性：陷阱清单、看门狗、挂死恢复 | [protocol §8 已知陷阱](docs/protocol.md#8-已知陷阱全部真机验证2026-09-1213) · [comparison §7 稳定性工程](docs/comparison.md#7-稳定性工程成果全部真机验证) |
+| 稳定性：陷阱清单、看门狗、挂死恢复 | [protocol §8 已知陷阱](docs/protocol.md#8-已知陷阱历史真机观测新修复待验收) · [comparison §7 稳定性工程](docs/comparison.md#7-稳定性工程历史真机观测新修复待验收) |
 | 录入相似阈值怎么标定 | [enroll-sim-calibration.txt](docs/enroll-sim-calibration.txt) · [calibrate-enroll-sim.py](scripts/calibrate-enroll-sim.py) |
 | 优化路线与已完成项 | [optimization-plan.md](docs/optimization-plan.md) |
 
@@ -66,10 +114,10 @@
    Bozorth3/POC/SigFM/方向场）在本传感器原始信噪比下**全部**无法区分
    同人不同指（[comparison §5](docs/comparison.md#5-匹配器实验史七个方案为何全败2026-09-12)）
 3. 本驱动 = EH577 的 press 采集架构 + topni1 校准初始化（EH575 出图
-   必要条件）+ **Windows 引擎 matcher 移植**（11 取向脊线滤波器组 +
-   512bit 描述子 + 海明/平移簇评分，系数提取自 vendor DLL；小样本
-   离线 FRR/FAR 0%，真机集成验收通过，见
-   [comparison §6](docs/comparison.md#6-windows-引擎移植终局方案)）
+   必要条件）+ Windows model-5 提取链和 v5 feature-record matcher。提取链已按
+   vendor DLL 对拍；matcher 普通分支和图像重算 rescue 已有合成对拍，后者仅
+   验证期显式启用。尚未完成真机验收，不宣称完整 Windows parity，见
+   [windows-engine-pipeline](docs/windows-engine-pipeline.md)。
 4. `01 01 01 → 重跑 PRE_INIT` 是 EH575 的本义错误处理
    （[protocol §4B](docs/protocol.md#4-初始化序列)）
 5. 早前记录的 topni1 `FPI_DEVICE_Egis0575` 笔误经全历史复核**不存在**
@@ -84,6 +132,8 @@
 git clone https://github.com/cosct/libfprint-egis0575 && cd libfprint-egis0575
 meson setup libfprint/builddir libfprint
 meson compile -C libfprint/builddir
+# 正常开发环境下运行驱动单元测试
+meson test -C libfprint/builddir egis0575 --print-errorlogs
 
 # 1) 一次性：装临时 udev 规则获得设备直连权限（要 sudo 密码）
 ./scripts/setup-access.sh
@@ -104,7 +154,16 @@ egis_matcher.py 的特征提取与 eval_sigfm 需 OpenCV，hwpoll 另需 pyusb�
 
 ### 驱动可调环境变量
 
-- `EGIS0575_ACTIVE_WIDTH` — 有效列数（默认 103；已定案无死区，仅供实验）
+通过 fprintd 调试时，变量必须传给**实际加载驱动的 fprintd 服务进程**，仅在
+`fprintd-enroll` 客户端前设置无效。可用 systemd 服务 drop-in 的 `Environment=`
+配置，随后 `systemctl daemon-reload` 并重启服务；确认服务进程对转储目录/文件
+有写权限（也检查服务沙箱限制）。帧、PGM、模板及校准块含生物特征数据，
+**不要上传**，反馈时仅提供已脱敏且不含生物数据的诊断信息。
+
+- `EGIS0575_ENGINE=1` — 显式选择 model-5 engine/v5 录入；默认仍是 legacy/v3。
+  验证按已存模板类型分派，无需为 v5 验证重新设置此变量。两条路径均未完成真机验收。
+- `EGIS0575_ACTIVE_WIDTH` — 默认 103；本轮非默认宽度仅允许采集实验，
+  enroll/verify 返回 `NOT_SUPPORTED`，v3/v5 固定默认几何（待验收）
 - `EGIS0575_SKIP_CALIBRATION=1` — 跳过校准上传走 EH577 式初始化（已知会全零帧，仅 A/B 用）
 - `EGIS0575_PGM_DEBUG_DIR` / `_LOG` / `_INTERVAL_MS` / `_CONTROL` — PGM 数据集采集
   （采集模式下驱动持续转储处理帧，enroll/verify 等动作不会完成——仅供
@@ -113,19 +172,26 @@ egis_matcher.py 的特征提取与 eval_sigfm 需 OpenCV，hwpoll 另需 pyusb�
 - `EGIS0575_LIVE_FRAME_PATH` — 实时帧写单个 PGM（看图用）
 - `EGIS0575_VERIFY_DUMP_DIR` — 验证时转储 probe 与模板库特征数日志（离线匹配分析）
 - `EGIS0575_DISABLE_STRETCH=1` — 关闭 stretch5 对比度增强
-- `EGIS0575_ENROLL_SIM_THRESHOLD` — 录入同点重复拒绝阈值（默认 650；
+- `EGIS0575_ENROLL_SIM_THRESHOLD` — 仅 legacy/v3 的录入同点重复拒绝阈值（默认 650；
   0 关闭。标定见 [enroll-sim-calibration.txt](docs/enroll-sim-calibration.txt)）
 - `EGIS0575_FINGER_SETTLE_MS` — 按压稳定窗（默认 250ms；调小解锁更快但
   不稳定帧更多，A/B 用）
-- `EGIS0575_VERIFY_FEEDBACK=0` — 关闭验证模板回馈（默认开：高置信匹配帧
-  回授内存模板库，随 fprintd 进程生命周期有效；让 fprintd 常驻可跨会话
-  保留——写 `/etc/systemd/system/fprintd.service.d/keepalive.conf`：
-  `[Service]` 段下先 `ExecStart=`（置空）再 `ExecStart=/usr/lib/fprintd -t`，
-  然后 `systemctl daemon-reload`；代价是传感器 24h 低速轮询，由健康看门狗兜底）
-- `EGIS0575_SECOND_CHANCE=0` — 关闭验证低票二次机会（默认开：best 分过线
-  但 agree 帧不足时，用加倍几何容差重匹配一次再判——Windows 引擎尾部的
-  旋转补偿救援路径移植；FAR 侧被不变的 best 阈值封顶，离线回放 36 运行
-  救回 1 个真手指运行、冒充零翻转）
+- `EGIS0575_VERIFY_FEEDBACK=1` — 仅 legacy/v3，本轮策略默认 **OFF**，仅精确 `=1` 显式
+  启用实验性内存回授（真机验收未完成，不表示已安装版本具有该默认值）。
+  同一 probe 必须对原始 `n_enrolled` 帧严格通过且自身 ≥365；完全重复帧
+  （与顺序无关）不参与学习；原始录入帧不可被回授替代，不以其他 probe 的
+  action 成功授权学习。不建议为未验收回授配置常驻服务。
+- `EGIS0575_SECOND_CHANCE=1` — 仅 legacy/v3，本轮策略默认 **OFF**，仅精确 `=1` 显式开启
+  低票加倍容差重匹配；不降 best 阈值。旧回放 36 运行救回 1 真/零冒充翻转
+  仅为历史，对新管线/匹配器无效，也不是安全或 FAR 证明。
+- `EGIS0575_ENGINE_RESCUE=1` — 仅 v5 verify，默认 **OFF**；保留实时 probe 图像并
+  启用按 DLL 对拍的图像重采样/重描述 rescue。不改变录入存储，也不改变
+  `5 votes / 660 score` 判决门；已有合成 DLL 对拍及有限本机检查，验收未完成，见
+  [Local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)。
+- `EGIS0575_ENGINE_QUALITY=shadow|native` — 仅 v5，默认 **OFF**。`shadow` 计算
+  model-5 原生图像分类但不改变接纳；`native` 用 class `3` 加现有基础防护替换
+  v5 NBIS Stage-2 门。class 3 尚有适用域缺口，不能将 shadow 的帧级观测外推为
+  整次 action 结果；这是实验性质量路由，不是活体检测或 FAR 证明。
 - `EGIS0575_AGC=1` — 启用逐帧 AGC 强度闭环（默认关，实验性：
   `et5xx_fetch_dynamic_intensity` 移植，见
   [windows-agc-threshold.md](docs/windows-agc-threshold.md)。遥测字节搭

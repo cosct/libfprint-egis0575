@@ -1,10 +1,29 @@
 # Four Implementations Compared & EH575 Driver Architecture Decisions
 
-> **Status: research concluded.** All architecture decisions are settled and
-> shipped in the published driver
-> [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575) (libfprint/ subtree)
-> v0.2.1 (AUR `libfprint-egis0575`). This document preserves the full
-> decision chain and the experimental evidence.
+> **SECURITY / 安全: the historical false-accept report supersedes old conclusions.**
+> A user reported `fprintd verify-match` with a different/un-enrolled finger on
+> local `0.2.2-1.1`. The exact cause is unproven; treat that build as unsafe and
+> do not rely on it for authentication. This supersedes “research concluded”,
+> KDE-grade, or “security verified” global claims. The current system package
+> remains `0.2.2-10`, PAM is untouched, and new fixes are not system-installed.
+> Limited local build-check v5 checks have completed, but acceptance is incomplete;
+> see [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
+> Neither these checks nor re-enrollment establish safety or FAR/FRR. Historical
+> statistics do not apply to the new preprocessing/matcher.
+>
+> **Current boundary**: the matcher, enrollment/background gates, legacy/v3 policy,
+> and v5 engine payload are implemented. Driver, legacy-matcher, engine extraction/
+> matcher/rescue, native-quality, offline-evaluator, and Python synthetic policy
+> suites pass; unit suites also have recorded ASan/UBSan passes. Synthetic
+> regressions and limited local v5 checks are not Windows parity, SF314-43/-59
+> acceptance, or legacy/v3 validation. Legacy/v3 retains 335/150/650 without
+> recalibration; v5 keeps 5/660. Image-resampling rescue uses only live verify-time
+> probe images without changing v5 templates; it and shadow/native quality require
+> explicit experimental settings and default off. The default NBIS gate, 250 ms,
+> and default-off AGC, feedback, and second chance stay unchanged.
+> This preserves the historical decision chain of
+> [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575)
+> (`libfprint/` subtree), not acceptance of the new repair.
 > [中文版](comparison.md)
 
 ## 1. Architecture overview
@@ -32,54 +51,81 @@ engine matcher (§6).
    size of a power button — terrible UX, and speed/angle/skew all affect
    frame assembly
 
-## 3. Mechanisms ported from EH577 (all shipped)
+## 3. EH577 mechanisms and current changes pending validation
 
-### Capture (one complete fresh cycle per poll)
-- PRE_INIT(29) → POST_INIT(18) with trailing `64 14 ec` frame read; the
-  calibration driver replaces this with the calibration flow
-  (protocol.md §4A), keeping POST_INIT semantics as the error-retry path
-- Claim recycling: on reaching the budget, release + re-claim the interface
-  and re-upload calibration (budget set to 200 frames/claim on EH575, §7.1)
+### Capture (new-action initialization versus same-action polling/re-arm)
+- PRE_INIT(29) → POST_INIT(18) is the EH577/old route. Every new action now
+  saves the old valid block as a `last_session_cal` fallback and runs full
+  reset/poll/read/reset/upload (protocol.en.md §4A/§4C), not direct cached
+  startup re-upload. This does not mean re-reading calibration on every poll
+- Claim recycling: reaching the current claim's cumulative local read-frame
+  budget triggers release + re-claim, which may still only re-upload calibration
+  (200 frames/claim on EH575, §7.1). The counter persists across actions and resets
+  only after a successful initial claim or re-claim, never on action reset
 - Startup hardening: 150 ms settle after claim; first-packet timeout →
   ≤2 claim-recycle retries → clean failure; uniform 2000 ms timeouts
 
 ### Finger presence (software)
-- Warm-background baseline: collect 3 valid empty frames at startup
-  (BACKGROUND_WARMUP_FRAMES=3), otherwise hot-pixel idle frames read as
-  fingers (a deadlock trap)
-- Rolling baseline: recent "no-finger" frames keep overwriting it;
+- Warm-background baseline: the repair requires 3 consecutive full, nonuniform
+  idle frames with std<10 (BACKGROUND_WARMUP_FRAMES=3). Its 4-second deadline
+  fails cleanly with a remove-finger/retry error. Even after 4 seconds,
+  stuck-presence recovery must not absorb structured press frames and must keep
+  waiting for lift/an idle baseline, not timeout-driven background learning
+  (regression validation pending)
+- Rolling baseline: only qualifying no-finger frames may overwrite it;
   refresh gate std<10 (EH577's raw<200 gate is always false on EH575)
-- Criteria: three gates after background subtraction (coverage ≥18% AND
-  intensity ≥10 AND raw_finger_pixels ≥800 for presence; validated with a
-  clean margin on the EH575 dataset, see protocol.md §6)
+- Criteria: `calculate_finger_heuristics` uses `ABS(val-bg)` with a
+  background, otherwise the original value; only values `>15` contribute to
+  coverage/intensity. The three gates remain coverage ≥18% AND intensity ≥10
+  AND raw_finger_pixels ≥800. The original EH575 dataset's clean margin is a
+  historical result, not hardware revalidation of this change (protocol.en.md §6)
 
 ### Per-touch (turn) state machine
-- 400 ms settle (evaluate only after the finger settles); 1400 ms turn
-  timeout (a single press never polls forever)
+- Default 250 ms settle (formerly 400 ms; evaluate only after the finger
+  settles); 1400 ms turn timeout (a single press never polls forever)
 - Frames passing the quality gate are submitted immediately (fast exit);
   failing frames are simply discarded and retried within the turn window
   until it times out
 - After each accepted enrollment frame the waiting_for_lift state bit is
   set; re-arming happens only on a detected genuine lift (event-driven
   lockout, not a timer)
-- Phantom-presence recovery: unconditional 4-second stuck-presence watchdog
+- The 4-second stuck-presence watchdog does not authorize unconditional
+  background replacement; recovery must obey the gate above
+- Repair policy: rejected low-feature/duplicate enrollment candidates do not
+  advance a stage; the first three consecutive rejections request a retry and
+  the fourth fails enrollment, never forces acceptance. Legacy/v3 matcher sets
+  require 11..120 features; v5 has separate engine feature/serialization checks
+  and a local overlap gate (windows-enrollment §6.1)
+- v5 verify completes successfully as soon as any valid probe/gallery pair meets
+  `votes >= 5 && score >= 660`; otherwise it collects at most 6 probes. An opened
+  press turn finalizes on lift or when a frame callback detects the 1400 ms turn
+  timeout: a valid probe without a passing pair (including zero/low votes) means
+  `NO_MATCH`; no valid probe means `RETRY`. Untouched idle verify keeps waiting.
+  The 1400 ms turn limit is not a whole-action deadline
 
 ### Image pipeline (in order)
 1. Full 103×52 width (EH575 has no dead columns, decision §4)
-2. Warm-background subtraction (`val > bg+2 ? val-bg : 0`)
-3. Pad width to a multiple of 4 (104) → `fpi_image_resize` 2x → 208×104
+2. Warm-background centering (`CLAMP(128+val-bg,0,255)`; keep the original
+   value without a background). Replaces the old one-sided clipping
+   `val > bg+2 ? val-bg : 0`, preserving both brighter and darker ridge signals
+3. Copy each row's last pixel to pad the width to a multiple of 4 (104)
+   → `fpi_image_resize` 2x → 208×104
 4. 3×3 median denoise (kills high-frequency speckle, keeps edges)
 5. stretch5 contrast stretch: p5..p99 → 20..245
-6. Stage-2 quality gate (all must pass):
+6. Default Stage-2 NBIS quality gate (all must pass; except experimental v5 native routing):
    - grain < 6.000% (share of pixels with median-filter residual >25,
      stored ×1000)
    - 0 < minutiae < 10 (NBIS get_minutiae; the cap prevents noise from
      minting fake minutiae)
    - ridge pixels > 4000 (below threshold 180 counts as ridge)
-   - Genuine-finger pass rate 86% (48/56); all failures had minutiae=0
-     (blurry frames correctly rejected)
+   - Historical genuine-finger pass rate 86% (48/56); all failures had
+     minutiae=0 (blurry frames correctly rejected). Re-evaluation after this
+     background/padding repair is pending. Only explicit v5
+     `EGIS0575_ENGINE_QUALITY=native` replaces this gate with model-5 class 3
+     plus basic guards; `shadow` observes only. Both default off and do not
+     establish hardware quality or security acceptance.
 
-## 4. EH575 porting decisions (all settled)
+## 4. Historical EH575 porting decisions (security policy needs revalidation)
 
 | Decision | Outcome | Basis |
 |---|---|---|
@@ -88,9 +134,9 @@ engine matcher (§6).
 | Active width | **full 103, no dead zone** | settled by 600-frame column-activity analysis; EH577's 33 dead columns don't exist on EH575 |
 | swipe/press | press | §2 |
 | Claim budget/recycle | ported, budget relaxed to 200 | deadlock prevention; pushing harder hangs the firmware (§7) |
-| settle/turn timing | ported (400/1400 ms) | already tuned on real hardware |
-| Stage-2 gate | ported + retuned on EH575 data | 86% pass rate, blurry frames correctly rejected |
-| Matcher | **Windows-engine port** (NCC rejected) | §5: seven schemes all failed → §6: engine port passes |
+| settle/turn timing | current defaults 250/1400 ms (formerly 400/1400 ms) | existing defaults retained; no timing changes in this repair |
+| Stage-2 gate | ported + retuned on EH575 data | old-pipeline 86% pass rate; new pipeline awaits evaluation |
+| Matcher | v5 function-level DLL port; legacy/v3 coefficient-based scheme with reciprocal-unique hardening | Separate paths; §6's old small sample is not security acceptance, and new policy awaits validation |
 
 ## 5. Matcher experiment history: why seven schemes all failed (2026-09-12)
 
@@ -121,28 +167,40 @@ Note: the EH577 author's NCC matcher very likely has the same FAR problem
 
 ## 6. The Windows-engine port: the endgame
 
-Timeline: architecture recovered from decompilation (2026-09-13, from the
+**“The endgame” is a historical title, not a security conclusion.** The historical
+local `0.2.2-1.1` cross-finger `verify-match` report has no proven full root
+cause. A **synthetic-feature** reproducer in the actual C matcher shows many
+probe points reusing one gallery feature can score **390 > 335**, even with
+second chance off. This is not a complete NBIS-extraction + USB-capture
+false-accept proof; neither full causality nor safety from disabling second
+chance alone follows.
+
+Historical timeline: architecture recovered from decompilation (2026-09-13, from the
 Animeshz Ghidra archive) → coefficient tables extracted from
 EgisTouchFPEngine0575.dll (signature scanning, see
 windows-engine-tables.md) → Python replica iterated to perfect offline
 separation → ported to C in the driver (`egis0575-matcher.c`, pure C, no
 GLib, independently testable).
 
-### Engine pipeline (every parameter traceable to the DLL)
+### Legacy/v3 coefficient-based pipeline and local hardening (not the v5 DLL pipeline)
 1. Flat-field normalization → **11-orientation ridge matched-filter FIR
    bank** (taps extracted from the DLL) → enhanced image + orientation map
 2. Strict local maxima of filter response as interest points + density NMS
    (52% cross-press geometric repeatability)
 3. 512-bit top-tier descriptor: 4×4 regions × 32 orientation bins, DLL
    pyramid weights, main orientation = winning filter orientation
-4. Hamming nearest neighbor (budget 115/512, no Lowe) → translation
-   clustering (match offsets bucketed at 8 px, mode vote — not iterative
-   RANSAC) → angle-mode voting
-5. Windows scoring Σ(128−hamming) − unmatched-feature penalty (h/2)
-6. **Dual-frame gallery agreement** (defeats position-specific accidental
-   alignments)
+4. New policy before clustering: require **11..120** features in both sets;
+   Hamming matching (budget 115/512, no Lowe) keeps only reciprocal **unique**
+   nearest neighbors, rejecting ties in probe→gallery and gallery→probe, with
+   no gallery-feature reuse. Then apply 8 px translation buckets and angle
+   voting. This local conservative hardening is not claimed as proven DLL
+   behavior; matcher regressions and end-to-end validation remain pending
+5. Scoring Σ(128−hamming) − unmatched-feature penalty (h/2)
+6. Retain dual-frame agreement, best **335**, agreement **150**, and enrollment
+   same-spot reject **650**, without lowering thresholds. None has been
+   recalibrated for the new signed-centered pipeline/matcher
 
-### Validation numbers (evidence-strength caveat at the end of this section)
+### Historical validation numbers (inapplicable to the new pipeline/matcher)
 - **Offline** (Python replica; verdict = single-frame best ≥244 AND ≥2
   gallery frames agreeing ≥150): genuine A/C all pass, impostor A/C all
   rejected (including a 438-score impostor killed by the 1-frame agreement
@@ -159,9 +217,10 @@ GLib, independently testable).
   superseded.)
 - **On-hardware integration acceptance** (2026-09-13, pre-fix engine + v0
   templates): right index ×3 = 622/404/381, all MATCH (early-exit verdict
-  ~2 s); left-index impostor = 285, correctly rejected. Must be re-run with
-  the fixed engine and v1 templates (orientation restored) after
-  re-enrollment
+  ~2 s); left-index impostor = 285, correctly rejected. A re-run with restored
+  orientation in v1 was already required then. This repair separately requires
+  user-decided manual v3 re-enrollment and new positive/negative tests, not yet
+  completed; these historical results cannot substitute for them
 - **System level** (full fprintd chain; pre-fix engine + old threshold
   300 — the current threshold is 335, see §9; to be re-measured):
   `probes=1 best_score=1086/300 => MATCH`
@@ -173,34 +232,53 @@ coverage, no FAR@FRR/EER curves. Read them as "passed a small-sample
 check", not as a statistical FRR/FAR claim. Wider evaluation (with
 de-identified test vectors and the eval scripts) is open item §9.
 
-### Differences from the original Windows engine
-The original uses threshold 660 (adaptive −80/+60, capped at 1.5×); this
-driver uses a fixed 335 plus dual-frame agreement (2 frames × ≥150)
-because the C port's score scale differs. A 2026-10-04 recheck argued the
-adaptive threshold **not portable** at our calibration (the mechanism is
-anti-hammering hysteresis, not leniency — the wrong direction for FRR, and
-the 14-point genuine margin admits no upward walk, see
-[windows-agc-threshold.en.md](windows-agc-threshold.en.md) §3.3); in its
-place the **low-votes second chance** landed (2026-10-04, default on):
-when best clears the threshold but agree falls short, one re-match with
-doubled tolerances — offline it rescued one genuine run with zero impostor
-flips (same doc §4.1). Verification-time template feedback (the analogue
-of the encrypted registry blob 'AE') is implemented as an **in-process
-in-memory variant** (2026-09-14): probes matching with margin (≥ threshold + 30)
-are taught into the in-memory gallery (capped at 16 frames per print =
-12 enrolled + 4 taught; FIFO evicts taught frames only; same-placement
-probes are deduped via the enrollment similarity gate). The cache lives
-for the fprintd process lifetime — fprintd exits after 30 s idle by
-default, so keeping it across unlock sessions needs a resident fprintd
-(systemd drop-in: a clearing `ExecStart=` line, then
-`ExecStart=/usr/lib/fprintd -t`, at the cost of continuous low-rate
-sensor polling, covered by the §7 item-8 watchdog).
-FAR impact: the 47-point impostor margin was calibrated on a 12-frame
-gallery; the 16-frame cap hands out at most 4 extra "lottery tickets",
-and the 365 teach gate sits 77 points above the impostor peak of 288;
-re-check after sample expansion.
+### Legacy/v3 differences from the original Windows engine
+The `335/150` rules below apply only to legacy/v3; v5 uses fixed
+`votes >= 5 && score >= 660`, not the Windows adaptive session policy. The
+original uses threshold 660 (adaptive −80/+60, capped at 1.5×); legacy/v3 uses
+a fixed 335 plus dual-frame agreement (2 frames × ≥150) because the C port's
+score scale differs. The 2026-10-04 decision not to port adaptive
+thresholds used the old calibration (anti-hammering hysteresis, not leniency;
+old genuine margin 14 points, see
+[windows-agc-threshold.en.md](windows-agc-threshold.en.md) §3.3), not a new
+calibration result.
 
-## 7. Stability engineering results (all hardware-verified)
+**Repair policy (implemented; synthetic regressions pass, hardware validation
+pending)**: low-vote second chance and in-memory feedback both default **OFF**.
+Only exact `EGIS0575_SECOND_CHANCE=1` / `EGIS0575_VERIFY_FEEDBACK=1` enables
+each, without lowering thresholds. Second chance re-matches with doubled
+tolerances when best passes but agreement is short. The old 36-run replay
+rescuing one genuine with zero impostor flips is historical, not evidence that
+the new policy or installed version is safe.
+
+Teaching requires the **same probe** to pass strict matching against the
+**original `n_enrolled` frames**, including their agreement, and its own best
+**≥365 (335+30)**. Another probe's action success cannot authorize teaching,
+and taught frames cannot authorize one another. Deduplication now also rejects
+order-independent exact repeats, so repeated descriptors cannot lower a probe's
+self-score below 650 and bypass the same-placement gate; verify logs report the
+actual passing/selected probe's score. Original enrolled frames stay anchored.
+The 16-frame cap (12 original + 4 taught), deduplication and taught-only FIFO
+memory design remain, but their FAR impact is unvalidated. Old 47/77-point
+“margins” do not apply to the new pipeline/matcher; a resident fprintd is not
+recommended for unvalidated feedback.
+
+**Template boundary**: v3 keeps tuple `(yaa(qqyay)ay)` with version **3** tagging
+the signed-centered pipeline and new matcher policy, fixed default geometry,
+and calibration fallback. Loading rejects out-of-range per-frame feature counts,
+order-independent duplicate frames, duplicate coordinates, invalid orientations,
+and out-of-image coordinates. Nondefault `EGIS0575_ACTIVE_WIDTH` is capture-only;
+enroll/verify return `NOT_SUPPORTED` (validation pending). Old v1/v2 lack a
+preprocessing tag and are incompatible: reject with
+`DATA_INVALID`, never auto-delete/migrate or read users' raw data. The offline
+evaluator likewise reads v3 only and rejects legacy formats, out-of-range
+features, and duplicate frames; the Python replica's correspondence policy is
+locked by a synthetic `--self-test`, and its CLI defaults to the driver's
+six-probe/first-success replay (`--all-probes` explicitly evaluates all). Manual
+deletion and re-enrollment require the user's decision and still need new
+positive/negative tests; re-enrollment is not proof of safety.
+
+## 7. Stability engineering (historical hardware observations, new fixes pending validation)
 
 1. The calibration chain (read → reset → upload → POST_CAL polling)
    produces stable imagery
@@ -211,9 +289,10 @@ re-check after sample expansion.
    AGC/exposure `71` family): prevents the sensor being stranded in
    continuous-capture mode where presses stop registering (reproduced
    twice)
-4. Phantom-presence recovery: background refresh gate std<10 (EH577's
-   raw<200 gate is always false on EH575) + unconditional 4-second
-   stuck-presence watchdog
+4. Historical phantom-presence recovery used std<10 background refresh and a
+   4-second stuck-presence watchdog. This repair applies that gate to warmup
+   and recovery too, refusing structured frames and requiring lift/an idle
+   baseline; validation pending
 5. Graceful shutdown (interface release deferred to the end of the
    capture loop) + SIGINT-friendly test scripts
 6. USBDEVFS_RESET soft reset (scripts/reset-sensor.sh) recovers from
@@ -249,30 +328,34 @@ re-check after sample expansion.
 
 ## 9. Open items
 
-1. Whether identify (1:N) can be enabled safely — gallery-size limit
-   untested
-2. Impostor separation margin after recalibration is 47 points
-   (confident-impostor peak 288 vs threshold 335; the four ambiguous runs
-   peaking at 321 are now identified as verify-run-154913-1(299),
-   194308-4(307), 195936-2(321), 195936-4(316) and still await labels from
-   the collector; 20260916-112953-2(311) sits in the same gray zone) —
-   keep widening the dataset. The offline FAR recheck of verify-time
-   template feedback (2026-09-26, replaying 36 runs / 4 sessions) shows
-   sub-threshold runs unchanged by taught frames (321→321): feedback is
-   FAR-neutral on this corpus, see
-   [verify-feedback-eval.txt](verify-feedback-eval.txt)
+1. First complete this repair's code/test checks; the user then decides whether
+   to install, manually re-enroll, and test genuine versus different/un-enrolled
+   fingers. None is completed yet; no full root-cause or safety claim follows.
+   Identify (1:N) safety and gallery-size limits also remain untested.
+2. **Historical calibration to replace**: preserve the old 47-point margin
+   (288 vs 335) and ambiguous runs verify-run-154913-1(299), 194308-4(307),
+   195936-2(321), 195936-4(316), 20260916-112953-2(311) for traceability;
+   labels remain pending. The 2026-09-26 36-run/4-session feedback replay's
+   unchanged 321→321 peak describes that old corpus only, not “FAR neutrality”
+   or the new pipeline/matcher; see
+   [verify-feedback-eval.txt](verify-feedback-eval.txt). Thresholds 335/150/650
+   are not recalibrated; independent, wider evaluation is needed.
 3. Automatic USBDEVFS_RESET for hard frame-read hangs (2 s timeouts don't
    even fire, SIGINT chain dead — §7 item 7); the desensitization watchdog
    is already in-driver (§7 item 8), and broken calibration reads
    (including the all-zero-block form observed 2026-09-14/15: the firmware
    rebuilds it in the background over seconds-to-minutes) are now covered
-   by in-driver recovery (immediate re-read → template-embedded copy →
-   patient 1 Hz re-reads, up to 7 recoveries, see protocol §8 item 3); only the
-   hard frame-read hang still needs the manual scripts/reset-sensor.sh
-4. Long-run adaptive matching threshold (Windows has it) — argued
-   **non-portable** at the current calibration on 2026-10-04 (it is
-   anti-hammering hysteresis, the opposite direction from an FRR win;
-   see windows-agc-threshold §3.3); the FRR lever is the landed
-   second-chance retry instead
+   by a recovery path (first immediate re-read → on the second corrupt read,
+   prefer template-embedded, otherwise previous-session calibration → bounded
+   1 Hz re-reads; the cap remains 7 recoveries). An adopted block's first
+   all-0/all-FF warmup clears current+last caches and resumes re-reads. This
+   repair's related tests are being expanded; final pass status awaits checks
+   (protocol §8 item 3). The hard frame-read hang still needs the manual
+   scripts/reset-sensor.sh
+4. Long-run adaptive thresholds (Windows has them): the 2026-10-04 decision
+   against porting used the old calibration (anti-hammering hysteresis, not
+   FRR leniency; windows-agc-threshold §3.3), not a new calibration. No
+   threshold lowering in this repair; second chance defaults off and awaits
+   validation (§6)
 5. Upstream patch preparation (separate matcher file + protocol docs),
    targeting [libfprint upstream](https://gitlab.freedesktop.org/libfprint/libfprint)

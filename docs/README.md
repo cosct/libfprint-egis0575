@@ -1,14 +1,17 @@
 # 文档索引 / Documentation Index
 
 驱动随 [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575) 仓库分发
-（`libfprint/` 子树；AUR 同名包）。研究结论全部真机验证或源码可溯，
+（`libfprint/` 子树；AUR 同名包）。文档区分历史真机观测、DLL/源码证据与合成回归；
+当前 v5 matcher、可选 rescue/原生质量及本地录入策略不代表完整 Windows 移植或安全验收。
 开放项集中在 [comparison §9](comparison.md#9-遗留问题) 与
 [protocol §10](protocol.md#10-尚未逆向的部分)。
 
 The driver ships from
 [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575)
-(the `libfprint/` subtree; same-named AUR package). Every conclusion is
-hardware-verified or source-traceable; open items live in
+(the `libfprint/` subtree; same-named AUR package). The documents distinguish
+historical hardware observations, DLL/source evidence, and synthetic regressions.
+The current v5 matcher, optional rescue/native quality, and local enrollment rules
+do not establish a complete Windows port or security acceptance. Open items live in
 [comparison §9](comparison.en.md#9-open-items) and
 [protocol §10](protocol.en.md#10-not-yet-reverse-engineered).
 
@@ -20,6 +23,7 @@ hardware-verified or source-traceable; open items live in
 |---|---|---|---|
 | USB 通信协议 / USB wire protocol | CET300 命令集全表、初始化/采集序列、Windows 会话实际序列与已知陷阱 / The full CET300 command set, init & capture sequences, the actual Windows session order, known pitfalls | [protocol.md](protocol.md) | [protocol.en.md](protocol.en.md) |
 | 引擎系数提取 / Coefficient extraction | 从 vendor DLL 定位并提取 FIR/权重表的完整方法 / Locating and extracting the FIR/weight tables from the vendor DLL | [windows-engine-tables.md](windows-engine-tables.md) | [windows-engine-tables.en.md](windows-engine-tables.en.md) |
+| 引擎管线逐函数移植 / Engine pipeline port | DLL 真实提取链路的函数级移植与模拟器逐字节对拍 / Function-level port of the DLL extraction pipeline, verified bit-exactly against the original in an emulator | [windows-engine-pipeline.md](windows-engine-pipeline.md) | Chinese only; v5 matcher status is recorded in the main document |
 | Windows 录入机制 / Enrollment mechanics | WBF 引擎适配器的采样数三层覆盖、逐帧三道门、20 个可调参数 / The WBF engine adapter's layered sample counts, per-frame gating, 20 tunables | [windows-enrollment.md](windows-enrollment.md) | [windows-enrollment.en.md](windows-enrollment.en.md) |
 | AGC 闭环与阈值自适应 / AGC loop & adaptive threshold | 逐帧强度闭环（16 级表 + 0x0f/0x12 寄存器）、验证阈值 −80/+60 防锤击滞回与不可移植论证、model-5 参数表全量 / The per-frame intensity loop (16-level table), the −80/+60 anti-hammering threshold hysteresis and why it does not port, full model-5 parameter table | [windows-agc-threshold.md](windows-agc-threshold.md) | [windows-agc-threshold.en.md](windows-agc-threshold.en.md) |
 

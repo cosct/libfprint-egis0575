@@ -5,10 +5,12 @@
 > decompilation + the 2021 Animeshz archive, instruction-level comparison;
 > the core algorithms are identical across versions). Items marked
 > "inferred" are decompile semantics, not verified
-> instruction-by-instruction. §2.4 (AGC loop) and §4.1 (second chance)
-> are implemented in the driver and live-verified on this unit; §3.3
-> (adaptive threshold) is argued non-portable. This is a companion to the
-> protocol/engine documents and changes no previously settled conclusion.
+> instruction-by-instruction. The single-unit validation of §2.4 (AGC loop) and
+> §4.1 (legacy second chance) is historical evidence for the old version, not
+> current hardware acceptance; both now default off. §3.3's argument against
+> porting adaptive thresholds uses legacy score calibration, not v5 calibration
+> or complete Windows parity. Current v5 matcher, optional image rescue, and native
+> quality boundaries are in [windows-engine-pipeline.md](windows-engine-pipeline.md).
 > [中文版](windows-agc-threshold.md)
 
 ## 1. Method and material
@@ -202,13 +204,15 @@ rule; for FRR, work the §4.1 second-chance path instead.
 
 ## 4. Minor fidelity items
 
-1. **Low-votes second chance (implemented 2026-10-04, default on)**: retry
-   once when the score passes but votes fall short. Windows uses rotation
+1. **Legacy low-vote second chance (implemented 2026-10-04; default OFF,
+   enabled only by exact `EGIS0575_SECOND_CHANCE=1`)**: re-match once when the
+   score passes but votes fall short. Windows uses rotation
    compensation (`FUN_18000efd0`, parameter [0x16]=5); our analogue is a
    re-match with doubled geometric tolerances (12 px / 24°,
    `EGIS0575_M_SC_*`) counting towards the agree floor in
    `probe_matches_gallery` — the best score still comes from the strict
-   pass, so FAR stays bounded by the unchanged threshold. Offline replay
+   pass; this retains the score gate but does not establish FAR or safety.
+   Historical old-matcher offline replay
    (tools/egis0575-feedback-eval, 36 scorable runs): **rescued one genuine
    run** (verify-run-194308-5, best=403 passing but agree short,
    previously a false NO-MATCH) with **zero impostor flips**.
@@ -250,7 +254,7 @@ rule; for FRR, work the §4.1 second-chance path instead.
 | `fp_tz_secure_set_power_off` | v3.7.1.1 RVA 0xa074 (log line 0x244): reads 0x40 for mode -> `61 0c 22 / 61 0b 03 / 61 0a fc` (+ optional `61 09 43`) | **Not a deep power-off command** — it is the re-arm wind-down, matching the SHUTDOWN_PACKETS tail. The `98/90` family stays parked under P3 |
 | Re-arm prelude | 0x9f4c (line 0x22e): `61 0a f4 / 61 0c 44 / 61 40 00` + 0x40 polling | matches CAL_PHASE_5/POST_RESET values; nothing to change |
 | `DeviceIdleEnabled/DefaultIdleTimeout/ResumingDetectModeParameterTuningEnabled` | 2021 `FUN_180014280` (registry reads; idle wait-timeout + detect-parameter retune on resume) | equivalent to our three-tier duty cycling + re-arm (protocol §7 conclusion unchanged) |
-| Quality gates | v3.7.1.1 `FUN_18001c230` (AcceptSampleData): iResult→RejectDetail 9/7, `count_image_type_identifier()!=3`→5 | matches windows-enrollment §3; its discriminator (`FUN_180004410`, resample + table lookup producing type/amp/score) is a dedicated implementation — our Stage-2 gate is hardware-validated, an equivalent optional |
+| Quality gates | v3.7.1.1 `FUN_18001c230` (AcceptSampleData): iResult→RejectDetail 9/7; after extraction succeeds, `count_image_type_identifier()!=3`→5 only if `ProcessIdToSessionId` succeeds and the current process session equals `WTSGetActiveConsoleSessionId()` (not universal or PBA-only) | Native model-5 classification remains default-off experimental v5 `EGIS0575_ENGINE_QUALITY=shadow\|native` routing: shadow observes only; native replaces Stage-2 with class 3 plus basic guards. Limited local shadow checks expose a class-3 applicability gap, not a proven cause of real-input divergence or liveness/FAR/FRR acceptance; see [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks) |
 | Sensor adapter | EgisTouchFPSensor0575.dll merely forwards SensorStatus (one WINBIO_SENSOR_REJECT site) | nothing new to port |
 
 ## 7. Evidence index

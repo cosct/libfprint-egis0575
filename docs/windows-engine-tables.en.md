@@ -1,10 +1,18 @@
 # Windows Engine Coefficient-Table Extraction & Replica Notes (EgisTouchFPEngine0575.dll v3.7.1.1)
 
-> **Status: complete.** All coefficient tables were extracted; the Python
-> replica achieved perfect offline separation; the C port ships with the
-> driver [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575) (libfprint/ subtree)
-> v0.2.1 (`egis0575-matcher.c`). This document is the full lab record,
-> kept for review and future enhancements.
+> **Status: coefficient extraction complete; the historical offline scheme is
+> separate from the DLL-structure port.** All coefficient tables were extracted.
+> The old Python/`egis0575-matcher.c` coefficient-based scheme remains available
+> as legacy/v3, not a DLL algorithm port. The actual Windows extraction pipeline
+> is now ported function by function in
+> `egis0575-engine.c` and checked on synthetic and authorized real-frame samples.
+> The v5 feature-record matcher is integrated. Image-resampling rescue has
+> synthetic DLL differential coverage and is explicitly opt-in during verify;
+> it uses the live probe image without changing v5 payloads. Real-device FAR/FRR
+> and Windows-session acceptance remain unverified, so neither the old scheme
+> nor the current port is a complete Windows-parity claim. Algorithm/calibration
+> descriptions and “current” wording in §§4–9 retain the old coefficient scheme's
+> historical context; they do not describe v5.
 > [中文版](windows-engine-tables.md)
 
 ## 1. Source and method
@@ -119,7 +127,7 @@ agreement, naturally filtered by the dual condition.
   in the new doc §3.3); the in-memory template feedback is implemented. See
   [windows-agc-threshold.en.md](windows-agc-threshold.en.md)
 
-## 8. Remaining fidelity gaps (historical list, now optional enhancements)
+## 8. Old coefficient-scheme fidelity gaps (historical list, not applicable to v5)
 
 1. Three descriptor tiers of 29/49/69 bytes + type byte + ID + full
    atan2-LUT orientation (the fixed 512-bit top tier suffices today)
@@ -129,7 +137,7 @@ agreement, naturally filtered by the dual condition.
    11-orientation max)
 4. Full disassembly of 0x15515 = the final answer on bit packing
 
-## 9. Porting blueprint (from decompilation, version-independent algorithm structure)
+## 9. Historical coefficient-based blueprint (not the current function-level DLL pipeline)
 
 1.75× resample → flat-field normalization → ridge-period FIR bank →
 structure tensor → filter-response maxima interest points → subpixel +
@@ -137,4 +145,4 @@ orientation → 11×11 binary orientation histogram → Hamming NN +
 median-translation / angle-consistency geometric voting → score =
 Σ(128−hamming) (original threshold 660, adaptive). Constraints: ≥11
 features per image, ≥5 consistent pairs, Hamming ≤115/512, geometry
-8 px/7° (12° in the C port). Current values in `egis0575-matcher.h`.
+8 px/7° (12° in the C port). Legacy parameters in `egis0575-matcher.h`.

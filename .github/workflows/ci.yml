@@ -27,6 +27,18 @@ jobs:
           meson setup build libfprint -D introspection=false -D doc=false -D installed-tests=false -D gtk-examples=false
           meson compile -C build
 
+      - name: Unit and EH575 regression tests
+        run: |
+          meson test -C build --suite=unit-tests --print-errorlogs
+          meson test -C build egis0575 egis0575-matcher egis0575-engine egis0575-quality --print-errorlogs
+
+      - name: Offline tool and Python policy self-tests
+        run: |
+          # synthetic inputs only; neither step touches datasets or templates
+          make -C tools egis0575-feedback-eval
+          tools/egis0575-feedback-eval --self-test
+          python3 scripts/egis_matcher.py --self-test
+
       - name: Smoke-test driver registration
         run: |
           # the lister prints vid:pid entries, not driver IDs; it walks
@@ -34,49 +46,20 @@ jobs:
           ./build/libfprint/fprint-list-supported-devices | grep -i '1c7a:0575' || \
             { echo 'egis0575 driver not registered'; exit 1; }
 
-      - name: Sanitizer regression on the egis0575 matcher
+      - name: Sanitizer regression on the egis0575 engine and matcher
         run: |
-          # Build the standalone matcher with ASan+UBSan and run extraction
-          # and scoring on a synthetic frame at the driver's accept-frame
-          # geometry (208x104). Guards against OOB/UB in the descriptor
-          # pipeline (the 4x4 sub-block weight indexing once overran the
-          # 11-entry pyramid arrays).
-          python3 - <<'PY'
-          import math
-          w, h = 208, 104
-          px = bytes(int(127 + 80 * math.sin(x * 0.35) * math.cos(y * 0.21)) & 0xff
-                     for y in range(h) for x in range(w))
-          open('/tmp/fp.pgm', 'wb').write(b'P5\n%d %d\n255\n' % (w, h) + px)
-          PY
-          cat > /tmp/mt_main.c <<'EOF'
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include "libfprint/libfprint/drivers/egis0575-matcher.h"
-
-          int
-          main (void)
-          {
-            FILE *f = fopen ("/tmp/fp.pgm", "rb");
-            int w, h, maxv;
-
-            if (!f || fscanf (f, "P5 %d %d %d", &w, &h, &maxv) != 3)
-              return 2;
-            fgetc (f);
-            unsigned char *img = malloc ((size_t) w * h);
-            if (!img || fread (img, 1, (size_t) w * h, f) != (size_t) w * h)
-              return 2;
-            fclose (f);
-
-            static Egis0575MFeatureSet fs;
-            egis0575_m_extract (img, w, h, &fs);
-            int votes = 0;
-            int score = egis0575_m_score (&fs, &fs, &votes);
-            printf ("sanitizer fixture: features=%d self-score=%d votes=%d\n",
-                    fs.n, score, votes);
-            free (img);
-            return 0;
-          }
-          EOF
-          cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-            -I. -o /tmp/mt_asan /tmp/mt_main.c libfprint/libfprint/drivers/egis0575-matcher.c -lm
-          /tmp/mt_asan
+          # The Meson sanitizer build covers the driver, legacy matcher and
+          # Windows engine tests. Fixtures are synthetic and contain no device
+          # data, templates or raw frames.
+          meson setup build-asan libfprint \
+            -D introspection=false -D doc=false -D installed-tests=false \
+            -D gtk-examples=false -D b_sanitize=address,undefined \
+            -D b_lundef=false
+          meson compile -C build-asan
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1 \
+            meson test -C build-asan --suite=unit-tests --print-errorlogs
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1 \
+            meson test -C build-asan egis0575 egis0575-matcher egis0575-engine egis0575-quality \
+              --print-errorlogs

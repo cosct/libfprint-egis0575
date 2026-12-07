@@ -13,11 +13,6 @@ TAG="egis0575-v$VER"
 # single-repo layout: tag tarballs come from the libfprint-egis0575 repository
 # and extract to libfprint-egis0575-<tag>/ with the meson tree in libfprint/
 SRC="libfprint-egis0575-$TAG"
-# The deb version carries the bundled libfprint base so that
-# Provides: libfprint-2-2 (= $LFVER) stays Debian-policy-compliant
-# (provide <= own version) and satisfies fprintd's libfprint-2-2 (>= 1.9x).
-LFVER=1.94.100
-FULLVER="$LFVER+egis0575.$VER"
 
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
@@ -25,6 +20,7 @@ apt-get install -y -qq --no-install-recommends \
   libglib2.0-dev libgusb-dev libpixman-1-dev libusb-1.0-0-dev libudev-dev libssl-dev libgudev-1.0-dev
 
 DEBARCH=$(dpkg-architecture -qDEB_HOST_ARCH)
+. "$(dirname "$0")/deb-metadata.sh"
 
 # start from a clean slate so a local re-run never folds stale stage/ files
 # into the package or trips meson setup on an already-configured builddir
@@ -52,22 +48,7 @@ DESTDIR="$PWD/stage" meson install -C "$SRC/build"
 find stage -type f -exec sh -c 'file -b "$1" | grep -q "^ELF" && strip --strip-unneeded "$1"' _ {} \; || true
 
 mkdir -p stage/DEBIAN
-cat > stage/DEBIAN/control <<EOF
-Package: libfprint-egis0575
-Version: $FULLVER-1
-Section: libs
-Priority: optional
-Architecture: $DEBARCH
-Maintainer: cosct <cosct@outlook.com>
-Depends: libc6, libglib2.0-0, libgusb2, libpixman-1-0, libusb-1.0-0, libgudev-1.0-0, libssl3 | libssl3t64
-Provides: libfprint-2-2 (= $LFVER)
-Conflicts: libfprint-2-2, libfprint-2-dev
-Replaces: libfprint-2-2, libfprint-2-dev
-Description: libfprint with the experimental EgisTec EH575 (1c7a:0575) driver
- libfprint plus the egis0575 press-snapshot driver with a Windows-engine
- matcher port, for the EgisTec EH575 (1c7a:0575) fingerprint sensor.
- Replaces the distribution libfprint-2-2 for devices that need this driver.
-EOF
+write_deb_control > stage/DEBIAN/control
 # refresh the dynamic-linker cache after install/upgrade/removal
 echo "activate-noawait ldconfig" > stage/DEBIAN/triggers
 # apply the udev rules and rebuild the hwdb database right away (the
@@ -89,5 +70,5 @@ udevadm hwdb --update || true
 EOF
 chmod 755 stage/DEBIAN/postrm
 
-dpkg-deb --build --root-owner-group stage "libfprint-egis0575_${FULLVER}-1_${DEBARCH}.deb"
-echo "built: libfprint-egis0575_${FULLVER}-1_${DEBARCH}.deb"
+dpkg-deb --build --root-owner-group stage "$DEBFILE"
+echo "built: $DEBFILE"

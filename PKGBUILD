@@ -11,8 +11,8 @@
 
 pkgname=libfprint-egis0575
 pkgver=0.2.2
-pkgrel=1
-pkgdesc="EgisTec EH575 (1c7a:0575) fingerprint driver on current libfprint (fprintdriver research build)"
+pkgrel=11
+pkgdesc="EgisTec EH575 (1c7a:0575) fingerprint driver on current libfprint (local security-repair test build; not release-validated)"
 arch=(x86_64)
 url="https://github.com/cosct/libfprint-egis0575"
 license=(LGPL-2.1-or-later)
@@ -32,7 +32,9 @@ prepare() {
   # dirname-of-srcdir == the directory makepkg was invoked from ($startdir
   # is deprecated since makepkg 7.1)
   cp -a "$(dirname "$srcdir")/libfprint" "$srcdir/libfprint"
-  rm -rf "$srcdir/libfprint/builddir" "$srcdir/libfprint/builddir-verify"
+  # stale validation/sanitizer build trees must not enter the package source,
+  # and a previous package build's meson coredata must not pin an old meson path
+  rm -rf "$srcdir"/libfprint/builddir* "$srcdir/build"
 }
 
 build() {

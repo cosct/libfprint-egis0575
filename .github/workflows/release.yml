@@ -88,6 +88,8 @@ jobs:
             echo "VER=${GITHUB_REF_NAME#egis0575-v}" >> "$GITHUB_ENV"
           fi
       - uses: actions/checkout@v7
+      - name: Test Debian package metadata
+        run: sh packaging/deb/test-metadata.sh
       - name: Build package
         run: |
           # the base bookworm container has no curl; build-deb.sh installs

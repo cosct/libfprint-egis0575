@@ -4,9 +4,11 @@
 > `fprintd verify-match` with a different/un-enrolled finger on local `0.2.2-1.1`.
 > The exact cause is unproven; treat that build as unsafe and do not rely on it
 > for authentication. This supersedes earlier KDE-grade or “security verified”
-> global claims. The current system package remains `0.2.2-10`, PAM is untouched,
-> and new fixes are not system-installed. Limited local build-check tests with a
-> newly enrolled independent v5 template have completed; see
+> global claims. The `0.2.2-10` installation recorded during these checks is a
+> test-host snapshot, not a statement about readers' installed versions. The
+> `0.2.3` changes are not system-installed on
+> that host; its system library and PAM are untouched. Limited local build-check
+> tests with a newly enrolled independent v5 template have completed; see
 > [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
 > Acceptance remains incomplete. Historical statistics, re-enrollment, and these
 > small checks do not establish safety or FAR/FRR.
@@ -267,9 +269,13 @@ checks are not bypassed after reinitialization.
   occurred; legacy/v3 hardware validation remains pending. The separate limited
   [local v5 checks](windows-engine-pipeline.md#8-local-hardware-checks) do not
   validate legacy/v3, and re-enrollment alone proves no safety.
-- **v5 is a separate local host engine template**: explicit `EGIS0575_ENGINE=1`
-  selects v5 enrollment, storing model-5 feature payloads in `(y aay)`; verification
-  dispatches by template type. Any valid probe/gallery pair meeting
+- **v5 is the default for new enrollment, still using a separate local host engine
+  template**: in the `0.2.3` changes, unset or empty `EGIS0575_ENGINE` selects v5;
+  only exact `=0` selects legacy/v3, exact `=1` explicitly selects v5, and other
+  nonempty values warn and use v5. Model-5 feature payloads are stored in `(y aay)`.
+  Verification always dispatches by stored template type, not this variable.
+  Existing templates are never automatically converted, migrated, or deleted;
+  there is no automatic fallback between v5 and legacy/v3. Any valid probe/gallery pair meeting
   `votes >= 5 && score >= 660` succeeds immediately; otherwise at most 6 probes
   are collected. An opened press turn finalizes on lift or when a frame callback
   detects the 1400 ms turn timeout: a valid probe without a passing pair (including
@@ -375,9 +381,11 @@ windows-engine-tables §7), coverage 51%, early exit ~2 s. It shows the old
 early-exit/multi-probe/dual-frame paths ran, not validation of the new
 preprocessing/matcher or FAR. Historical local `0.2.2-1.1` received a live
 cross-finger `verify-match` report and must be treated as unsafe; its exact
-root cause is unproven. The current system package remains `0.2.2-10`, PAM is
-untouched, and new fixes are not system-installed. Separate build-check tests
-with a newly enrolled independent v5 template provide
+root cause is unproven. The `0.2.2-10` installation recorded during the local
+checks is a historical test-host snapshot. The `0.2.3` changes
+are not system-installed on that host; its system library and
+PAM are untouched. Separate build-check tests with a newly enrolled independent
+v5 template provide
 [limited local hardware results](windows-engine-pipeline.md#8-local-hardware-checks),
 not completed acceptance, FAR/FRR, Windows parity, SF314-43/-59 acceptance, or
 legacy/v3 validation.

@@ -598,19 +598,46 @@ flip_descriptor_bits (Egis0575MFeatureSet *set, guint n_bits)
 }
 
 static void
+test_engine_enroll_selection (gconstpointer data)
+{
+  guint mode = GPOINTER_TO_UINT (data);
+  const char *values[] = { NULL, "", "0", "1", "true", "false", " 0" };
+  g_autoptr(FpDeviceEgis0575) self = NULL;
+
+  if (values[mode])
+    g_setenv ("EGIS0575_ENGINE", values[mode], TRUE);
+  else
+    g_unsetenv ("EGIS0575_ENGINE");
+  if (mode >= 4)
+    g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                           "*Ignoring EGIS0575_ENGINE=*must be 0 or 1*using v5*");
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  if (mode >= 4)
+    g_test_assert_expected_messages ();
+  g_assert_cmpint (self->engine_enroll, ==, mode != 2);
+  g_unsetenv ("EGIS0575_ENGINE");
+}
+
+static void
 test_experimental_defaults_off (void)
 {
   g_autoptr(FpDeviceEgis0575) self = NULL;
 
+  g_unsetenv ("EGIS0575_ENGINE");
   g_unsetenv ("EGIS0575_VERIFY_FEEDBACK");
   g_unsetenv ("EGIS0575_SECOND_CHANCE");
   g_unsetenv ("EGIS0575_ENGINE_RESCUE");
   g_unsetenv ("EGIS0575_ENGINE_QUALITY");
+  g_unsetenv ("EGIS0575_AGC");
+  g_unsetenv ("EGIS0575_AGC_71");
   self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  g_assert_true (self->engine_enroll);
   g_assert_false (self->verify_feedback);
   g_assert_false (self->second_chance);
   g_assert_false (self->engine_rescue);
   g_assert_cmpint (self->engine_quality, ==, EGIS0575_ENGINE_QUALITY_OFF);
+  g_assert_false (self->agc_enabled);
+  g_assert_false (self->agc_patch_71);
 }
 
 static void
@@ -990,6 +1017,7 @@ test_enroll_stage2_observation (void)
 {
   g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
 
+  self->engine_enroll = FALSE;
   self->enroll_sim_rejects = self->engine_enroll_rejects = 2;
   self->quality_stage2_ok = FALSE;
   enroll_observe_stage2 (self);
@@ -1226,6 +1254,7 @@ test_enroll_observation_payloads (void)
   g_autoptr(GVariant) v5_before = NULL, v5_after = NULL;
   g_autoptr(GBytes) payload = NULL;
 
+  self->engine_enroll = FALSE;
   self->enroll_feats = g_new0 (Egis0575MFeatureSet, EGIS0575_ENROLL_FRAMES);
   synthetic_features (&self->enroll_feats[0], 1);
   synthetic_features (&self->enroll_feats[1], 2);
@@ -1454,6 +1483,7 @@ mock_enroll_bad_frames (FpDevice *dev)
 {
   FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
 
+  g_assert_false (self->engine_enroll);
   self->enroll_feats = g_new0 (Egis0575MFeatureSet, EGIS0575_ENROLL_FRAMES);
   for (guint i = 0; i < EGIS0575_ENROLL_SIM_MAX_REJECTS; i++)
     {
@@ -1659,6 +1689,7 @@ test_mocked_actions (gconstpointer data)
   if (mode == 0)
     klass->enroll = mock_enroll_bad_frames;
   self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  self->engine_enroll = FALSE;
   g_assert_true (fp_device_open_sync (FP_DEVICE (self), NULL, &error));
   g_assert_no_error (error);
   /* enroll consumes a floating template; retain our own reference for cleanup. */
@@ -2669,6 +2700,12 @@ main (int argc, char **argv)
   g_test_add_data_func ("/egis0575/lifecycle/old-loop-new-action", GINT_TO_POINTER (FALSE), test_old_loop_new_action);
   g_test_add_data_func ("/egis0575/lifecycle/cancel-waiting-action", GINT_TO_POINTER (TRUE), test_old_loop_new_action);
   g_test_add_func ("/egis0575/lifecycle/cancel-with-delayed-state", test_cancel_delayed_lifecycle);
+  const char *engine_values[] = { "unset", "empty", "legacy", "v5", "true", "false", "whitespace" };
+  for (guint i = 0; i < G_N_ELEMENTS (engine_values); i++)
+    {
+      g_autofree gchar *path = g_strdup_printf ("/egis0575/engine/enroll-selection-%s", engine_values[i]);
+      g_test_add_data_func (path, GUINT_TO_POINTER (i), test_engine_enroll_selection);
+    }
   for (guint i = 0; i < 5; i++)
     {
       g_autofree gchar *path = g_strdup_printf ("/egis0575/engine/optin-flags-%u", i);

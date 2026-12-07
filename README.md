@@ -6,9 +6,11 @@
 > 上使用不同/未录入手指也得到 `fprintd verify-match`。确切根因尚未证实；
 > 该历史版本不安全，请勿依赖其进行安全认证，并保留密码等替代认证方式。
 > 本警告取代旧版“达到 KDE 解锁水准/安全已验证”的全局结论。报告针对历史
-> `0.2.2-1.1`，不是当前安装的 `0.2.2-10`。本轮修复尚未系统安装，独立
-> `build-check` + 新 v5 模板已有有限本机检查，但安全验收仍未完成；重新录入
-> 本身不是安全证明。历史统计不适用于新的预处理/匹配器，不构成 FAR 保证。
+> `0.2.2-1.1`；本轮检查时测试主机安装的 `0.2.2-10` 仅是该主机的版本快照，
+> 不代表读者的安装版本。`0.2.3` 变更尚未在测试主机系统安装，
+> 系统库与 PAM 未改动。独立 `build-check` + 新 v5 模板已有有限本机检查，但
+> 安全验收仍未完成；重新录入本身不是安全证明。历史统计不适用于新的
+> 预处理/匹配器，不构成 FAR 保证。
 
 本项目为 EgisTec EH575 指纹传感器（Acer SFX14-41G 等机型）开发 Linux 驱动。
 驱动源码随本仓库分发（`libfprint/` 子树，含上游 libfprint 完整历史），逆向
@@ -38,17 +40,18 @@
 - **历史优化**：v0.2.1 同点拒绝阈值 650、230/500ms 空闲轮询；后续加入
   120ms 活跃轮询、250ms 稳定窗、内嵌校准恢复副本及 USB 自动挂起防护。
   旧跨 close 校准快路径已改为恢复 fallback；电源管理细节见故障排除。
-- **本轮修复已实现，合成回归通过，真机待验收**：互为唯一最近邻、特征数
+- **0.2.3 变更；安全验收未完成**：互为唯一最近邻、特征数
   门、反馈/二次机会默认关闭、录入重试上限失败、背景门加固、v3 模板边界，以及
-  Windows 提取链和 v5 engine payload。v5 matcher 已包含 DLL 普通分支和图像
-  重采样 rescue，但 rescue 仅在验证期显式开关下运行；原生 model-5 质量也仅以
-  shadow/native 试验开关提供。两者都没有真机 FAR/FRR 或 Windows 会话验收。
-  当前安装仍为 `0.2.2-10`，系统库与 PAM 均未改动；本地 `pkgrel=11` 仅表示
-  新的未发布构建。独立 `build-check` + 新 v5 模板已做有限本机检查，详情与
-  验收限制见 [Local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)；
+  Windows 提取链和 v5 engine payload 已实现并有合成回归通过记录；新录入默认
+  v5。v5 matcher 已包含 DLL 普通分支和图像重采样 rescue，但 rescue 仅在验证期
+  显式开关下运行；原生 model-5 质量也仅以 shadow/native 试验开关提供。
+  两者都没有真机 FAR/FRR 或 Windows 会话验收。检查时测试主机安装的是
+  `0.2.2-10`，本轮未替换系统库或改动 PAM，`0.2.3` 变更尚未在该主机系统安装。
+  独立 `build-check` + 新 v5 模板已做有限本机检查，详情与验收限制见
+  [Local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)；
   不能外推到 legacy/v3、其他机型或 Windows parity。
 
-### 本次修复与验证边界（未发布、尚未系统安装）
+### 0.2.3 变更与验证边界（测试主机尚未系统安装）
 
 - **已知证据（legacy matcher）**：实际 C matcher 的合成特征复现中，多个 probe 点复用一个
   gallery 特征可得 **390 > 335**，关闭 second chance 也会发生。这只证明
@@ -73,9 +76,11 @@
   旧格式及越界/重复帧。
   每个新 action 仍完整 reset/poll/read/reset/upload；第 2 次破损读优先模板
   副本，否则 `last_session_cal`，adopted 首帧全 0/FF 则清缓存并有上限重读。
-- **engine/v5 是独立路径**：显式 `EGIS0575_ENGINE=1` 选择 v5 录入，模板为
-  `(y aay)`，保存 model-5 feature payload；验证按模板类型分派，不套用 legacy
-  的 335/150 或反馈/second chance。任一有效 probe 对 gallery 同时达到
+- **engine/v5 是默认新录入路径**：`EGIS0575_ENGINE` 未设置或为空时选择 v5；
+  精确 `=0` 才选择 legacy/v3，精确 `=1` 显式选择 v5，其他非空值告警后仍用 v5。
+  模板为 `(y aay)`，保存 model-5 feature payload；验证始终按已存模板类型分派，
+  不由该变量切换，不自动转换、迁移或删除现有模板，也不在两条路径间自动回退。
+  v5 不套用 legacy 的 335/150 或反馈/second chance。任一有效 probe 对 gallery 同时达到
   `votes >= 5 && score >= 660` 即成功早退，否则最多收集 6 个 probe。已开始的
   按压回合在抬指或帧回调检查到 1400ms 回合超时时收尾：有有效 probe 但无通过
   pair（包括零票/低票）为 `NO_MATCH`，没有有效 probe 才为 `RETRY`；未接触的
@@ -160,8 +165,11 @@ egis_matcher.py 的特征提取与 eval_sigfm 需 OpenCV，hwpoll 另需 pyusb�
 有写权限（也检查服务沙箱限制）。帧、PGM、模板及校准块含生物特征数据，
 **不要上传**，反馈时仅提供已脱敏且不含生物数据的诊断信息。
 
-- `EGIS0575_ENGINE=1` — 显式选择 model-5 engine/v5 录入；默认仍是 legacy/v3。
-  验证按已存模板类型分派，无需为 v5 验证重新设置此变量。两条路径均未完成真机验收。
+- `EGIS0575_ENGINE` — 仅选择**新录入**路径：未设置或为空默认 model-5 engine/v5；
+  精确 `0` 选择 legacy/v3，精确 `1` 显式选择 v5，其他非空值告警后仍用 v5。
+  验证按已存模板类型分派，无需为 v5 验证重新设置此变量，也不因设置 `0` 回退到
+  legacy。不会自动转换、迁移或删除模板；旧 v1/v2 仍报 `DATA_INVALID`，仅由用户
+  决定后手动删除并重录。两条路径均未完成安全验收。
 - `EGIS0575_ACTIVE_WIDTH` — 默认 103；本轮非默认宽度仅允许采集实验，
   enroll/verify 返回 `NOT_SUPPORTED`，v3/v5 固定默认几何（待验收）
 - `EGIS0575_SKIP_CALIBRATION=1` — 跳过校准上传走 EH577 式初始化（已知会全零帧，仅 A/B 用）

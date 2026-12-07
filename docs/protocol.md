@@ -3,8 +3,10 @@
 > **安全 / SECURITY：历史版本已报告实际误接受。** 用户曾在本地 `0.2.2-1.1`
 > 上用不同/未录入手指也得到 `fprintd verify-match`。确切根因尚未证实，该历史
 > 版本不安全，不应依赖其认证。此警告取代旧 KDE 级/安全已验证的全局结论。
-> 当前安装仍为 `0.2.2-10`，不是上述报告版本；本轮未替换系统库或改动 PAM。
-> 独立 `build-check` + 新 v5 模板已有有限本机正负检查，但安全验收未完成，见
+> 本轮检查时测试主机安装的 `0.2.2-10` 仅是该主机的版本快照，不代表读者的
+> 安装版本，也不是上述报告版本。`0.2.3` 变更尚未在测试主机
+> 系统安装；系统库与 PAM 未改动。独立 `build-check` + 新 v5 模板已有有限
+> 本机正负检查，但安全验收未完成，见
 > [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)。历史统计
 > 不适用于新预处理/匹配器，既不是 FAR 保证，重录本身也不是安全证明。
 >
@@ -205,8 +207,11 @@ watchdog 恢复，避免中途重初始化绕过 adopted 块自检。
   绝不自动删除/迁移，也不读取用户原始数据。用户决定后才手动删除旧录入并
   重录；本轮未系统安装，独立 v5 的有限正负本机检查不覆盖 legacy/v3 验收，
   重录不代表安全。
-- **v5 是独立的主机本地 engine 模板**：显式 `EGIS0575_ENGINE=1` 选择 v5 录入，
-  `(y aay)` 保存 model-5 feature payload，验证按模板类型分派。任一有效 probe 与
+- **v5 是默认新录入路径，模板仍为独立的主机本地 engine 格式**：`0.2.3` 变更中，
+  `EGIS0575_ENGINE` 未设置或为空时选择 v5；精确 `=0` 才选择 legacy/v3，精确
+  `=1` 显式选择 v5，其他非空值告警后仍用 v5。`(y aay)` 保存 model-5 feature
+  payload；验证始终按已存模板类型分派，不由该变量切换。不自动转换、迁移或删除
+  现有模板，也不在 v5 与 legacy/v3 之间自动回退。任一有效 probe 与
   gallery 帧同时达到 `votes >= 5 && score >= 660` 即成功早退，否则最多收集
   6 个 probe。已开始的按压回合在抬指或帧回调检查到 1400ms 回合超时时收尾：有
   有效 probe 但无通过 pair（含零票/低票）为 `NO_MATCH`，没有有效 probe 才为
@@ -284,8 +289,9 @@ watchdog 恢复，避免中途重初始化绕过 adopted 块自检。
 windows-engine-tables §7），coverage 51%，早退约 2s。此记录仅说明当时
 早退、多 probe 收集与双帧一致路径走通，不验证新预处理/匹配器或 FAR。
 历史本地版本 `0.2.2-1.1` 已有异指 `verify-match` 报告且不安全，确切根因未定案；
-当前安装仍为 `0.2.2-10`，本轮未替换系统库或改动 PAM。独立 `build-check` + 新 v5
-模板已有有限正负本机检查，但不构成 FAR/FRR、Windows parity 或 legacy/v3 验收，见
+本轮检查时测试主机安装的 `0.2.2-10` 仅是该主机的历史快照；`0.2.3` 变更
+尚未在该主机系统安装，系统库与 PAM 未改动。独立 `build-check` + 新 v5
+模板已有有限正负本机检查，但不构成安全、FAR/FRR、Windows parity 或 legacy/v3 验收，见
 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)。
 
 ## 10. 尚未逆向的部分

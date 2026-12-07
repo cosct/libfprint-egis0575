@@ -4,9 +4,12 @@
 > A user reported `fprintd verify-match` with a different/un-enrolled finger on
 > local `0.2.2-1.1`. The exact cause is unproven; treat that build as unsafe and
 > do not rely on it for authentication. This supersedes “research concluded”,
-> KDE-grade, or “security verified” global claims. The current system package
-> remains `0.2.2-10`, PAM is untouched, and new fixes are not system-installed.
-> Limited local build-check v5 checks have completed, but acceptance is incomplete;
+> KDE-grade, or “security verified” global claims. The `0.2.2-10` installation
+> recorded during these checks is a test-host snapshot, not a statement about
+> readers' installed versions. The `0.2.3` changes
+> are not system-installed on that host; its system library and PAM are
+> untouched. Limited local build-check v5 checks have completed, but security
+> acceptance is incomplete;
 > see [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
 > Neither these checks nor re-enrollment establish safety or FAR/FRR. Historical
 > statistics do not apply to the new preprocessing/matcher.

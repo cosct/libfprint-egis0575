@@ -1,6 +1,6 @@
 # EH575 当前优化计划与验收边界
 
-本文件描述当前代码的事实状态和下一步工作。它不把历史单机数字当作 FAR/FRR 证明，也不把 Windows DLL 的局部移植写成完整 parity。
+本文件描述 `0.2.3` 变更和下一步工作；尚未在测试主机系统安装，安全验收未完成。它不把历史单机数字当作 FAR/FRR 证明，也不把 Windows DLL 的局部移植写成完整 parity。
 
 ## 当前实现
 
@@ -8,8 +8,9 @@
 - 背景：有背景时使用 `ABS(value-background)>15` 检测变化，图像使用 `CLAMP(128+value-background,0,255)`；无背景时保留原值。启动需要连续 3 个低扩散空闲帧建立基线。
 - 校准：每个新 action 运行完整的校准读取、复位、上传链。有效校准块只作为 `last_session_cal` fallback；模板内嵌校准和上一会话副本都要经过完整复位链和首帧检查。
 - 图像质量：中值去噪、p5..p99 stretch、grain/ridge/minutiae Stage-2 NBIS 门。Stage-2 失败帧继续轮询，不推进录入阶段，也不消耗下述连续拒绝候选预算。
-- v3 legacy 路径：本地 tuple `(yaa(qqyay)ay)`，匹配门是旧路径的 `335/150` 族；v1/v2 被拒绝。录入同位置近似使用 `egis0575_m_score`，默认门 650，`EGIS0575_ENROLL_SIM_THRESHOLD` 可调，0 仅关闭分数门；另有与特征排列顺序无关的精确重复检查，分数门关闭时仍有效。
-- v5 engine 路径：`EGIS0575_ENGINE=1` 启用，模板为 `(y aay)`，每帧保存型号 5 engine 序列化 feature payload。驱动判决保持 `votes >= 5 && score >= 660`；达到该门的单个 probe 会立即成功收尾，未达到时最多收集 6 个 probe。录入去重使用本地平移桶描述子重叠分（桶内累加 `128 - Hamming distance`），固定门 650，不受 legacy 环境变量控制；与 legacy 650 没有相同尺度的标定依据。
+- 新录入默认 v5：`EGIS0575_ENGINE` 未设置或为空时选择 v5；精确 `=0` 才选择 legacy/v3，精确 `=1` 显式选择 v5，其他非空值告警后仍用 v5。验证始终按已存模板类型分派；不自动转换、迁移或删除现有模板，也不在 v5 与 legacy/v3 之间自动回退。
+- v3 legacy 路径：本地 tuple `(yaa(qqyay)ay)`，匹配门是旧路径的 `335/150` 族；旧 v1/v2 报 `DATA_INVALID`，仅由用户决定后手动删除旧录入并重录。录入同位置近似使用 `egis0575_m_score`，默认门 650，`EGIS0575_ENROLL_SIM_THRESHOLD` 可调，0 仅关闭分数门；另有与特征排列顺序无关的精确重复检查，分数门关闭时仍有效。
+- v5 engine 路径：模板为 `(y aay)`，每帧保存型号 5 engine 序列化 feature payload。驱动判决保持 `votes >= 5 && score >= 660`；达到该门的单个 probe 会立即成功收尾，未达到时最多收集 6 个 probe。录入去重使用本地平移桶描述子重叠分（桶内累加 `128 - Hamming distance`），固定门 650，不受 legacy 环境变量控制；与 legacy 650 没有相同尺度的标定依据。
 - v5 matcher 已实现 Windows `FUN_18000ab80` 的普通分支和 `FUN_18000a6c0` 的图像重算 rescue：gallery 顺序最近/次近邻、完整 Hamming 距离配合 `115` 最佳距离门、`700/1024` 歧义门、碰撞替换、唯一 probe、角度/位置模式、未匹配扣分和重算描述子均有 DLL 合成对拍。驱动仅在验证期显式 `EGIS0575_ENGINE_RESCUE=1` 时保留 probe 图像上下文；默认 feature-record 路径不改变模板格式。
 - v5 默认仍先运行 Stage-2 NBIS 门，再从同一 raw frame 运行 engine；设置 `EGIS0575_ENGINE_QUALITY=shadow` 只观测原生质量分类，`native` 才以原生 model-5 class 3 替代 v5 Stage-2 门。两种开关都默认关闭。本轮 shadow 中 5 张成功匹配帧全部为非 3 类，当前 native 规则会挡住这些帧，故暂停替换；Windows 原调用另有活动控制台会话条件，不能把 Linux 的无条件 class-3-only 门视为完整对齐。具体证据及限制见 [本轮本机验证](windows-engine-pipeline.md#8-local-hardware-checks)。
 - 录入保持 12 阶段，每阶段保留首个通过本路径质量、去重及必要序列化检查的候选；未启用复合质量排名（composite quality rank）、多候选择优或已接纳帧替换。libfprint 有 `fpi_device_set_nr_enroll_stages()`；保留 12 是本地选择，动态阶段数的 fprintd/前端行为仍需验证，不是框架只能静态设置。

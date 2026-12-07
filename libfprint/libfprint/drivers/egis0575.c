@@ -166,8 +166,8 @@ struct _FpDeviceEgis0575
 
   gboolean      second_chance;        /* exact EGIS0575_SECOND_CHANCE=1 opts in */
 
-  /* Windows engine port (EGIS0575_ENGINE=1): own feature extraction and
-   * version-5 multi-frame feature templates. The feature-record matcher is
+  /* Default Windows engine port (EGIS0575_ENGINE=0 selects legacy): own
+   * extraction and version-5 multi-frame templates. The feature-record matcher is
    * fail-closed at the unchanged 5-vote/660-score gate; the DLL's optional
    * image-resampling rescue path is not represented in the stored payload. */
   gboolean            engine_enroll;
@@ -5266,11 +5266,15 @@ fpi_device_egis0575_init (FpDeviceEgis0575 *self)
                  env, EGIS0575_TURN_TIMEOUT_MS);
     }
 
+  env = g_getenv ("EGIS0575_ENGINE");
+  self->engine_enroll = g_strcmp0 (env, "0") != 0;
+  if (env && env[0] && g_strcmp0 (env, "0") != 0 && g_strcmp0 (env, "1") != 0)
+    fp_warn ("Ignoring EGIS0575_ENGINE=%s (must be 0 or 1; using v5)", env);
+
   /* Opt-in only: historical replay results do not validate these acceptance-
    * expanding features under the current preprocessing and matcher policy. */
   self->verify_feedback = (g_strcmp0 (g_getenv ("EGIS0575_VERIFY_FEEDBACK"), "1") == 0);
   self->second_chance = (g_strcmp0 (g_getenv ("EGIS0575_SECOND_CHANCE"), "1") == 0);
-  self->engine_enroll = (g_strcmp0 (g_getenv ("EGIS0575_ENGINE"), "1") == 0);
   self->engine_rescue = (g_strcmp0 (g_getenv ("EGIS0575_ENGINE_RESCUE"), "1") == 0);
   env = g_getenv ("EGIS0575_ENGINE_QUALITY");
   self->engine_quality = g_strcmp0 (env, "native") == 0 ? EGIS0575_ENGINE_QUALITY_NATIVE :

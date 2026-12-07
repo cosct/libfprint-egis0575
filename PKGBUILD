@@ -10,9 +10,9 @@
 #   makepkg -f -i
 
 pkgname=libfprint-egis0575
-pkgver=0.2.2
-pkgrel=11
-pkgdesc="EgisTec EH575 (1c7a:0575) fingerprint driver on current libfprint (local security-repair test build; not release-validated)"
+pkgver=0.2.3
+pkgrel=1
+pkgdesc="EgisTec EH575 (1c7a:0575) fingerprint driver on current libfprint (default v5 engine; security acceptance incomplete)"
 arch=(x86_64)
 url="https://github.com/cosct/libfprint-egis0575"
 license=(LGPL-2.1-or-later)

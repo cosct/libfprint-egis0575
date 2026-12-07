@@ -6,8 +6,10 @@
 > `fprintd verify-match` with a different/un-enrolled finger on local `0.2.2-1.1`.
 > The exact cause is unproven; treat that build as unsafe. Retain a password or
 > another authentication method. This supersedes earlier desktop/KDE-grade or
-> “security verified” claims. The current system package remains `0.2.2-10`, PAM
-> is untouched, and the new fixes are not system-installed. Limited local
+> “security verified” claims. The `0.2.2-10` installation recorded during these
+> checks is a test-host snapshot, not a statement about readers' installed versions.
+> The `0.2.3` changes and are not system-installed
+> on that test host; its system library and PAM are untouched. Limited local
 > build-check tests with a newly enrolled independent v5 template have completed;
 > see [local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks).
 > Acceptance remains incomplete. Neither re-enrollment nor these small checks
@@ -53,23 +55,25 @@ claim that secure desktop unlock has already been achieved.
   embedded calibration recovery, and USB autosuspend protection. The old
   cross-close calibration fast path is now recovery fallback only; see
   Troubleshooting for power management.
-- **Repair implemented; synthetic regressions pass, limited local v5 checks completed**:
+- **0.2.3 changes; security acceptance is incomplete**:
   reciprocal unique nearest neighbors, feature-count gates, default-off
   feedback/second chance, bounded enrollment retries, background safeguards,
   the v3 boundary, the Windows extraction chain, and v5 engine payloads are
-  covered below. The v5 matcher includes the DLL ordinary branch and an
-  explicitly opt-in image-resampling rescue branch during verify; native model-5
-  quality is also available only as explicit shadow/native experiments.
+  implemented with recorded synthetic regression passes; new enrollment defaults
+  to v5. The v5 matcher includes the DLL ordinary branch and an explicitly opt-in
+  image-resampling rescue branch during verify; native model-5 quality is also
+  available only as explicit shadow/native experiments.
   Local build-check tests used a newly enrolled independent v5 template with
   `EGIS0575_ENGINE=1` on a DMI-checked Acer Swift SFX14-41G/EH575. The baseline
   kept the default NBIS gate and rescue/native/AGC/feedback/second chance off;
   separate shadow and rescue-ON checks do not complete acceptance. See
   [local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)
   for labeled outcomes and control limitations. These are not FAR/FRR, Windows
-  parity, SF314-43/-59 acceptance, or legacy/v3 validation. The system remains on
-  `0.2.2-10` with PAM untouched; `pkgrel=11` only identifies an unreleased build.
+  parity, SF314-43/-59 acceptance, or legacy/v3 validation. At the time of those
+  checks the test host used `0.2.2-10`; its system library and PAM were untouched.
+  The `0.2.3` changes are not system-installed on that host.
 
-### Current repair and evidence boundary (unreleased, not system-installed)
+### 0.2.3 changes and evidence boundary (not system-installed on the test host)
 
 - **Observed evidence (legacy matcher)**: with synthetic features in the actual C
   matcher, many probe points reusing one gallery feature can score **390 > 335**,
@@ -106,9 +110,13 @@ claim that secure desktop unlock has already been achieved.
   action still runs full reset/poll/read/reset/upload; the second corrupt read
   prefers embedded calibration, otherwise `last_session_cal`. An adopted first
   frame of all 0/FF clears caches and resumes bounded re-reads.
-- **Engine/v5 is a separate path**: explicit `EGIS0575_ENGINE=1` selects v5
-  enrollment, storing model-5 feature payloads in `(y aay)`. Verification dispatches
-  by template type, not the legacy 335/150, feedback, or second-chance rules.
+- **Engine/v5 is the default for new enrollment**: unset or empty `EGIS0575_ENGINE`
+  selects v5; only exact `=0` selects legacy/v3, exact `=1` explicitly selects v5,
+  and other nonempty values warn and use v5. It stores model-5 feature payloads in
+  `(y aay)`. Verification always dispatches by stored template type, not this
+  variable. Existing templates are never automatically converted, migrated, or
+  deleted, and there is no automatic fallback between the two paths. V5 does not
+  use the legacy 335/150, feedback, or second-chance rules.
   Any valid probe/gallery pair meeting `votes >= 5 && score >= 660` succeeds
   immediately; otherwise at most 6 probes are collected. An opened press turn
   finalizes on lift or when a frame callback detects the 1400 ms turn timeout:
@@ -215,10 +223,14 @@ process can write the dump directories/files, including under its sandbox
 restrictions. Frames, PGMs, templates, and calibration blocks contain biometric
 data: **do not upload them**; share only sanitized, non-biometric diagnostics.
 
-- `EGIS0575_ENGINE=1` — explicitly selects model-5 engine/v5 enrollment; the
-  default remains legacy/v3. Verification dispatches by stored template type,
-  so this variable is not required again for v5 verify. Limited local v5 checks
-  do not complete acceptance or validate legacy/v3; see
+- `EGIS0575_ENGINE` — selects **new enrollment** only: unset or empty defaults to
+  model-5 engine/v5; exact `0` selects legacy/v3, exact `1` explicitly selects v5,
+  and other nonempty values warn and use v5. Verification dispatches by stored
+  template type, so this variable is not required again for v5 verify, and `0`
+  does not force a fallback to legacy. Templates are never automatically converted,
+  migrated, or deleted; old v1/v2 still return `DATA_INVALID`, with manual deletion
+  and re-enrollment only after the user decides. Limited local v5 checks do not
+  complete security acceptance or validate legacy/v3; see
   [local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks).
 - `EGIS0575_ACTIVE_WIDTH` — default 103; this repair permits nondefault width
   only for capture experiments. Enroll/verify return `NOT_SUPPORTED`; v3/v5 use

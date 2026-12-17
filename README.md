@@ -68,7 +68,9 @@
 - **Ubuntu 26.04**：只下载并安装 Ubuntu 26.04 原生构建的后缀包，依赖 `libgusb2a`，
   不使用 generic Debian 包。目标文件为
   `libfprint-egis0575_1.94.100+egis0575.0.2.5-1ubuntu26.04_amd64.deb`，
-  包内版本为 `1:1.94.100+egis0575.0.2.5-1ubuntu26.04`；原生包仍待构建/安装门禁验证。
+  包内版本为 `1:1.94.100+egis0575.0.2.5-1ubuntu26.04`；原生包已在
+  [CI 50134618452](https://github.com/cosct/libfprint-egis0575/actions/runs/50134618452)
+  通过软件安装和动态链接门禁。
 
 真实 [CI 50127761253](https://github.com/cosct/libfprint-egis0575/actions/runs/50127761253)
 中，bookworm 构建的 generic 包在 Ubuntu 26.04 上通过了安装、系统库替换及
@@ -95,8 +97,9 @@ sh packaging/deb/test-ubuntu-install.sh \
 检查覆盖原生 Ubuntu 源的依赖模拟与实际安装、`apt-get check`、驱动版本、系统库替换、
 `libgusb2a` 安装来源、`fprintd`/PAM 包及版本保留、PAM 配置摘要不变，以及
 `ldd -r`、`RTLD_NOW` 基本装载和 `LD_BIND_NOW=1 fprintd --help`；失败保留诊断输出，
-不会启动验证或采集。原生包的上述检查仍待验证，不提前宣称新 CI 成功或支持完成；
-即使通过，也不是完整 ABI、实机 USB 或安全验收。
+不会启动验证或采集。上述原生包检查已通过安装、fprintd/PAM 保留和动态链接。
+该轮原生单测 6 组通过，`fpi-assembling` 因缺少可选 Cairo 开发依赖跳过；四组 EH575
+测试均执行。以上结果仍不是完整 ABI、实机 USB 或安全验收。
 [Issue #4](https://github.com/cosct/libfprint-egis0575/issues/4) 中混装旧库后能采集但
 随后 USB 消失，仍是独立的、尚未归因或修复的问题；不能把该故障归因于上述 ABI
 失配，也不能宣称原生构建或依赖修正已解决 USB 故障。

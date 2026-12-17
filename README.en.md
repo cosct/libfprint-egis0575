@@ -90,8 +90,9 @@ implementation changes, not new-version acceptance based on that limited feedbac
 - **Ubuntu 26.04**: download and install only the Ubuntu 26.04 native-built suffix
   package, depending on `libgusb2a`, not the generic Debian package. The target file is
   `libfprint-egis0575_1.94.100+egis0575.0.2.5-1ubuntu26.04_amd64.deb`, with package
-  version `1:1.94.100+egis0575.0.2.5-1ubuntu26.04`. Native build/install gate results
-  are still pending.
+  version `1:1.94.100+egis0575.0.2.5-1ubuntu26.04`. The native package passed the
+  software installation and runtime-linkage gate in
+  [CI 50134618452](https://github.com/cosct/libfprint-egis0575/actions/runs/50134618452).
 
 In real [CI 50127761253](https://github.com/cosct/libfprint-egis0575/actions/runs/50127761253),
 the bookworm-built generic package passed Ubuntu 26.04 installation, system-library
@@ -123,8 +124,10 @@ the driver version, system-library replacement, native `libgusb2a` availability,
 preservation of fprintd/PAM packages and versions, unchanged PAM configuration
 hashes, `ldd -r`, basic `RTLD_NOW` loading and `LD_BIND_NOW=1 fprintd --help`.
 Failures retain diagnostic output; the checks do not start verification or capture.
-Native-package results remain pending, not a claim of new CI success or completed
-support. Even a pass would not establish full ABI, physical USB or security acceptance.
+The native-package check above passed installation, fprintd/PAM retention and runtime
+linkage. In that run, native unit tests passed 6 groups and skipped `fpi-assembling`
+because its optional Cairo development dependency was absent; all four EH575 groups ran.
+These results do not establish full ABI, physical USB or security acceptance.
 [Issue #4](https://github.com/cosct/libfprint-egis0575/issues/4) reported capture
 working after mixing in the old library, followed by the USB sensor disappearing.
 That remains a separate, unattributed and unresolved issue: neither attribution

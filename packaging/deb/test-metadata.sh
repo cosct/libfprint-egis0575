@@ -33,6 +33,9 @@ check_metadata() {
   write_deb_control > "$TMPDIR_TEST/stage/DEBIAN/control"
   assert_field Version "$expected_version"
   assert_field Provides 'libfprint-2-2 (= 1:1.94.100)'
+  assert_field Depends 'libc6, libglib2.0-0, libgusb2 | libgusb2a, libpixman-1-0, libusb-1.0-0, libgudev-1.0-0, libssl3 | libssl3t64'
+  assert_field Conflicts 'libfprint-2-2, libfprint-2-dev'
+  assert_field Replaces 'libfprint-2-2, libfprint-2-dev'
   assert_field Architecture "$DEBARCH"
   assert_equal "$DEBFILE" "$expected_file" "$VER/$DEBARCH epoch-free filename"
   case "$DEBFILE" in

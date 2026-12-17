@@ -16,7 +16,7 @@ Section: libs
 Priority: optional
 Architecture: $DEBARCH
 Maintainer: cosct <cosct@outlook.com>
-Depends: libc6, libglib2.0-0, libgusb2, libpixman-1-0, libusb-1.0-0, libgudev-1.0-0, libssl3 | libssl3t64
+Depends: libc6, libglib2.0-0, libgusb2 | libgusb2a, libpixman-1-0, libusb-1.0-0, libgudev-1.0-0, libssl3 | libssl3t64
 Provides: libfprint-2-2 (= $PROVIDESVER)
 Conflicts: libfprint-2-2, libfprint-2-dev
 Replaces: libfprint-2-2, libfprint-2-dev

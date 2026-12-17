@@ -60,6 +60,31 @@
   `DATA_INVALID` 拒绝。只有用户决定替换不可读旧录入后才手动删除（如
   `fprintd-delete`）并重录；这不代表误接受已修好。
 
+### Ubuntu 26.04：依赖与容器安装检查
+
+`.deb` 的运行时依赖备选为 **`libgusb2 | libgusb2a`**；Ubuntu 26.04 的原生包名为
+`libgusb2a`（已知版本 `0.4.9-7`），官方文件清单包含 `libgusb.so.2`。相同 SONAME
+不证明完整 ABI 兼容。**不要添加 Debian 源或混装 Debian 的旧 `libgusb2` 作为正式方案。**
+本包保留 `Conflicts: libfprint-2-2`，以替换系统库包，而不是删除 `fprintd` 或
+`libpam-fprintd`；若 apt 模拟计划删除这两个包，应停止安装。
+
+[容器安装门禁](packaging/deb/test-ubuntu-install.sh) 仅用于可丢弃的 `ubuntu:26.04`
+容器，要求 Ubuntu `VERSION_ID=26.04`、存在 `/.dockerenv` 且 uid 为 0；不满足时在
+任何 apt 操作前失败退出。只读挂载脚本和单个 `.deb`，不要映射 USB、D-Bus 或指纹存储。
+在该容器中运行（**不是在宿主机上运行**）：
+
+```sh
+sh packaging/deb/test-ubuntu-install.sh /absolute/path/to/one.deb
+```
+
+检查覆盖原生 Ubuntu 源的依赖模拟与实际安装、`apt-get check`、驱动版本、系统库替换、
+`libgusb2a` 安装来源、`fprintd`/PAM 包及版本保留、PAM 配置摘要不变，以及
+`ldd -r`、`RTLD_NOW` 基本装载和 `LD_BIND_NOW=1 fprintd --help`；不会启动验证或采集。
+这些检查限于上述容器的软件安装和动态符号可用性，不是完整 ABI、实机 USB 或安全
+验收，不能据此宣称完整支持 Ubuntu 26.04。[Issue #4](https://github.com/cosct/libfprint-egis0575/issues/4)
+中混装旧库后能采集但随后 USB 消失，是独立的、尚未归因或修复的问题；依赖修正
+不证明该 USB 故障已解决。
+
 ## 解锁时怎样按指纹
 
 启动和传感器自动恢复时先移开手指。驱动收到连续 3 帧合格的空闲图像后，

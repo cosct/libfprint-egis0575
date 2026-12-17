@@ -174,8 +174,21 @@ jobs:
           name: rpm-package
           path: '*.rpm'
 
+  ubuntu-install:
+    needs: [build-deb]
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: deb-package
+          path: ubuntu-package
+      - name: Check Ubuntu replacement and runtime linkage
+        run: sh packaging/deb/test-ubuntu-install.sh "$PWD"/ubuntu-package/*.deb
+
   release:
-    needs: [build-arch, build-deb, build-rpm]
+    needs: [build-arch, build-deb, build-rpm, ubuntu-install]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -218,6 +231,7 @@ jobs:
             - Capture/readiness fixes, image preprocessing optimizations and per-pair match reuse apply without enabling experimental switches.
             - Adaptive settling and enrollment frame selection are included but remain opt-in. Rescue, native/shadow quality, AGC, feedback and second chance also remain off by default.
             - Verification thresholds are unchanged. Existing templates retain their own input policy; newer version-6 templates may not be readable after downgrading to 0.2.3. No automatic template migration or deletion is performed.
+            - Debian packaging accepts libgusb2 or libgusb2a. An Ubuntu 26.04 installation gate checks replacement of the distribution libfprint, retention of fprintd/PAM packages and basic runtime linkage; this is not full ABI or USB hardware validation.
 
             ## Validation and security boundary
 

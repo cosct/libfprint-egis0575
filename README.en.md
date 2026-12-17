@@ -81,6 +81,38 @@ implementation changes, not new-version acceptance based on that limited feedbac
   to replace an unreadable old enrollment should they manually delete it (e.g.
   `fprintd-delete`) and re-enroll; that does not establish that false acceptance is fixed.
 
+### Ubuntu 26.04: dependencies and container installation checks
+
+The `.deb` runtime dependency alternative is **`libgusb2 | libgusb2a`**. Ubuntu 26.04
+uses the native package `libgusb2a` (known version `0.4.9-7`), whose official file
+list includes `libgusb.so.2`. A shared SONAME does not prove full ABI compatibility.
+**Do not add Debian repositories or mix in Debian's old `libgusb2` as a supported
+solution.** The package retains `Conflicts: libfprint-2-2` to replace the system
+library package, not to remove `fprintd` or `libpam-fprintd`. Stop if APT simulation
+plans to remove either of those packages.
+
+The [container installation gate](packaging/deb/test-ubuntu-install.sh) is only for
+a disposable `ubuntu:26.04` container. It requires Ubuntu `VERSION_ID=26.04`,
+`/.dockerenv` and uid 0, failing before any APT operation if a guard is unmet.
+Mount the script and one `.deb` read-only; do not expose USB, D-Bus or fingerprint
+storage. Run inside that container, **not on the host**:
+
+```sh
+sh packaging/deb/test-ubuntu-install.sh /absolute/path/to/one.deb
+```
+
+Checks cover native Ubuntu dependency simulation and installation, `apt-get check`,
+the driver version, system-library replacement, native `libgusb2a` availability,
+preservation of fprintd/PAM packages and versions, unchanged PAM configuration
+hashes, `ldd -r`, basic `RTLD_NOW` loading and `LD_BIND_NOW=1 fprintd --help`.
+They do not start verification or capture. These are software installation and
+dynamic-symbol checks, not full ABI, physical USB or security acceptance. They
+are limited to that container setup and do not establish complete Ubuntu 26.04 support.
+[Issue #4](https://github.com/cosct/libfprint-egis0575/issues/4) reported capture
+working after mixing in the old library, followed by the USB sensor disappearing.
+That is a separate, unattributed and unresolved issue; a dependency correction
+does not demonstrate that the USB failure is fixed.
+
 ## Using the sensor to unlock
 
 Keep your finger off the sensor during startup and automatic recovery. After

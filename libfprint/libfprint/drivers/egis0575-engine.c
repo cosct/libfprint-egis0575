@@ -1409,6 +1409,7 @@ egis0575_e_serialize (const Egis0575EFeatureSet *set, uint8_t *buffer, int capac
       buffer[offset + 2] = (uint8_t) feature->angle;
       packed = ((uint32_t) (feature->flag & 1) << 22) | ((uint32_t) (feature->x >> 8 & 7) << 18) |
                ((uint32_t) (feature->y >> 8 & 7) << 14) | ((uint32_t) (feature->angle >> 8 & 1) << 13) |
+               ((uint32_t) (feature->x < 0) << 21) | ((uint32_t) (feature->y < 0) << 17) |
                ((uint32_t) feature->value & 0x1fff);
       for (int k = 0; k < 4; k++)
         buffer[offset + 3 + k] = (uint8_t) (packed >> (8 * k));
@@ -1797,10 +1798,11 @@ engine_match_input_valid (const Egis0575EFeatureSet *set)
                                    set->match_image.height == set->height);
 }
 
-int
-egis0575_e_match_full (const Egis0575EFeatureSet *gallery,
-                        const Egis0575EFeatureSet *probe,
-                        Egis0575EMatchResult *result)
+static int
+engine_match (const Egis0575EFeatureSet *gallery,
+              const Egis0575EFeatureSet *probe,
+              Egis0575EMatchResult *result,
+              Egis0575EMatchPair **pairs_out)
 {
   Egis0575EMatchResult output = { 0 };
   Egis0575EMatchPair *pairs = NULL;
@@ -1963,6 +1965,12 @@ egis0575_e_match_full (const Egis0575EFeatureSet *gallery,
     output.score = 0;
 
 done:
+  if (pairs_out)
+    {
+      *pairs_out = status < 0 ? NULL : pairs;
+      if (status >= 0)
+        pairs = NULL;
+    }
   free (pairs);
   free (working.features);
   if (status < 0)
@@ -1970,6 +1978,14 @@ done:
   if (result)
     *result = output;
   return status < 0 ? status : output.score;
+}
+
+int
+egis0575_e_match_full (const Egis0575EFeatureSet *gallery,
+                        const Egis0575EFeatureSet *probe,
+                        Egis0575EMatchResult *result)
+{
+  return engine_match (gallery, probe, result, NULL);
 }
 
 int
@@ -1983,4 +1999,486 @@ egis0575_e_match (const Egis0575EFeatureSet *gallery,
   if (votes_out)
     *votes_out = status < 0 ? 0 : result.votes;
   return status < 0 ? 0 : result.score;
+}
+
+int
+egis0575_e_enroll_same_placement (const Egis0575EFeatureSet *gallery,
+                                     const Egis0575EFeatureSet *candidate,
+                                     Egis0575EMatchResult *match_out)
+{
+  Egis0575EMatchResult match = { 0 };
+  int status = egis0575_e_match_full (gallery, candidate, &match);
+
+  if (match_out)
+    *match_out = match;
+  if (status < 0)
+    return -1;
+
+  /* FUN_18000d110: cfg[0x1e] is inclusive for score, while cfg[0x1d]
+   * produces strict translation and angle bounds: 4*5=20 px and 2*5+10=20°. */
+  return match.votes >= EGIS0575_E_ENROLL_SAME_MIN_VOTES &&
+         match.score >= EGIS0575_E_ENROLL_SAME_SCORE &&
+         abs (match.dx) < EGIS0575_E_ENROLL_SAME_SHIFT &&
+         abs (match.dy) < EGIS0575_E_ENROLL_SAME_SHIFT &&
+         (match.rotation < EGIS0575_E_ENROLL_SAME_ROTATION ||
+          match.rotation > 360 - EGIS0575_E_ENROLL_SAME_ROTATION);
+}
+
+Egis0575EEnrollDecision
+egis0575_e_enroll_decide (const Egis0575EFeatureSet *gallery,
+                         int gallery_count,
+                         const Egis0575EFeatureSet *candidate,
+                         Egis0575EMatchResult *best_match_out)
+{
+  Egis0575EMatchResult best = { 0 }, best_similar = { 0 };
+  int similar = 0, have_best = 0, have_similar = 0;
+
+  if (best_match_out)
+    memset (best_match_out, 0, sizeof (*best_match_out));
+  if (gallery_count < 0 || (gallery_count > 0 && !gallery) || !candidate)
+    return EGIS0575_E_ENROLL_MATCH_FAILED;
+
+  for (int i = 0; i < gallery_count; i++)
+    {
+      Egis0575EMatchResult match = { 0 };
+      int same = egis0575_e_enroll_same_placement (&gallery[i], candidate, &match);
+
+      if (same < 0)
+        return EGIS0575_E_ENROLL_MATCH_FAILED;
+      if (!have_best || match.score > best.score)
+        {
+          best = match;
+          have_best = 1;
+        }
+      if (same)
+        {
+          similar = 1;
+          if (!have_similar || match.score > best_similar.score)
+            {
+              best_similar = match;
+              have_similar = 1;
+            }
+        }
+    }
+  if (best_match_out)
+    *best_match_out = have_similar ? best_similar : best;
+  return similar ? EGIS0575_E_ENROLL_HIGHLY_SIMILAR_POOLED : EGIS0575_E_ENROLL_ACCEPT;
+}
+
+/* Directed enrollment edges retain correspondences and the probe priority
+ * snapshot made by cee0. Reversing the edge changes both of these. */
+typedef struct
+{
+  Egis0575EMatchResult match;
+  Egis0575EMatchPair *pairs;
+  int8_t *priorities;
+} Egis0575EEnrollEdge;
+
+typedef struct
+{
+  int count;
+  Egis0575EFeatureSet *frames;
+  Egis0575EEnrollEdge *edges;
+  uint8_t *graph;
+  uint8_t *used;
+} Egis0575EEnrollContext;
+
+static void
+enroll_set_clear (Egis0575EFeatureSet *set)
+{
+  free (set->features);
+  memset (set, 0, sizeof (*set));
+}
+
+static int
+enroll_set_copy (Egis0575EFeatureSet *out, const Egis0575EFeatureSet *in)
+{
+  *out = *in;
+  memset (&out->match_image, 0, sizeof out->match_image);
+  out->features = malloc ((size_t) in->count * sizeof (*out->features));
+  if (!out->features)
+    {
+      memset (out, 0, sizeof (*out));
+      return -1;
+    }
+  memcpy (out->features, in->features, (size_t) in->count * sizeof (*out->features));
+  return 0;
+}
+
+/* FUN_18000cee0: only a qualifying directed match increments source
+ * priorities. The probe starts as the caller's frame, not necessarily the
+ * already-updated copy in the pool. */
+static int
+enroll_edge (Egis0575EEnrollContext *context, int gallery_index, int probe_index,
+             const Egis0575EFeatureSet *probe)
+{
+  Egis0575EFeatureSet *gallery = &context->frames[gallery_index];
+  Egis0575EEnrollEdge *edge = &context->edges[gallery_index * context->count + probe_index];
+  Egis0575EMatchPair *pairs = NULL;
+  Egis0575EMatchResult match;
+
+  if (engine_match (gallery, probe, &match, &pairs) < 0)
+    return -1;
+  if (match.votes < 2 || match.score < EGIS0575_E_ENROLL_SAME_SCORE)
+    {
+      free (pairs);
+      return 0;
+    }
+  edge->priorities = malloc ((size_t) probe->count);
+  if (!edge->priorities)
+    {
+      free (pairs);
+      return -1;
+    }
+  for (int i = 0; i < probe->count; i++)
+    edge->priorities[i] = probe->features[i].priority;
+  for (int i = 0; i < match.votes; i++)
+    {
+      int8_t *priority = &gallery->features[pairs[i].gallery_index].priority;
+
+      if (*priority < INT8_MAX)
+        (*priority)++;
+      priority = &edge->priorities[pairs[i].probe_index];
+      if (*priority < INT8_MAX)
+        (*priority)++;
+    }
+  edge->pairs = pairs;
+  edge->match = match;
+  context->graph[gallery_index * context->count + probe_index] =
+    (uint8_t) (match.votes < 255 ? match.votes : 255);
+  return 0;
+}
+
+static int
+enroll_round16 (int64_t value)
+{
+  return (int) ((value + (value > 0) + 0x7fff) >> 16);
+}
+
+/* FUN_18000bd40 uses Q16 coefficients. The matcher's a1b0 uses Q10, so its
+ * already-rounded coordinates cannot be substituted during final merging. */
+static void
+enroll_transform (Egis0575EFeatureSet *set, int rotation, int dx, int dy)
+{
+  int inverse = (360 - rotation + 360) % 360;
+  int c = cos_q16[inverse], s = sin_q16[inverse];
+  int ox = (enroll_round16 ((int64_t) abs (c) * set->width +
+                            (int64_t) abs (s) * set->height) - set->width) / 2;
+  int oy = (enroll_round16 ((int64_t) abs (c) * set->height +
+                            (int64_t) abs (s) * set->width) - set->height) / 2;
+
+  for (int i = 0; i < set->count; i++)
+    {
+      Egis0575EFeature *feature = &set->features[i];
+
+      if (rotation)
+        {
+          int x = feature->x - set->width / 2;
+          int y = feature->y - set->height / 2;
+
+          feature->x = enroll_round16 ((int64_t) x * c - (int64_t) y * s) +
+                       ox + set->width / 2;
+          feature->y = enroll_round16 ((int64_t) x * s + (int64_t) y * c) +
+                       oy + set->height / 2;
+          feature->angle = (feature->angle - rotation + 360) % 360;
+        }
+      feature->x -= dx;
+      feature->y -= dy;
+    }
+}
+
+/* FUN_18000c730: first row with the most neighbors in the requested state.
+ * Votes are used as nonzero adjacency, not as weights in this selection. */
+static int
+enroll_root (const Egis0575EEnrollContext *context, int state)
+{
+  int best = -1, best_count = 0;
+
+  for (int i = 0; i < context->count; i++)
+    {
+      int neighbors = 0;
+
+      for (int j = 0; j < context->count; j++)
+        neighbors += context->used[j] == state && context->graph[i * context->count + j] != 0;
+      if (neighbors > best_count)
+        {
+          best = i;
+          best_count = neighbors;
+        }
+    }
+  return best_count >= 2 + (context->count > 5) ? best : -1;
+}
+
+/* The default c7e0 call has replacement mode 0 and cfg[0x17] == -1:
+ * paired source records are dropped; unpaired records within squared distance
+ * 9 of the accumulated group are also dropped. Paired priority replacement
+ * writes to the original gallery record, not the copied output group. */
+static int
+enroll_merge (Egis0575EFeatureSet *target, Egis0575EFeatureSet *source,
+              Egis0575EFeatureSet *gallery, const Egis0575EEnrollEdge *edge)
+{
+  int kept = 0;
+
+  for (int i = 0; i < source->count; i++)
+    {
+      const Egis0575EFeature *feature = &source->features[i];
+      Egis0575EFeature *paired = NULL;
+
+      for (int p = 0; p < edge->match.votes; p++)
+        if (edge->pairs[p].probe_index == i)
+          {
+            paired = &gallery->features[edge->pairs[p].gallery_index];
+            break;
+          }
+      if (paired)
+        {
+          if (feature->priority > paired->priority ||
+              (feature->priority == paired->priority && (uint32_t) feature->value > (uint32_t) paired->value))
+            *paired = *feature;
+        }
+      else if (engine_near_record (target, feature, 9, NULL) < 0)
+        source->features[kept++] = *feature;
+    }
+  if (kept > EGIS0575_E_ENROLL_MAX_FEATURES - target->count)
+    kept = EGIS0575_E_ENROLL_MAX_FEATURES - target->count;
+  if (kept)
+    {
+      int count = target->count + kept;
+      Egis0575EFeature *features = malloc ((size_t) count * sizeof (*features));
+
+      if (!features)
+        return -1;
+      memcpy (features, target->features, (size_t) target->count * sizeof (*features));
+      memcpy (features + target->count, source->features, (size_t) kept * sizeof (*features));
+      free (target->features);
+      target->features = features;
+      target->count = count;
+    }
+  return 0;
+}
+
+/* FUN_18000cab0, including ordered neighbors and clearing both directions of
+ * each consumed column. The default graph normally finishes in its first star. */
+static int
+enroll_merge_group (Egis0575EEnrollContext *context, Egis0575EFeatureSet *target,
+                    int root, int rotation, int dx, int dy, int depth)
+{
+  if (depth > context->count)
+    return -1;
+  for (int i = 0; i < context->count; i++)
+    {
+      Egis0575EEnrollEdge *edge = &context->edges[root * context->count + i];
+      Egis0575EFeatureSet *source = &context->frames[i];
+
+      if (context->used[i] || !context->graph[root * context->count + i])
+        continue;
+      enroll_transform (source, edge->match.rotation, edge->match.dx, edge->match.dy);
+      for (int p = 0; p < source->count; p++)
+        source->features[p].priority = edge->priorities[p];
+      enroll_transform (source, rotation, dx, dy);
+      if (enroll_merge (target, source, &context->frames[root], edge) < 0)
+        return -1;
+      context->used[i] = (uint8_t) (depth + 1);
+      for (int j = 0; j < context->count; j++)
+        {
+          context->graph[j * context->count + i] = 0;
+          context->graph[i * context->count + j] = 0;
+        }
+    }
+  for (;;)
+    {
+      int next = enroll_root (context, depth + 1);
+      Egis0575EEnrollEdge *edge;
+
+      if (next < 0)
+        break;
+      edge = &context->edges[root * context->count + next];
+      if (!edge->pairs ||
+          enroll_merge_group (context, target, next, edge->match.rotation,
+                               edge->match.dx, edge->match.dy, depth + 1) < 0)
+        return -1;
+    }
+  return 0;
+}
+
+static int
+enroll_valid_count (const Egis0575EFeatureSet *set)
+{
+  int count = 0;
+
+  for (int i = 0; i < set->count; i++)
+    count += set->features[i].angle >= 0;
+  return count;
+}
+
+static int
+enroll_payload_size (const Egis0575EFeatureSet *groups, int n)
+{
+  int size = 32;
+
+  for (int i = 0; i < n; i++)
+    {
+      int count = enroll_valid_count (&groups[i]);
+
+      if (count >= ENGINE_MATCH_MIN)
+        size += 11 + count * 69;
+    }
+  return size;
+}
+
+/* FUN_18000c0f0: remove low-response records in priority order, scanning groups
+ * backwards. The byte count is the inner 32-byte template plus feature groups,
+ * before the separate local GVariant wrapper. */
+static int
+enroll_trim (Egis0575EFeatureSet *groups, int n)
+{
+  int size = enroll_payload_size (groups, n);
+
+  for (int priority = 0; priority < 127 && size > EGIS0575_E_ENROLL_MAX_BYTES; priority++)
+    {
+      int threshold = 8192;
+
+      for (int i = 0; i < n; i++)
+        for (int p = 0; p < groups[i].count; p++)
+          if (groups[i].features[p].angle >= 0 && groups[i].features[p].value < threshold)
+            threshold = groups[i].features[p].value;
+      while (size > EGIS0575_E_ENROLL_MAX_BYTES)
+        {
+          threshold += 10;
+          if (threshold > 8190)
+            break;
+          for (int i = n - 1; i >= 0; i--)
+            for (int p = 0; p < groups[i].count; p++)
+              {
+                Egis0575EFeature *feature = &groups[i].features[p];
+
+                if (feature->angle >= 0 && feature->value < threshold && feature->priority <= priority)
+                  {
+                    feature->angle = -1;
+                    size -= 69;
+                    if (size <= EGIS0575_E_ENROLL_MAX_BYTES)
+                      return 0;
+                  }
+              }
+        }
+    }
+  return enroll_payload_size (groups, n) <= EGIS0575_E_ENROLL_MAX_BYTES ? 0 : -1;
+}
+
+int
+egis0575_e_enroll_finalize (const Egis0575EFeatureSet *frames, int n_frames,
+                            Egis0575EFeatureSet **groups_out, int *n_groups_out)
+{
+  Egis0575EEnrollContext context = { .count = n_frames };
+  Egis0575EFeatureSet *groups = NULL;
+  int n_groups = 0, status = -1;
+
+  if (!groups_out || !n_groups_out)
+    return -1;
+  *groups_out = NULL;
+  *n_groups_out = 0;
+  if (!frames || n_frames < EGIS0575_E_ENROLL_MIN_SAMPLES ||
+      n_frames > EGIS0575_E_ENROLL_MAX_SAMPLES)
+    return -1;
+  for (int i = 0; i < n_frames; i++)
+    if (!engine_match_input_valid (&frames[i]) || frames[i].count < 1 ||
+        frames[i].width != 308 || frames[i].height != 154 || frames[i].match_image.data)
+      return -1;
+  context.frames = calloc ((size_t) n_frames, sizeof (*context.frames));
+  context.edges = calloc ((size_t) n_frames * n_frames, sizeof (*context.edges));
+  context.graph = calloc ((size_t) n_frames * n_frames, 1);
+  context.used = calloc ((size_t) n_frames, 1);
+  groups = calloc ((size_t) n_frames, sizeof (*groups));
+  if (!context.frames || !context.edges || !context.graph || !context.used || !groups)
+    goto done;
+  for (int i = 0; i < n_frames; i++)
+    {
+      if (enroll_set_copy (&context.frames[i], &frames[i]) < 0)
+        goto done;
+      for (int j = 0; j < i; j++)
+        if (enroll_edge (&context, j, i, &frames[i]) < 0 ||
+            enroll_edge (&context, i, j, &context.frames[j]) < 0)
+          goto done;
+    }
+  for (;;)
+    {
+      int root = enroll_root (&context, 0);
+      int original_count;
+
+      if (root < 0)
+        break;
+      if (enroll_set_copy (&groups[n_groups], &context.frames[root]) < 0)
+        goto done;
+      original_count = groups[n_groups].count;
+      context.used[root] = 1;
+      if (enroll_merge_group (&context, &groups[n_groups], root, 0, 0, 0, 1) < 0)
+        goto done;
+      n_groups++;
+      if (groups[n_groups - 1].count <= original_count)
+        break;
+    }
+  for (int i = 0; i < n_frames; i++)
+    if (!context.used[i])
+      {
+        if (enroll_set_copy (&groups[n_groups], &context.frames[i]) < 0)
+          goto done;
+        n_groups++;
+      }
+  for (int i = 0; i < n_groups; i++)
+    for (int p = 0; p < groups[i].count; p++)
+      groups[i].features[p].priority = (int8_t) ((uint8_t) groups[i].features[p].priority << 2);
+  if (enroll_trim (groups, n_groups) < 0)
+    goto done;
+  {
+    int kept_groups = 0;
+
+    for (int i = 0; i < n_groups; i++)
+      {
+        int kept = 0;
+
+        for (int p = 0; p < groups[i].count; p++)
+          if (groups[i].features[p].angle >= 0)
+            groups[i].features[kept++] = groups[i].features[p];
+        groups[i].count = kept;
+        if (kept < ENGINE_MATCH_MIN)
+          enroll_set_clear (&groups[i]);
+        else
+          {
+            if (kept_groups != i)
+              {
+                groups[kept_groups] = groups[i];
+                memset (&groups[i], 0, sizeof groups[i]);
+              }
+            kept_groups++;
+          }
+      }
+    n_groups = kept_groups;
+  }
+  if (!n_groups)
+    goto done;
+  *groups_out = groups;
+  *n_groups_out = n_groups;
+  groups = NULL;
+  status = 0;
+
+done:
+  for (int i = 0; i < n_frames; i++)
+    {
+      if (context.frames)
+        enroll_set_clear (&context.frames[i]);
+      if (groups)
+        enroll_set_clear (&groups[i]);
+    }
+  if (context.edges)
+    for (int i = 0; i < n_frames * n_frames; i++)
+      {
+        free (context.edges[i].pairs);
+        free (context.edges[i].priorities);
+      }
+  free (groups);
+  free (context.frames);
+  free (context.edges);
+  free (context.graph);
+  free (context.used);
+  return status;
 }

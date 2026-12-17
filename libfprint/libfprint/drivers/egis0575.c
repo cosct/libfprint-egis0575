@@ -59,7 +59,7 @@
  * ==================== Basic definitions ====================
  */
 
-#define EGIS0575_ENROLL_FRAMES 12     /* enrollment presses = gallery frames */
+#define EGIS0575_ENROLL_FRAMES 12     /* legacy/v3 enrollment presses */
 
 typedef enum
 {
@@ -69,7 +69,9 @@ typedef enum
   EGIS0575_ENROLL_CANDIDATE_FEATURES_HIGH,
   EGIS0575_ENROLL_CANDIDATE_EXACT_DUPLICATE,
   EGIS0575_ENROLL_CANDIDATE_SAME_SPOT,
+  EGIS0575_ENROLL_CANDIDATE_HIGHLY_SIMILAR_POOLED,
   EGIS0575_ENROLL_CANDIDATE_ENGINE_EXTRACT_FAILED,
+  EGIS0575_ENROLL_CANDIDATE_ENGINE_MATCH_FAILED,
   EGIS0575_ENROLL_CANDIDATE_SERIALIZE_FAILED,
 } Egis0575EnrollCandidateResult;
 
@@ -81,11 +83,11 @@ typedef struct
   guint                        matched_stage;
 } Egis0575EnrollCandidateCheck;
 
-/* Local same-spot approximation, not the Windows enrollment state machine.
- * A rejected frame is not pooled and does not advance the stage. Historical
- * legacy-matcher calibration (2026-09-13, 130 probe frames) found same-press
- * p10=1889 vs cross-press max=642 (docs/enroll-sim-calibration.txt). Those
- * numbers do not calibrate the current matcher or the v5 overlap score.
+/* Local v3 same-spot gate; the Windows v5 placement predicate is implemented
+ * in egis0575-engine.c. A rejected frame is not pooled and does not advance the
+ * stage. Historical legacy-matcher calibration (2026-09-13, 130 probe frames)
+ * found same-press p10=1889 vs cross-press max=642
+ * (docs/enroll-sim-calibration.txt); it applies only to this v3 gate.
  * EGIS0575_ENROLL_SIM_THRESHOLD overrides the legacy gate (0 disables it). */
 #define EGIS0575_ENROLL_SIM_THRESHOLD_DEFAULT 650
 #define EGIS0575_ENROLL_SIM_MAX_REJECTS 4      /* fail enrollment after this many consecutive unusable or duplicate frames */
@@ -96,6 +98,50 @@ typedef enum
   EGIS0575_ENGINE_QUALITY_SHADOW,
   EGIS0575_ENGINE_QUALITY_NATIVE,
 } Egis0575EngineQuality;
+
+typedef enum
+{
+  EGIS0575_ENGINE_INPUT_RAW,
+  EGIS0575_ENGINE_INPUT_CENTERED,
+} Egis0575EngineInput;
+
+typedef struct
+{
+  int score;
+  int votes;
+} Egis0575EnginePair;
+
+typedef struct
+{
+  gboolean matched;
+  guint    valid_probes;
+  int      best_score;
+  int      best_votes;
+  int      max_votes;
+  guint    best_probe_index;
+  guint    best_gallery_index;
+} Egis0575EngineMatchSummary;
+
+typedef struct
+{
+  guint spread;
+  guint clipped;
+  guint grain;
+  int   features;
+} Egis0575EnrollRank;
+
+/* Only the leading candidate from this press survives between callbacks. */
+typedef struct
+{
+  Egis0575EFeatureSet set;
+  Egis0575EnrollRank  rank;
+  gint64              started_us;
+  guint               frames;
+  guint               selected;
+  guint               ridge_pixels;
+  guint               minutiae;
+  guint               stretch_p5, stretch_p99;
+} Egis0575EnrollSelection;
 
 /* Struct to share data across lifecycle */
 struct _FpDeviceEgis0575
@@ -154,13 +200,20 @@ struct _FpDeviceEgis0575
   guint8       *embedded_cal;      /* current template's calibration block: fallback when the sensor read is broken */
   gboolean      cal_recovery_adopted; /* fallback awaiting the first warmup frame's structure check */
 
-  Egis0575MFeatureSet *enroll_feats;    /* heap: 12 sets exceed the GObject instance limit */
+  Egis0575MFeatureSet *enroll_feats;    /* heap: legacy sets exceed the GObject instance limit */
   guint         enroll_stage;
-  guint         enroll_candidate_counts[EGIS0575_ENROLL_FRAMES]; /* Stage-2 evaluations per stage */
+  guint         enroll_candidate_counts[EGIS0575_E_ENROLL_MAX_SAMPLES]; /* Stage-2 evaluations per stage */
   gint          enroll_sim_threshold;  /* same-spot reject gate; 0 disables */
   guint         enroll_sim_rejects;    /* consecutive unusable or duplicate enrollment frames */
 
   guint         finger_settle_ms;     /* per-touch settle window (EGIS0575_FINGER_SETTLE_MS) */
+  gboolean      adaptive_settle;
+  guint8       *settle_reference;      /* one raw frame, wiped when the window closes */
+  gint64        settle_reference_us;   /* elapsed time within this press */
+  guint         settle_frames;
+  gboolean      early_evaluated;
+  gboolean      enroll_select;
+  Egis0575EnrollSelection selection;
   gboolean      verify_feedback;      /* exact EGIS0575_VERIFY_FEEDBACK=1 opts in */
   GPtrArray    *feedback_cache;       /* Egis0575FeedbackEntry*, survives close like the calibration cache */
 
@@ -171,17 +224,23 @@ struct _FpDeviceEgis0575
    * fail-closed at the unchanged 5-vote/660-score gate; the DLL's optional
    * image-resampling rescue path is not represented in the stored payload. */
   gboolean            engine_enroll;
+  guint               engine_enroll_samples; /* default model-5 pool size, configurable 8..20 */
+  guint               engine_enroll_attempts; /* post-Stage-2 candidate attempts */
+  guint               engine_enroll_pooled; /* accepted payloads in the current pool */
   gboolean            engine_rescue;     /* exact EGIS0575_ENGINE_RESCUE=1, v5 verify only */
   Egis0575EngineQuality engine_quality;  /* default off; shadow/native are explicit experiments */
+  Egis0575EngineInput  engine_enroll_input; /* configured at creation; recorded in new templates */
+  Egis0575EngineInput  engine_verify_input; /* selected by the stored template */
   gboolean            quality_stage2_evaluated;
   int                 quality_native_class;
-  GBytes             *engine_enroll_payloads[EGIS0575_ENROLL_FRAMES];
+  GBytes             *engine_enroll_payloads[EGIS0575_E_ENROLL_MAX_SAMPLES];
   gboolean            engine_mode;      /* verify against a v5 template */
-  GPtrArray          *engine_probes;    /* Egis0575EFeatureSet* */
+  Egis0575EngineMatchSummary engine_summary;
+  Egis0575EnginePair *engine_pairs;     /* probe-major scores/votes for final diagnostics */
   Egis0575EFeatureSet *engine_gallery;
   guint               engine_gallery_n;
   guint               engine_enroll_rejects;
-  guint8             *engine_raw;       /* raw frame of the current accepted capture */
+  guint8             *engine_raw;       /* preprocessed 103x52 frame of the current accepted capture */
 
   /* Last Stage-2 result, retained only to join the observation with the
    * engine extraction performed immediately after an accepted frame. */
@@ -314,17 +373,6 @@ typedef enum
   EGIS0575_ENGINE_VERDICT_MATCH,
 } Egis0575EngineVerdict;
 
-typedef struct
-{
-  gboolean matched;
-  guint    valid_probes;
-  int      best_score;
-  int      best_votes;
-  int      max_votes;
-  guint    best_probe_index;
-  guint    best_gallery_index;
-} Egis0575EngineMatchSummary;
-
 /* Idle duty cycling: the HW finger-status command (60 01) does not react
  * to presses on this sensor (measured: 1199 polls, constant 0x01), so idle
  * detection stays frame-based — but at a relaxed cadence. Continuous
@@ -374,8 +422,7 @@ typedef struct
 #define EGIS0575_STARTUP_TIMEOUT_RECOVERY_DELAY_MS 250
 #define EGIS0575_STARTUP_SETTLE_DELAY_MS           150
 
-static gboolean sensor_health_watchdog (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer,
-                                        FpiSsm *ssm, FpDevice *dev);
+static void report_finger_status (FpDeviceEgis0575 *self, gboolean present, const char *reason);
 static void calculate_finger_heuristics (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer,
                                          int *out_coverage, int *out_intensity);
 static gsize count_finger_pixels_raw (FpiUsbTransfer *transfer);
@@ -457,6 +504,8 @@ sensor_health_watchdog (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer, FpiSsm
   self->weak_press_events = 0;
   self->weak_press_window_start = 0;
   self->last_full_init_time = now;
+  self->capture_armed = FALSE;
+  report_finger_status (self, FALSE, "sensor recovery");
 
   /* Full recovery: recycle the claim, drop the cached calibration (forces
    * a fresh read + the in-protocol 97 00 00 sensor reset) and re-arm. */
@@ -477,15 +526,13 @@ sensor_health_watchdog (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer, FpiSsm
   return TRUE;
 }
 
-/* Per-touch timing. After a finger first lands we ignore frames for
- * finger_settle_ms so the press stabilises before evaluation; the Stage-2
- * quality gate rejects unstable frames anyway, so a short settle mainly
- * saves claim budget and CPU. If no valid frame is captured within
- * TURN_TIMEOUT_MS the turn fails and the driver waits for a real lift
- * before arming a new attempt. EGIS0575_FINGER_SETTLE_MS overrides the
- * settle for A/B experiments. */
+/* Per-touch timing. A fixed settle override takes precedence over the
+ * experimental v5 early evaluation. The turn deadline stays anchored at touch. */
 #define EGIS0575_FINGER_SETTLE_MS_DEFAULT         250
 #define EGIS0575_TURN_TIMEOUT_MS                  1400
+#define EGIS0575_EARLY_VERIFY_MS                   150
+#define EGIS0575_STABLE_SPAN_MS                     80
+#define EGIS0575_STABLE_FRAMES                       3
 
 /* Startup: require this many full, nonzero, low-spread idle frames before
  * arming detection. A client can request verify with a finger already down;
@@ -582,9 +629,11 @@ report_finger_status (FpDeviceEgis0575 *self,
     self->last_finger_activity_ms = g_get_monotonic_time () / 1000;
 
   self->finger_reported = present;
-  fpi_device_report_finger_status_changes (FP_DEVICE (self),
-                                           present ? FP_FINGER_STATUS_PRESENT : FP_FINGER_STATUS_NONE,
-                                           present ? FP_FINGER_STATUS_NONE : FP_FINGER_STATUS_PRESENT);
+  /* Publish one transition so a lift that ends verification never briefly
+   * requests another touch. */
+  fpi_device_report_finger_status (FP_DEVICE (self),
+                                  present ? FP_FINGER_STATUS_PRESENT :
+                                  self->capture_armed ? FP_FINGER_STATUS_NEEDED : FP_FINGER_STATUS_NONE);
 }
 
 /* Feature-template serialization:
@@ -814,9 +863,13 @@ invalid_frames:
 /* ---- Windows engine templates (version 5) ----
  *
  * Each frame is stored as the engine's own serialised feature payload (the
- * bytes egis0575_e_serialize() produces after its length wrapper), so a v5
- * print cannot be confused with the v0..v3 matcher templates. */
-#define EGIS0575_ENGINE_TEMPLATE_VERSION 5
+ * bytes egis0575_e_serialize() produces after its length wrapper).
+ * New (yyaay) prints tag the input policy; historical (yaay) prints used raw
+ * sensor pixels. Verification follows the template rather than the enrollment
+ * environment so a preprocessing change cannot silently mix the two domains. */
+#define EGIS0575_ENGINE_TEMPLATE_VERSION_LEGACY 5
+#define EGIS0575_ENGINE_TEMPLATE_VERSION 6
+#define EGIS0575_ENGINE_STORED_MIN_FEATURES 5
 
 static void
 engine_set_clear (Egis0575EFeatureSet *set)
@@ -837,13 +890,6 @@ engine_set_clear (Egis0575EFeatureSet *set)
   memset (set, 0, sizeof (*set));
 }
 
-static void
-engine_set_free (gpointer data)
-{
-  engine_set_clear (data);
-  g_free (data);
-}
-
 /* Rebuild a feature set from a serialised payload (header 0x47, 11 bytes,
  * then 69-byte records). */
 static gboolean
@@ -861,7 +907,7 @@ engine_set_parse (const guint8 *payload, gsize len, Egis0575EFeatureSet *set)
   /* The feature payload is produced by the model-5 extractor. Keep malformed
    * or hand-crafted prints from turning the matcher into an unbounded parser
    * or allocator. */
-  if (count < EGIS0575_M_MIN_FEATURES || count > 2048 ||
+  if (count < EGIS0575_ENGINE_STORED_MIN_FEATURES || count > EGIS0575_E_ENROLL_MAX_FEATURES ||
       width != 308 || height != 154 || payload[8] != EGIS0575_E_CHANNELS ||
       len != 11 + (gsize) count * 69)
     return FALSE;
@@ -900,8 +946,18 @@ engine_set_parse (const guint8 *payload, gsize len, Egis0575EFeatureSet *set)
 static GBytes *
 engine_set_pack (const Egis0575EFeatureSet *set)
 {
-  g_autofree guint8 *buffer = g_malloc0 (65536);
-  int size = egis0575_e_serialize (set, buffer, 65536);
+  gsize capacity;
+  g_autofree guint8 *buffer = NULL;
+  int size;
+
+  if (!set || set->count < 1 || set->count > EGIS0575_E_ENROLL_MAX_FEATURES ||
+      (gsize) set->count > (G_MAXSIZE - 16) / 69)
+    return NULL;
+  capacity = 5 + 11 + (gsize) set->count * 69;
+  if (capacity > G_MAXINT)
+    return NULL;
+  buffer = g_malloc0 (capacity);
+  size = egis0575_e_serialize (set, buffer, (int) capacity);
 
   if (size <= 5)
     return NULL;
@@ -909,11 +965,12 @@ engine_set_pack (const Egis0575EFeatureSet *set)
 }
 
 static GVariant *
-pack_engine_frames (GBytes **payloads, guint n)
+pack_engine_frames (GBytes **payloads, guint n, Egis0575EngineInput input)
 {
   GVariantBuilder outer;
 
-  if (!payloads || n == 0 || n > EGIS0575_ENROLL_FRAMES)
+  if (!payloads || n == 0 || n > EGIS0575_E_ENROLL_MAX_SAMPLES ||
+      (input != EGIS0575_ENGINE_INPUT_RAW && input != EGIS0575_ENGINE_INPUT_CENTERED))
     return NULL;
   for (guint i = 0; i < n; i++)
     if (!payloads[i])
@@ -928,24 +985,37 @@ pack_engine_frames (GBytes **payloads, guint n)
       g_variant_builder_add (&outer, "@ay", g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
                                                                       data, len, 1));
     }
-  return g_variant_new ("(y@aay)", (guint8) EGIS0575_ENGINE_TEMPLATE_VERSION,
-                        g_variant_builder_end (&outer));
+  return g_variant_new ("(yy@aay)", (guint8) EGIS0575_ENGINE_TEMPLATE_VERSION,
+                        (guint8) input, g_variant_builder_end (&outer));
 }
 
-/* Unpack a v5 template into per-frame feature sets. */
+/* Unpack both historical raw and input-tagged v5 templates. */
 static gboolean
-unpack_engine_frames (GVariant *data, Egis0575EFeatureSet **out_sets, guint *out_n)
+unpack_engine_frames (GVariant *data, Egis0575EFeatureSet **out_sets, guint *out_n,
+                      Egis0575EngineInput *out_input)
 {
   g_autoptr(GVariant) frames = NULL;
-  guint8 version = 0;
+  gboolean tagged_input = FALSE;
+  guint8 version = 0, input = EGIS0575_ENGINE_INPUT_RAW;
   guint n;
 
   *out_sets = NULL;
   *out_n = 0;
-  if (!g_variant_is_of_type (data, G_VARIANT_TYPE ("(yaay)")))
+  *out_input = EGIS0575_ENGINE_INPUT_RAW;
+  if (!data)
     return FALSE;
-  g_variant_get (data, "(y@aay)", &version, &frames);
-  if (version != EGIS0575_ENGINE_TEMPLATE_VERSION)
+  if (g_variant_is_of_type (data, G_VARIANT_TYPE ("(yyaay)")))
+    {
+      tagged_input = TRUE;
+      g_variant_get (data, "(yy@aay)", &version, &input, &frames);
+    }
+  else if (g_variant_is_of_type (data, G_VARIANT_TYPE ("(yaay)")))
+    g_variant_get (data, "(y@aay)", &version, &frames);
+  else
+    return FALSE;
+  if ((tagged_input && version != EGIS0575_ENGINE_TEMPLATE_VERSION) ||
+      (!tagged_input && version != EGIS0575_ENGINE_TEMPLATE_VERSION_LEGACY) ||
+      (input != EGIS0575_ENGINE_INPUT_RAW && input != EGIS0575_ENGINE_INPUT_CENTERED))
     return FALSE;
 
   n = (guint) g_variant_n_children (frames);
@@ -969,14 +1039,9 @@ unpack_engine_frames (GVariant *data, Egis0575EFeatureSet **out_sets, guint *out
     }
   *out_sets = sets;
   *out_n = n;
+  *out_input = input;
   return TRUE;
 }
-
-/* Descriptor nearest-neighbour statistic inside one spatial gate: the best
- * Hamming distance of every probe feature against the gallery frame, counting
- * matches within 10 px (the Windows matcher's first stage). Numbers only. */
-static guint
-hamming_desc (const guint8 *a, const guint8 *b, guint limit);
 
 /* A probe needs both the best-score threshold and gallery-frame agreement.
  * Experimental second chance is opt-in and never used to authorize feedback.
@@ -1388,6 +1453,80 @@ frame_pixel_std (FpiUsbTransfer *transfer)
   return sqrt (fmax (sq / n - (sum / n) * (sum / n), 0.0));
 }
 
+static void
+settle_reference_clear (FpDeviceEgis0575 *self)
+{
+  if (self->settle_reference)
+    {
+      secure_wipe (self->settle_reference, EGIS0575_IMGSIZE);
+      g_clear_pointer (&self->settle_reference, g_free);
+    }
+  self->settle_reference_us = 0;
+  self->settle_frames = 0;
+}
+
+static void
+press_samples_clear (FpDeviceEgis0575 *self)
+{
+  settle_reference_clear (self);
+  engine_set_clear (&self->selection.set);
+  self->selection = (Egis0575EnrollSelection) { 0 };
+}
+
+/* Linux experiment. Compare with the start of a stable run so slow drift
+ * accumulates. Bound both whole-frame drift and localized motion. */
+static gboolean
+press_settled (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer, gint64 elapsed)
+{
+  guint delta = 0, changed = 0;
+
+  if (elapsed >= self->finger_settle_ms * 1000)
+    {
+      settle_reference_clear (self);
+      return TRUE;
+    }
+  if (!self->adaptive_settle || !self->engine_mode || self->early_evaluated ||
+      fpi_device_get_current_action (FP_DEVICE (self)) != FPI_DEVICE_ACTION_VERIFY)
+    return FALSE;
+  if (transfer->actual_length != EGIS0575_IMGSIZE ||
+      frame_pixel_std (transfer) < EGIS0575_BG_UPDATE_MAX_STD)
+    {
+      settle_reference_clear (self);
+      return FALSE;
+    }
+
+  if (self->settle_reference)
+    for (guint i = 0; i < EGIS0575_IMGSIZE; i++)
+      {
+        int diff = ABS (transfer->buffer[i] - self->settle_reference[i]);
+
+        delta += diff;
+        changed += diff > 15;
+      }
+  if (!self->settle_reference || delta > 4 * EGIS0575_IMGSIZE ||
+      changed * 100 > EGIS0575_IMGSIZE)
+    {
+      if (!self->settle_reference)
+        self->settle_reference = g_malloc (EGIS0575_IMGSIZE);
+      memcpy (self->settle_reference, transfer->buffer, EGIS0575_IMGSIZE);
+      self->settle_reference_us = elapsed;
+      self->settle_frames = 1;
+      return FALSE;
+    }
+  self->settle_frames++;
+  if (elapsed < EGIS0575_EARLY_VERIFY_MS * 1000 ||
+      elapsed - self->settle_reference_us < EGIS0575_STABLE_SPAN_MS * 1000 ||
+      self->settle_frames < EGIS0575_STABLE_FRAMES)
+    return FALSE;
+
+  /* One early quality check at most. A usable probe counts against the
+   * normal limit even if it misses. Later frames wait for the fixed window. */
+  self->early_evaluated = TRUE;
+  settle_reference_clear (self);
+  fp_dbg ("Stable press, evaluating one frame at %lld ms", (long long) (elapsed / 1000));
+  return TRUE;
+}
+
 /* Every refresh, including startup and stuck-presence recovery, must satisfy
  * the same idle gate. Never subtract a held finger's structure from later
  * probes: the resulting negative ridge ghost is not independent evidence. */
@@ -1622,12 +1761,6 @@ pgm_debug_interval_ms (void)
  * ==================== Data processing ====================
  */
 
-static gboolean
-valid_data (FpiUsbTransfer *transfer)
-{
-  return count_nonzero_bytes (transfer) > 0;
-}
-
 static void
 calculate_finger_heuristics (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer, int *out_coverage, int *out_intensity)
 {
@@ -1718,21 +1851,23 @@ histogram_percentile_value (const guint histogram[256],
  * range of the final normalized snapshot into 20..245. This improves ridge
  * contrast without the heavier local-normalization variants that risk creating
  * synthetic minutiae. The submitted image is intentionally the enhanced image so
- * libfprint/NBIS and saved capture PGMs see the same pixels. */
-static void
+ * libfprint/NBIS and saved capture PGMs see the same pixels. Return the
+ * post-stretch ridge count using the same histogram and integer mapping. */
+static guint
 enhance_snapshot_image_stretch5 (FpImage *img,
                                  guint   *out_p5,
                                  guint   *out_p99)
 {
   guint histogram[256] = { 0 };
+  guint8 lut[256];
   guint total = img->width * img->height;
-  guint lo;
-  guint hi;
+  guint ridge = 0;
+  guint lo, hi;
   guint in_range;
   guint out_range = EGIS0575_ENHANCE_STRETCH_OUT_HI - EGIS0575_ENHANCE_STRETCH_OUT_LO;
 
   if (total == 0)
-    return;
+    return 0;
 
   for (gsize i = 0; i < (gsize) total; i++)
     histogram[img->data[i]]++;
@@ -1745,35 +1880,29 @@ enhance_snapshot_image_stretch5 (FpImage *img,
   if (out_p99)
     *out_p99 = hi;
 
-  if (hi <= lo)
+  if (hi <= lo || g_strcmp0 (g_getenv ("EGIS0575_DISABLE_STRETCH"), "1") == 0)
     {
-      fp_dbg ("Skipping stretch5 enhancement due to flat histogram (lo=%u hi=%u)", lo, hi);
-      return;
-    }
-
-  if (g_strcmp0 (g_getenv ("EGIS0575_DISABLE_STRETCH"), "1") == 0)
-    {
-      fp_dbg ("Skipping stretch5 enhancement because EGIS0575_DISABLE_STRETCH=1");
-      return;
+      if (hi <= lo)
+        fp_dbg ("Skipping stretch5 enhancement due to flat histogram (lo=%u hi=%u)", lo, hi);
+      else
+        fp_dbg ("Skipping stretch5 enhancement because EGIS0575_DISABLE_STRETCH=1");
+      for (guint v = 0; v < EGIS0575_STAGE2_RIDGE_PIXEL_THRESHOLD; v++)
+        ridge += histogram[v];
+      return ridge;
     }
 
   in_range = hi - lo;
-  for (gsize i = 0; i < (gsize) total; i++)
+  for (guint v = 0; v < G_N_ELEMENTS (lut); v++)
     {
-      gint v = img->data[i];
-      gint stretched;
+      guint offset = CLAMP (v, lo, hi) - lo;
 
-      if (v <= (gint) lo)
-        stretched = EGIS0575_ENHANCE_STRETCH_OUT_LO;
-      else if (v >= (gint) hi)
-        stretched = EGIS0575_ENHANCE_STRETCH_OUT_HI;
-      else
-        stretched = EGIS0575_ENHANCE_STRETCH_OUT_LO +
-                    (((v - (gint) lo) * (gint) out_range + (gint) in_range / 2) /
-                     (gint) in_range);
-
-      img->data[i] = (guint8) CLAMP (stretched, 0, 255);
+      lut[v] = EGIS0575_ENHANCE_STRETCH_OUT_LO +
+               (offset * out_range + in_range / 2) / in_range;
+      if (lut[v] < EGIS0575_STAGE2_RIDGE_PIXEL_THRESHOLD)
+        ridge += histogram[v];
     }
+  for (guint i = 0; i < total; i++)
+    img->data[i] = lut[img->data[i]];
 
   fp_dbg ("Applied stretch5 enhancement: p%u=%u p%u=%u -> %u..%u",
           EGIS0575_ENHANCE_STRETCH_LO_PCT,
@@ -1782,30 +1911,37 @@ enhance_snapshot_image_stretch5 (FpImage *img,
           hi,
           EGIS0575_ENHANCE_STRETCH_OUT_LO,
           EGIS0575_ENHANCE_STRETCH_OUT_HI);
+  return ridge;
 }
 
-static guint8
-median9 (const guint8 *values)
+typedef struct
 {
-  guint8 sorted[9];
+  guint8 lo, mid, hi;
+} MedianTriple;
 
-  memcpy (sorted, values, sizeof (sorted));
+static inline MedianTriple
+sort_three (guint8 a, guint8 b, guint8 c)
+{
+  guint8 lo = MIN (a, b), hi = MAX (a, b);
+  guint8 mid = MIN (hi, c);
 
-  for (guint i = 1; i < G_N_ELEMENTS (sorted); i++)
-    {
-      guint8 v = sorted[i];
-      gint j = (gint) i - 1;
+  return (MedianTriple) { MIN (lo, mid), MAX (lo, mid), MAX (hi, c) };
+}
 
-      while (j >= 0 && sorted[j] > v)
-        {
-          sorted[j + 1] = sorted[j];
-          j--;
-        }
+/* In three sorted rows, the two smallest row minima and the two largest
+ * row maxima can be discarded. Only the middle of the three row medians
+ * can affect the result alongside the remaining minimum and maximum. */
+static inline guint8
+median9 (const guint8 *top, const guint8 *center, const guint8 *bottom)
+{
+  MedianTriple a = sort_three (top[-1], top[0], top[1]);
+  MedianTriple b = sort_three (center[-1], center[0], center[1]);
+  MedianTriple c = sort_three (bottom[-1], bottom[0], bottom[1]);
+  guint8 lo = MAX (a.lo, MAX (b.lo, c.lo));
+  guint8 mid = sort_three (a.mid, b.mid, c.mid).mid;
+  guint8 hi = MIN (a.hi, MIN (b.hi, c.hi));
 
-      sorted[j + 1] = v;
-    }
-
-  return sorted[4];
+  return sort_three (lo, mid, hi).mid;
 }
 
 /* In-place 3x3 median denoise. The press snapshot carries high-frequency
@@ -1814,79 +1950,59 @@ median9 (const guint8 *values)
  * that the grain metric counts as noise). A median filter removes that speckle
  * while preserving ridge edges, so it runs *before* the stretch. Interior
  * pixels only; the 1px border is left untouched (the grain metric ignores it
- * too). Operates on a snapshot copy so each output reads only original pixels. */
+ * too). Keep two original rows. The next row is still untouched. */
 static void
 denoise_snapshot_median3x3 (FpImage *img)
 {
   guint w = img->width;
   guint h = img->height;
-  g_autofree guint8 *src = NULL;
-  guint8 window[9];
+  guint8 rows[2][((EGIS0575_SENSOR_STRIDE_X + 3) / 4 * 4) * EGIS0575_RESIZE];
 
   if (w < 3 || h < 3)
     return;
 
-  src = g_memdup2 (img->data, (gsize) w * h);
-
+  g_return_if_fail (w <= sizeof rows[0]);
+  memcpy (rows[0], img->data, w);
   for (guint y = 1; y + 1 < h; y++)
-    for (guint x = 1; x + 1 < w; x++)
-      {
-        guint idx = 0;
+    {
+      const guint8 *top = rows[(y - 1) % 2];
+      guint8 *center = rows[y % 2];
+      guint8 *out = img->data + y * w;
+      const guint8 *bottom = out + w;
 
-        for (gint dy = -1; dy <= 1; dy++)
-          for (gint dx = -1; dx <= 1; dx++)
-            window[idx++] = src[(y + dy) * w + (x + dx)];
-
-        img->data[y * w + x] = median9 (window);
-      }
+      memcpy (center, out, w);
+      for (guint x = 1; x + 1 < w; x++)
+        out[x] = median9 (top + x, center + x, bottom + x);
+    }
+  secure_wipe (rows, sizeof rows);
 }
 
 static guint
 stage2_grain_pct_x1000 (FpImage *img)
 {
+  guint w = img->width, h = img->height;
   guint64 noisy_pixels = 0;
-  guint64 interior_pixels = 0;
-  guint8 window[9];
+  guint64 interior_pixels;
 
-  if (img->width < 3 || img->height < 3)
+  if (w < 3 || h < 3)
     return G_MAXUINT;
 
-  for (guint y = 1; y + 1 < img->height; y++)
+  interior_pixels = (guint64) (w - 2) * (h - 2);
+  for (guint y = 1; y + 1 < h; y++)
     {
-      for (guint x = 1; x + 1 < img->width; x++)
+      const guint8 *row = img->data + y * w;
+
+      for (guint x = 1; x + 1 < w; x++)
         {
-          guint idx = 0;
-          guint8 med;
+          const guint8 *center = row + x;
+          guint8 med = median9 (center - w, center, center + w);
 
-          for (gint dy = -1; dy <= 1; dy++)
-            for (gint dx = -1; dx <= 1; dx++)
-              window[idx++] = img->data[(y + dy) * img->width + (x + dx)];
-
-          med = median9 (window);
-          if (ABS ((gint) img->data[y * img->width + x] - (gint) med) >
-              EGIS0575_STAGE2_GRAIN_DIFF_THRESHOLD)
+          if (ABS ((gint) *center - med) > EGIS0575_STAGE2_GRAIN_DIFF_THRESHOLD)
             noisy_pixels++;
-
-          interior_pixels++;
         }
     }
 
-  if (interior_pixels == 0)
-    return G_MAXUINT;
-
   return (guint) ((noisy_pixels * 100000ULL) / interior_pixels);
-}
-
-static guint
-stage2_ridge_pixels (FpImage *img)
-{
-  guint count = 0;
-
-  for (gsize i = 0; i < (gsize) img->width * img->height; i++)
-    if (img->data[i] < EGIS0575_STAGE2_RIDGE_PIXEL_THRESHOLD)
-      count++;
-
-  return count;
 }
 
 static gboolean
@@ -1957,10 +2073,8 @@ stage2_snapshot_quality_ok (FpDeviceEgis0575 *self,
 
   normalize_snapshot_image_for_stage2 (img);
   denoise_snapshot_median3x3 (img);
-  enhance_snapshot_image_stretch5 (img, &stretch_p5, &stretch_p99);
-
+  ridge_pixels = enhance_snapshot_image_stretch5 (img, &stretch_p5, &stretch_p99);
   grain_pct_x1000 = stage2_grain_pct_x1000 (img);
-  ridge_pixels = stage2_ridge_pixels (img);
 
   if (!stage2_minutiae_count (img, &minutiae))
     {
@@ -2001,6 +2115,26 @@ engine_action_path (FpDeviceEgis0575 *self, FpiDeviceAction action)
          (action == FPI_DEVICE_ACTION_ENROLL && self->engine_enroll);
 }
 
+static Egis0575EngineInput
+engine_action_input (FpDeviceEgis0575 *self, FpiDeviceAction action)
+{
+  return action == FPI_DEVICE_ACTION_ENROLL ? self->engine_enroll_input :
+                                             self->engine_verify_input;
+}
+
+static guint8 *prepare_engine_raw (FpDeviceEgis0575 *self, const FpiUsbTransfer *transfer,
+                                   Egis0575EngineInput input);
+
+static void
+engine_raw_clear (FpDeviceEgis0575 *self)
+{
+  if (!self->engine_raw)
+    return;
+
+  secure_wipe (self->engine_raw, EGIS0575_IMGSIZE);
+  g_clear_pointer (&self->engine_raw, g_free);
+}
+
 /* Experimental policy routing, not a claim that Windows class 3 is calibrated
  * for Linux enrollment/authentication. Default and legacy paths retain NBIS.
  * Shadow measures every evaluated v5 frame, including Stage-2 rejects, without
@@ -2013,14 +2147,21 @@ frame_quality_gate (FpDeviceEgis0575 *self, FpiDeviceAction action,
 {
   gboolean v5 = engine_action_path (self, action);
   gboolean native = v5 && self->engine_quality == EGIS0575_ENGINE_QUALITY_NATIVE;
-  Egis0575QResult result = { 0 };
+  gboolean classify = v5 && self->engine_quality != EGIS0575_ENGINE_QUALITY_OFF &&
+                      self->active_width == EGIS0575_SENSOR_ACTIVE_WIDTH_DEFAULT;
+  gboolean accepted;
 
+  /* Classification and extraction share the same 103x52 input for this
+   * frame. The default path only prepares it after Stage-2 accepts. */
+  engine_raw_clear (self);
   self->quality_native_class = EGIS0575_Q_ERROR_ARGUMENT;
-  if (v5 && self->engine_quality != EGIS0575_ENGINE_QUALITY_OFF &&
-      transfer->buffer && transfer->actual_length == EGIS0575_IMGSIZE &&
-      self->active_width == EGIS0575_SENSOR_ACTIVE_WIDTH_DEFAULT)
+  if (classify)
     {
-      self->quality_native_class = egis0575_q_classify103 (transfer->buffer, &result);
+      Egis0575QResult result = { 0 };
+
+      self->engine_raw = prepare_engine_raw (self, transfer, engine_action_input (self, action));
+      if (self->engine_raw)
+        self->quality_native_class = egis0575_q_classify103 (self->engine_raw, &result);
       fp_dbg ("Engine native quality: mode=%s class=%d model_class=%d accepted_class=%d",
               native ? "native" : "shadow", self->quality_native_class,
               result.model_class, EGIS0575_Q_WINDOWS_ACCEPT_CLASS);
@@ -2029,9 +2170,16 @@ frame_quality_gate (FpDeviceEgis0575 *self, FpiDeviceAction action,
   if (native)
     {
       *grain = *ridge = *minutiae = *stretch_p5 = *stretch_p99 = 0;
-      return self->quality_native_class == EGIS0575_Q_WINDOWS_ACCEPT_CLASS;
+      accepted = self->quality_native_class == EGIS0575_Q_WINDOWS_ACCEPT_CLASS;
     }
-  return stage2_snapshot_quality_ok (self, img, grain, ridge, minutiae, stretch_p5, stretch_p99);
+  else
+    accepted = stage2_snapshot_quality_ok (self, img, grain, ridge, minutiae, stretch_p5, stretch_p99);
+
+  if (!accepted)
+    engine_raw_clear (self);
+  else if (v5 && !classify)
+    self->engine_raw = prepare_engine_raw (self, transfer, engine_action_input (self, action));
+  return accepted;
 }
 
 static int
@@ -2040,6 +2188,30 @@ extract_engine_probe (FpDeviceEgis0575 *self, const guint8 *raw, Egis0575EFeatur
   if (self->engine_mode && self->engine_rescue)
     return egis0575_e_extract_live (raw, set);
   return egis0575_e_extract (raw, set);
+}
+
+/* Local input policy motivated by Issue #1, not established Windows capture
+ * parity. Centering retains both sides of the idle baseline at native 103x52;
+ * the engine supplies its own resampling and normalization. Historical raw
+ * templates keep their original input. A centered frame needs a baseline. */
+static guint8 *
+prepare_engine_raw (FpDeviceEgis0575 *self, const FpiUsbTransfer *transfer,
+                     Egis0575EngineInput input)
+{
+  guint8 *raw;
+
+  if (!transfer || transfer->actual_length != EGIS0575_IMGSIZE || !transfer->buffer ||
+      (input != EGIS0575_ENGINE_INPUT_RAW && input != EGIS0575_ENGINE_INPUT_CENTERED))
+    return NULL;
+  if (input == EGIS0575_ENGINE_INPUT_RAW)
+    return g_memdup2 (transfer->buffer, EGIS0575_IMGSIZE);
+  if (!self->background)
+    return NULL;
+
+  raw = g_malloc (EGIS0575_IMGSIZE);
+  for (guint i = 0; i < EGIS0575_IMGSIZE; i++)
+    raw[i] = CLAMP (128 + (gint) transfer->buffer[i] - self->background[i], 0, 255);
+  return raw;
 }
 
 static FpImage *
@@ -2153,7 +2325,7 @@ image_tone_stats (FpImage *img,
 static void
 pgm_debug_maybe_capture (FpDeviceEgis0575 *self,
                          FpiUsbTransfer   *transfer,
-                         gboolean          has_valid_data)
+                         guint             raw_nonzero)
 {
   const gchar *dir = g_getenv ("EGIS0575_PGM_DEBUG_DIR");
   const gchar *log_path = g_getenv ("EGIS0575_PGM_DEBUG_LOG");
@@ -2161,7 +2333,6 @@ pgm_debug_maybe_capture (FpDeviceEgis0575 *self,
   guint interval_ms;
   int coverage = 0;
   int intensity = 0;
-  guint raw_nonzero;
   guint raw_finger_pixels;
   gboolean present;
   g_autoptr(FpImage) img = NULL;
@@ -2212,9 +2383,8 @@ pgm_debug_maybe_capture (FpDeviceEgis0575 *self,
     }
 
   calculate_finger_heuristics (self, transfer, &coverage, &intensity);
-  raw_nonzero = (guint) count_nonzero_bytes (transfer);
   raw_finger_pixels = (guint) count_finger_pixels_raw (transfer);
-  present = has_valid_data &&
+  present = raw_nonzero > 0 &&
             coverage >= EGIS0575_PRESENCE_MIN_COVERAGE_PCT &&
             intensity >= EGIS0575_PRESENCE_MIN_INTENSITY &&
             raw_finger_pixels >= EGIS0575_PRESENCE_MIN_RAW_FINGER_PIXELS;
@@ -2415,16 +2585,6 @@ select_matching_probe (const GPtrArray *probes,
 }
 
 static void
-engine_raw_clear (FpDeviceEgis0575 *self)
-{
-  if (!self->engine_raw)
-    return;
-
-  secure_wipe (self->engine_raw, EGIS0575_IMGSIZE);
-  g_clear_pointer (&self->engine_raw, g_free);
-}
-
-static void
 engine_state_clear (FpDeviceEgis0575 *self)
 {
   if (self->engine_gallery)
@@ -2434,20 +2594,24 @@ engine_state_clear (FpDeviceEgis0575 *self)
       g_free (self->engine_gallery);
       self->engine_gallery = NULL;
     }
+  if (self->engine_pairs)
+    {
+      secure_wipe (self->engine_pairs, self->engine_summary.valid_probes * self->engine_gallery_n *
+                   sizeof (*self->engine_pairs));
+      g_clear_pointer (&self->engine_pairs, g_free);
+    }
   self->engine_gallery_n = 0;
-  g_clear_pointer (&self->engine_probes, g_ptr_array_unref);
+  self->engine_summary = (Egis0575EngineMatchSummary) { 0 };
+  press_samples_clear (self);
+  self->early_evaluated = FALSE;
   engine_raw_clear (self);
   self->engine_mode = FALSE;
+  self->engine_verify_input = EGIS0575_ENGINE_INPUT_RAW;
 }
 
-/* Local same-spot approximation for the engine gallery: descriptor nearest
- * neighbours within the Hamming budget vote for a translation bucket, scored
- * by sum(128 - hamming). The retained 650 gate is not a DLL enrollment policy
- * port; historical legacy-score calibration does not calibrate this score. */
-#define EGIS0575_ENGINE_SIM_BUCKET 8
-#define EGIS0575_ENGINE_SIM_RANGE 56            /* +-56 px, 15 buckets per axis */
-#define EGIS0575_ENGINE_SIM_SCORE 650
 #define EGIS0575_ENGINE_MAX_REJECTS 4
+#define EGIS0575_ENROLL_SELECT_FRAMES 3
+#define EGIS0575_ENROLL_SELECT_MS 180
 
 static const char *
 enroll_candidate_result_name (Egis0575EnrollCandidateResult result)
@@ -2460,7 +2624,9 @@ enroll_candidate_result_name (Egis0575EnrollCandidateResult result)
     case EGIS0575_ENROLL_CANDIDATE_FEATURES_HIGH: return "features-high";
     case EGIS0575_ENROLL_CANDIDATE_EXACT_DUPLICATE: return "exact-duplicate";
     case EGIS0575_ENROLL_CANDIDATE_SAME_SPOT: return "same-spot";
+    case EGIS0575_ENROLL_CANDIDATE_HIGHLY_SIMILAR_POOLED: return "highly-similar-pooled";
     case EGIS0575_ENROLL_CANDIDATE_ENGINE_EXTRACT_FAILED: return "engine-extract-failed";
+    case EGIS0575_ENROLL_CANDIDATE_ENGINE_MATCH_FAILED: return "engine-match-failed";
     case EGIS0575_ENROLL_CANDIDATE_SERIALIZE_FAILED: return "serialize-failed";
     default: g_assert_not_reached ();
     }
@@ -2474,15 +2640,17 @@ log_enroll_candidate (FpDeviceEgis0575                  *self,
                       int                                binarize_status)
 {
   guint stage = self->enroll_stage;
+  guint stage_count = self->engine_enroll ? self->engine_enroll_samples : EGIS0575_ENROLL_FRAMES;
   guint rejects = self->engine_enroll ? self->engine_enroll_rejects : self->enroll_sim_rejects;
   guint limit = self->engine_enroll ? EGIS0575_ENGINE_MAX_REJECTS : EGIS0575_ENROLL_SIM_MAX_REJECTS;
-  int threshold = self->engine_enroll ? EGIS0575_ENGINE_SIM_SCORE : self->enroll_sim_threshold;
+  int threshold = self->engine_enroll ? EGIS0575_E_ENROLL_SAME_SCORE : self->enroll_sim_threshold;
 
   fp_dbg ("Enroll candidate: action=enroll path=%s stage=%u/%u candidate=%u "
+
           "reason=%s stage2=%s grain=%u.%03u%% ridge=%u minutiae=%u stretch=%u..%u "
-          "features=%d binarize=%d similarity=%d threshold=%d pairs=%u matched_stage=%u rejects=%u/%u",
-          self->engine_enroll ? "v5" : "v3", stage + 1, EGIS0575_ENROLL_FRAMES,
-          stage < EGIS0575_ENROLL_FRAMES ? self->enroll_candidate_counts[stage] : 0,
+          "features=%d binarize=%d match_score=%d threshold=%d pairs=%u matched_stage=%u rejects=%u/%u attempts=%u pooled=%u",
+          self->engine_enroll ? "v5" : "v3", stage + 1, stage_count,
+          stage < stage_count ? self->enroll_candidate_counts[stage] : 0,
           enroll_candidate_result_name (check->result),
           self->engine_enroll && self->engine_quality == EGIS0575_ENGINE_QUALITY_NATIVE ?
           "bypassed-native" : self->quality_stage2_ok ? "accept" : "retry",
@@ -2490,7 +2658,8 @@ log_enroll_candidate (FpDeviceEgis0575                  *self,
           self->quality_ridge_pixels, self->quality_minutiae,
           self->quality_stretch_p5, self->quality_stretch_p99,
           features, binarize_status, check->similarity, threshold, check->pairs,
-          check->matched_stage, rejects, limit);
+          check->matched_stage, rejects, limit, self->engine_enroll_attempts,
+          self->engine_enroll_pooled);
 }
 
 static void
@@ -2498,7 +2667,9 @@ enroll_observe_stage2 (FpDeviceEgis0575 *self)
 {
   guint stage = self->enroll_stage;
 
-  if (stage < EGIS0575_ENROLL_FRAMES && self->enroll_candidate_counts[stage] < G_MAXUINT)
+  guint stage_count = self->engine_enroll ? self->engine_enroll_samples : EGIS0575_ENROLL_FRAMES;
+
+  if (stage < stage_count && self->enroll_candidate_counts[stage] < G_MAXUINT)
     self->enroll_candidate_counts[stage]++;
   if (!self->quality_stage2_ok &&
       !(self->engine_enroll && self->engine_quality == EGIS0575_ENGINE_QUALITY_NATIVE))
@@ -2538,112 +2709,78 @@ enroll_reject_candidate (FpDevice                          *dev,
                               fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
 }
 
-static guint
-hamming_desc (const guint8 *a, const guint8 *b, guint limit)
-{
-  guint distance = 0;
-
-  for (int i = 0; i < EGIS0575_E_DESC_BYTES; i += 8)
-    {
-      guint64 x = 0, y = 0;
-      gsize n = MIN ((gsize) 8, EGIS0575_E_DESC_BYTES - i);
-
-      memcpy (&x, a + i, n);
-      memcpy (&y, b + i, n);
-      distance += __builtin_popcountll (x ^ y);
-      if (distance > limit)
-        return distance;
-    }
-  return distance;
-}
-
-/* Translation-aligned similarity: the bucket with the highest matcher score
- * and its match count. */
-static void
-engine_similarity (const Egis0575EFeatureSet *candidate,
-                   const Egis0575EFeatureSet *stored,
-                   guint *cluster_out, int *score_out)
-{
-  enum { BUCKETS = 2 * (EGIS0575_ENGINE_SIM_RANGE / EGIS0575_ENGINE_SIM_BUCKET) + 1 };
-  gint32 counts[BUCKETS * BUCKETS];
-  gint32 scores[BUCKETS * BUCKETS];
-  guint cluster = 0;
-  int score = 0;
-
-  memset (counts, 0, sizeof (counts));
-  memset (scores, 0, sizeof (scores));
-
-  for (int i = 0; i < candidate->count; i++)
-    {
-      const Egis0575EFeature *p = &candidate->features[i];
-      int best = 512, best_dx = 0, best_dy = 0;
-
-      for (int j = 0; j < stored->count; j++)
-        {
-          const Egis0575EFeature *g = &stored->features[j];
-          int distance = (int) hamming_desc (p->desc, g->desc, 115);
-
-          if (distance < best)
-            {
-              best = distance;
-              best_dx = (int) p->x - (int) g->x;
-              best_dy = (int) p->y - (int) g->y;
-            }
-        }
-      if (best > 115)
-        continue;
-      if (ABS (best_dx) > EGIS0575_ENGINE_SIM_RANGE || ABS (best_dy) > EGIS0575_ENGINE_SIM_RANGE)
-        continue;
-
-      int bx = (best_dx + EGIS0575_ENGINE_SIM_RANGE) / EGIS0575_ENGINE_SIM_BUCKET;
-      int by = (best_dy + EGIS0575_ENGINE_SIM_RANGE) / EGIS0575_ENGINE_SIM_BUCKET;
-      int index = by * BUCKETS + bx;
-
-      counts[index]++;
-      scores[index] += 128 - best;
-      if (scores[index] > score)
-        {
-          score = scores[index];
-          cluster = (guint) counts[index];
-        }
-    }
-
-  *cluster_out = cluster;
-  *score_out = score;
-}
-
+/* Apply the model-5 DLL's native enrollment placement predicate against every
+ * previously admitted frame. An allocation failure is fail-closed. */
 static gboolean
-engine_frame_too_similar (FpDeviceEgis0575                  *self,
-                          const Egis0575EFeatureSet        *candidate,
-                          Egis0575EnrollCandidateCheck     *check)
+engine_frame_too_similar (FpDeviceEgis0575              *self,
+                          const Egis0575EFeatureSet    *candidate,
+                          Egis0575EnrollCandidateCheck *check)
 {
-  *check = (Egis0575EnrollCandidateCheck) { .result = EGIS0575_ENROLL_CANDIDATE_ACCEPT };
+  Egis0575EFeatureSet *gallery = NULL;
+  Egis0575EMatchResult best = { 0 };
+  Egis0575EEnrollDecision decision;
 
+  *check = (Egis0575EnrollCandidateCheck) { .result = EGIS0575_ENROLL_CANDIDATE_ACCEPT };
+  if (!self->enroll_stage)
+    return FALSE;
+  gallery = g_try_new0 (Egis0575EFeatureSet, self->enroll_stage);
+  if (!gallery)
+    {
+      check->result = EGIS0575_ENROLL_CANDIDATE_ENGINE_MATCH_FAILED;
+      return TRUE;
+    }
   for (guint i = 0; i < self->enroll_stage; i++)
     {
       gsize len = 0;
       const guint8 *data;
-      Egis0575EFeatureSet stored;
-      guint cluster = 0;
-      int score = 0;
 
       if (!self->engine_enroll_payloads[i])
-        continue;
-      data = g_bytes_get_data (self->engine_enroll_payloads[i], &len);
-      if (!engine_set_parse (data, len, &stored))
-        continue;
-      engine_similarity (candidate, &stored, &cluster, &score);
-      engine_set_clear (&stored);
-      if (score > check->similarity)
         {
-          check->similarity = score;
-          check->pairs = cluster;
-          check->matched_stage = i + 1;
+          check->result = EGIS0575_ENROLL_CANDIDATE_ENGINE_MATCH_FAILED;
+          goto failed;
+        }
+      data = g_bytes_get_data (self->engine_enroll_payloads[i], &len);
+      if (!engine_set_parse (data, len, &gallery[i]))
+        {
+          check->result = EGIS0575_ENROLL_CANDIDATE_ENGINE_MATCH_FAILED;
+          goto failed;
         }
     }
-  if (check->similarity >= EGIS0575_ENGINE_SIM_SCORE)
-    check->result = EGIS0575_ENROLL_CANDIDATE_SAME_SPOT;
-  return check->result != EGIS0575_ENROLL_CANDIDATE_ACCEPT;
+
+  decision = egis0575_e_enroll_decide (gallery, (int) self->enroll_stage,
+                                       candidate, &best);
+  if (decision == EGIS0575_E_ENROLL_MATCH_FAILED)
+    {
+      check->result = EGIS0575_ENROLL_CANDIDATE_ENGINE_MATCH_FAILED;
+      goto failed;
+    }
+  check->similarity = best.score;
+  check->pairs = best.votes;
+  for (guint i = 0; i < self->enroll_stage; i++)
+    {
+      Egis0575EMatchResult match = { 0 };
+      int same = egis0575_e_enroll_same_placement (&gallery[i], candidate, &match);
+
+      if (same > 0 && match.score == best.score && match.votes == best.votes)
+        {
+          check->matched_stage = i + 1;
+          break;
+        }
+    }
+  check->result = decision == EGIS0575_E_ENROLL_HIGHLY_SIMILAR_POOLED ?
+                  EGIS0575_ENROLL_CANDIDATE_HIGHLY_SIMILAR_POOLED :
+                  EGIS0575_ENROLL_CANDIDATE_ACCEPT;
+
+  for (guint i = 0; i < self->enroll_stage; i++)
+    engine_set_clear (&gallery[i]);
+  g_free (gallery);
+  return decision == EGIS0575_E_ENROLL_HIGHLY_SIMILAR_POOLED;
+
+failed:
+  for (guint i = 0; i < self->enroll_stage; i++)
+    engine_set_clear (&gallery[i]);
+  g_free (gallery);
+  return TRUE;
 }
 
 static Egis0575EnrollCandidateCheck
@@ -2659,13 +2796,67 @@ engine_prepare_enroll_candidate (FpDeviceEgis0575           *self,
     check.result = EGIS0575_ENROLL_CANDIDATE_ENGINE_EXTRACT_FAILED;
   else if (set->count < EGIS0575_M_MIN_FEATURES)
     check.result = EGIS0575_ENROLL_CANDIDATE_FEATURES_LOW;
-  else if (!engine_frame_too_similar (self, set, &check))
+  else
     {
+      engine_frame_too_similar (self, set, &check);
+      if (check.result == EGIS0575_ENROLL_CANDIDATE_ENGINE_MATCH_FAILED)
+        return check;
       *payload = engine_set_pack (set);
       if (!*payload)
         check.result = EGIS0575_ENROLL_CANDIDATE_SERIALIZE_FAILED;
     }
   return check;
+}
+
+static GVariant *
+engine_enroll_finalize_template (FpDeviceEgis0575 *self)
+{
+  Egis0575EFeatureSet *frames = NULL, *groups = NULL;
+  GBytes *group_payloads[EGIS0575_E_ENROLL_MAX_SAMPLES] = { 0 };
+  GVariant *feats = NULL;
+  guint n_frames = 0;
+  int n_groups = 0;
+  gboolean valid = TRUE;
+
+  frames = g_new0 (Egis0575EFeatureSet, self->enroll_stage);
+  for (guint i = 0; i < self->enroll_stage; i++)
+    {
+      gsize len = 0;
+      const guint8 *data = g_bytes_get_data (self->engine_enroll_payloads[i], &len);
+
+      if (!engine_set_parse (data, len, &frames[n_frames]))
+        {
+          valid = FALSE;
+          break;
+        }
+      n_frames++;
+    }
+  if (valid && egis0575_e_enroll_finalize (frames, (int) n_frames,
+                                           &groups, &n_groups) == 0 &&
+      n_groups > 0 && n_groups <= EGIS0575_E_ENROLL_MAX_SAMPLES)
+    {
+      for (int i = 0; i < n_groups; i++)
+        {
+          group_payloads[i] = engine_set_pack (&groups[i]);
+          if (!group_payloads[i])
+            {
+              valid = FALSE;
+              break;
+            }
+        }
+      if (valid)
+        feats = pack_engine_frames (group_payloads, (guint) n_groups,
+                                    self->engine_enroll_input);
+    }
+  for (guint i = 0; i < n_frames; i++)
+    engine_set_clear (&frames[i]);
+  g_free (frames);
+  for (int i = 0; i < n_groups; i++)
+    engine_set_clear (&groups[i]);
+  g_free (groups);
+  for (int i = 0; i < n_groups; i++)
+    g_clear_pointer (&group_payloads[i], g_bytes_unref);
+  return feats;
 }
 
 /* Enrollment with the Windows engine: one press, one serialised payload. */
@@ -2679,12 +2870,16 @@ engine_enroll_candidate (FpDevice *dev, const Egis0575EFeatureSet *set, gboolean
 
   fpi_device_get_enroll_data (dev, &enroll_print);
   check = engine_prepare_enroll_candidate (self, set, extracted, &payload);
-  if (check.result != EGIS0575_ENROLL_CANDIDATE_ACCEPT)
+  self->engine_enroll_attempts++;
+  if (check.result != EGIS0575_ENROLL_CANDIDATE_ACCEPT &&
+      check.result != EGIS0575_ENROLL_CANDIDATE_HIGHLY_SIMILAR_POOLED)
     {
       const char *message = "EH575 enrollment could not collect enough engine features; retry with a firmer, centered press";
 
       if (check.result == EGIS0575_ENROLL_CANDIDATE_SAME_SPOT)
         message = "EH575 enrollment kept seeing the same finger position; move the finger to a clearly different spot and retry";
+      else if (check.result == EGIS0575_ENROLL_CANDIDATE_ENGINE_MATCH_FAILED)
+        message = "EH575 enrollment could not compare this frame with the existing gallery; retry";
       else if (check.result == EGIS0575_ENROLL_CANDIDATE_SERIALIZE_FAILED)
         message = "EH575 enrollment could not serialise the engine features; retry";
       enroll_reject_candidate (dev, &check, extracted ? set->count : -1,
@@ -2695,6 +2890,7 @@ engine_enroll_candidate (FpDevice *dev, const Egis0575EFeatureSet *set, gboolean
   log_enroll_candidate (self, &check, set->count, set->binarize_status);
   g_clear_pointer (&self->engine_enroll_payloads[self->enroll_stage], g_bytes_unref);
   self->engine_enroll_payloads[self->enroll_stage] = g_steal_pointer (&payload);
+  self->engine_enroll_pooled++;
   self->enroll_stage++;
 
   fpi_device_enroll_progress (dev, self->enroll_stage, enroll_print, NULL);
@@ -2702,17 +2898,32 @@ engine_enroll_candidate (FpDevice *dev, const Egis0575EFeatureSet *set, gboolean
   self->turn_open = FALSE;
   self->waiting_for_lift = TRUE;
   fp_info ("Engine enroll stage %u/%u captured (%d features)",
-           self->enroll_stage, EGIS0575_ENROLL_FRAMES, set->count);
+           self->enroll_stage, self->engine_enroll_samples, set->count);
 
-  if (self->enroll_stage < EGIS0575_ENROLL_FRAMES)
+  if (self->enroll_stage < self->engine_enroll_samples)
     return;
 
-  GVariant *feats = pack_engine_frames (self->engine_enroll_payloads, EGIS0575_ENROLL_FRAMES);
-  fpi_print_set_type (enroll_print, FPI_PRINT_RAW);
-  g_object_set (enroll_print, "fpi-data", feats, NULL);
-  self->stop = TRUE;
-  self->capture_action = FPI_DEVICE_ACTION_NONE;
-  fpi_device_enroll_complete (dev, g_object_ref (enroll_print), NULL);
+  {
+    GVariant *feats = engine_enroll_finalize_template (self);
+
+    if (feats)
+      {
+        fpi_print_set_type (enroll_print, FPI_PRINT_RAW);
+        g_object_set (enroll_print, "fpi-data", feats, NULL);
+        self->stop = TRUE;
+        self->capture_action = FPI_DEVICE_ACTION_NONE;
+        fpi_device_enroll_complete (dev, g_object_ref (enroll_print), NULL);
+      }
+    else
+      {
+        self->stop = TRUE;
+        self->capture_action = FPI_DEVICE_ACTION_NONE;
+        fpi_device_enroll_complete (dev,
+                                    NULL,
+                                    fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                                              "EH575 Windows-engine enrollment finalization failed; retry"));
+      }
+  }
 }
 
 static void
@@ -2722,69 +2933,180 @@ engine_enroll_frame (FpDevice *dev)
   Egis0575EFeatureSet set = { 0 };
   gboolean extracted = self->engine_raw && egis0575_e_extract (self->engine_raw, &set) == 0;
 
+  engine_raw_clear (self);
   engine_enroll_candidate (dev, &set, extracted);
   engine_set_clear (&set);
 }
 
-static Egis0575EngineMatchSummary
-engine_match_summary (const GPtrArray             *probes,
-                      const Egis0575EFeatureSet   *gallery,
-                      guint                        gallery_n)
+/* Local enrollment experiment. A 4x2 grid gives square cells on the 2:1
+ * model-5 image. Only oriented features survive serialization. */
+static gboolean
+enroll_rank_frame (const Egis0575EFeatureSet *set,
+                   const guint8              *raw,
+                   Egis0575EnrollRank        *rank)
 {
-  Egis0575EngineMatchSummary summary = { 0 };
+  gboolean occupied[2][4] = { { FALSE } };
 
-  if (!probes || !gallery)
-    return summary;
-
-  for (guint p = 0; p < probes->len; p++)
+  if (!set->features || set->count > EGIS0575_E_ENROLL_MAX_FEATURES ||
+      set->width != 308 || set->height != 154)
+    return FALSE;
+  for (int i = 0; i < set->count; i++)
     {
-      const Egis0575EFeatureSet *probe = g_ptr_array_index (probes, p);
+      const Egis0575EFeature *feature = &set->features[i];
+      int x, y;
 
-      if (!probe || !probe->features || probe->count < EGIS0575_M_MIN_FEATURES)
+      if (feature->angle < 0)
         continue;
-      summary.valid_probes++;
-      for (guint g = 0; g < gallery_n; g++)
+      if (feature->angle >= 360 || feature->x < 0 || feature->x >= set->width ||
+          feature->y < 0 || feature->y >= set->height)
+        return FALSE;
+      x = feature->x * 4 / set->width;
+      y = feature->y * 2 / set->height;
+      if (!occupied[y][x])
         {
-          int votes = 0;
-          int score = egis0575_e_match (&gallery[g], probe, &votes);
-
-          if (votes > summary.max_votes)
-            summary.max_votes = votes;
-          if (score > summary.best_score ||
-              (score == summary.best_score && votes > summary.best_votes))
-            {
-              summary.best_score = score;
-              summary.best_votes = votes;
-              summary.best_probe_index = p + 1;
-              summary.best_gallery_index = g + 1;
-            }
-          if (votes >= EGIS0575_ENGINE_MIN_VOTES &&
-              score >= EGIS0575_ENGINE_MATCH_SCORE)
-            summary.matched = TRUE;
+          occupied[y][x] = TRUE;
+          rank->spread++;
         }
+      rank->features++;
     }
-
-  return summary;
+  if (rank->features < EGIS0575_M_MIN_FEATURES)
+    return FALSE;
+  for (guint i = 0; i < EGIS0575_IMGSIZE; i++)
+    rank->clipped += raw[i] == 0 || raw[i] == 255;
+  return TRUE;
 }
 
 static gboolean
-engine_probe_matches_gallery (const Egis0575EFeatureSet *probe,
-                              const Egis0575EFeatureSet *gallery,
-                              guint                      gallery_n)
+enroll_rank_better (const Egis0575EnrollRank *candidate, const Egis0575EnrollRank *best)
 {
-  if (!probe || !gallery)
+  if (candidate->spread != best->spread)
+    return candidate->spread > best->spread;
+  if (candidate->clipped != best->clipped)
+    return candidate->clipped < best->clipped;
+  if (candidate->grain != best->grain)
+    return candidate->grain < best->grain;
+  return candidate->features > best->features;
+}
+
+static void
+collect_enroll_frame (FpDeviceEgis0575 *self, gint64 now, gboolean quality_ok)
+{
+  Egis0575EnrollSelection *selection = &self->selection;
+  Egis0575EnrollRank rank = { .grain = self->quality_grain_pct_x1000 };
+  Egis0575EFeatureSet set = { 0 };
+
+  if (selection->frames++ == 0)
+    selection->started_us = now;
+  if (!quality_ok)
+    return;
+
+  if (self->engine_raw && egis0575_e_extract (self->engine_raw, &set) == 0 &&
+      enroll_rank_frame (&set, self->engine_raw, &rank) &&
+      (!selection->set.features || enroll_rank_better (&rank, &selection->rank)))
+    {
+      engine_set_clear (&selection->set);
+      selection->set = set;
+      set = (Egis0575EFeatureSet) { 0 };
+      selection->rank = rank;
+      selection->selected = selection->frames;
+      selection->ridge_pixels = self->quality_ridge_pixels;
+      selection->minutiae = self->quality_minutiae;
+      selection->stretch_p5 = self->quality_stretch_p5;
+      selection->stretch_p99 = self->quality_stretch_p99;
+    }
+  engine_raw_clear (self);
+  engine_set_clear (&set);
+}
+
+static void
+poll_after_capture (FpDeviceEgis0575 *self, FpiSsm *ssm, FpDevice *dev)
+{
+  if (self->stop)
+    fpi_ssm_jump_to_state (ssm, SM_DONE);
+  else
+    restart_capture_cycle (self, ssm, dev, "post-accept poll", EGIS0575_POST_CAPTURE_POLL_DELAY_MS);
+}
+
+static void
+finish_enroll_selection (FpDeviceEgis0575 *self, FpiSsm *ssm, FpDevice *dev, gboolean lifted)
+{
+  Egis0575EnrollSelection best = self->selection;
+
+  /* Detach before calling progress handlers. Comparison, serialization and
+   * the rejected-press budget apply once, through the normal admission path. */
+  self->selection = (Egis0575EnrollSelection) { 0 };
+  if (fpi_device_action_is_cancelled (dev))
+    {
+      engine_set_clear (&best.set);
+      fpi_ssm_jump_to_state (ssm, SM_DONE);
+      return;
+    }
+  fp_dbg ("Enroll selection: selected=%u/%u cells=%u clipped=%u features=%d",
+          best.selected, best.frames, best.rank.spread, best.rank.clipped, best.rank.features);
+  if (best.selected)
+    {
+      self->quality_stage2_ok = self->quality_stage2_evaluated;
+      self->quality_grain_pct_x1000 = best.rank.grain;
+      self->quality_ridge_pixels = best.ridge_pixels;
+      self->quality_minutiae = best.minutiae;
+      self->quality_stretch_p5 = best.stretch_p5;
+      self->quality_stretch_p99 = best.stretch_p99;
+    }
+  engine_enroll_candidate (dev, &best.set, best.selected != 0);
+  engine_set_clear (&best.set);
+  if (lifted && !self->stop)
+    {
+      self->waiting_for_lift = FALSE;
+      self->waiting_for_lift_since = 0;
+      self->capture_armed = TRUE;
+      report_finger_status (self, FALSE, "lift during enrollment selection");
+    }
+  poll_after_capture (self, ssm, dev);
+}
+
+static void
+engine_record_pair (Egis0575EngineMatchSummary *summary,
+                    guint                       gallery_index,
+                    Egis0575EnginePair          pair)
+{
+  summary->max_votes = MAX (summary->max_votes, pair.votes);
+  if (pair.score > summary->best_score ||
+      (pair.score == summary->best_score && pair.votes > summary->best_votes))
+    {
+      summary->best_score = pair.score;
+      summary->best_votes = pair.votes;
+      summary->best_probe_index = summary->valid_probes;
+      summary->best_gallery_index = gallery_index;
+    }
+  if (pair.votes >= EGIS0575_ENGINE_MIN_VOTES && pair.score >= EGIS0575_ENGINE_MATCH_SCORE)
+    summary->matched = TRUE;
+}
+
+/* Score the entire row once, including galleries after the first hit. The
+ * final log needs every pair and the final probe count. No live probe or
+ * rescue image needs to survive this call. */
+static gboolean
+engine_collect_probe (FpDeviceEgis0575          *self,
+                      const Egis0575EFeatureSet *probe)
+{
+  Egis0575EngineMatchSummary *summary = &self->engine_summary;
+  Egis0575EnginePair *row;
+
+  if (!probe || !probe->features || probe->count < EGIS0575_M_MIN_FEATURES ||
+      !self->engine_gallery || !self->engine_gallery_n ||
+      summary->valid_probes >= EGIS0575_VERIFY_PROBE_FRAMES)
     return FALSE;
 
-  for (guint g = 0; g < gallery_n; g++)
+  if (!self->engine_pairs)
+    self->engine_pairs = g_new (Egis0575EnginePair, EGIS0575_VERIFY_PROBE_FRAMES * self->engine_gallery_n);
+  row = self->engine_pairs + summary->valid_probes * self->engine_gallery_n;
+  summary->valid_probes++;
+  for (guint g = 0; g < self->engine_gallery_n; g++)
     {
-      int votes = 0;
-      int score = egis0575_e_match (&gallery[g], probe, &votes);
-
-      if (votes >= EGIS0575_ENGINE_MIN_VOTES &&
-          score >= EGIS0575_ENGINE_MATCH_SCORE)
-        return TRUE;
+      row[g].score = egis0575_e_match (&self->engine_gallery[g], probe, &row[g].votes);
+      engine_record_pair (summary, g + 1, row[g]);
     }
-  return FALSE;
+  return TRUE;
 }
 
 static Egis0575EngineVerdict
@@ -2801,14 +3123,23 @@ engine_match_verdict (const Egis0575EngineMatchSummary *summary)
   return EGIS0575_ENGINE_VERDICT_NO_MATCH;
 }
 
-/* Verify the stored v5 gallery against each collected engine probe. Live image
- * context exists only with the rescue opt-in, is never serialized, and cannot
- * relax the unchanged 5-vote/660-score admission gate. */
-static void
-engine_finalize_verify (FpDeviceEgis0575 *self, FpiSsm *ssm, FpDevice *dev)
+/* Only used when neither matcher has a usable probe. */
+static GError *
+verify_retry_error (FpDeviceRetry reason)
 {
-  guint probes = self->engine_probes ? self->engine_probes->len : 0;
-  Egis0575EngineMatchSummary summary;
+  if (reason == FP_DEVICE_RETRY_TOO_FAST)
+    return fpi_device_retry_new_msg (reason, "EH575 touch was too brief. Hold the finger still a little longer.");
+  if (reason == FP_DEVICE_RETRY_REMOVE_FINGER)
+    return fpi_device_retry_new_msg (reason, "EH575 could not capture usable features. Lift the finger and try again.");
+  return fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
+                                   "EH575 could not capture usable features. Press more firmly and keep the finger still.");
+}
+
+static void
+engine_finalize_verify (FpDeviceEgis0575 *self, FpiSsm *ssm, FpDevice *dev, FpDeviceRetry empty_retry)
+{
+  const Egis0575EngineMatchSummary *summary = &self->engine_summary;
+  guint probes = summary->valid_probes;
   Egis0575EngineVerdict verdict;
 
   if (fpi_device_get_current_action (dev) != FPI_DEVICE_ACTION_VERIFY)
@@ -2819,29 +3150,20 @@ engine_finalize_verify (FpDeviceEgis0575 *self, FpiSsm *ssm, FpDevice *dev)
       return;
     }
 
-  summary = engine_match_summary (self->engine_probes,
-                                  self->engine_gallery,
-                                  self->engine_gallery_n);
-  verdict = engine_match_verdict (&summary);
-
+  verdict = engine_match_verdict (summary);
   for (guint p = 0; p < probes; p++)
-    {
-      const Egis0575EFeatureSet *probe = g_ptr_array_index (self->engine_probes, p);
+    for (guint g = 0; g < self->engine_gallery_n; g++)
+      {
+        const Egis0575EnginePair *pair = &self->engine_pairs[p * self->engine_gallery_n + g];
 
-      for (guint g = 0; g < self->engine_gallery_n; g++)
-        {
-          int votes = 0;
-          int score = egis0575_e_match (&self->engine_gallery[g], probe, &votes);
-
-          fp_info ("Engine match: probe %u/%u gallery %u/%u score=%d votes=%d",
-                   p + 1, probes, g + 1, self->engine_gallery_n, score, votes);
-        }
-    }
+        fp_info ("Engine match: probe %u/%u gallery %u/%u score=%d votes=%d",
+                 p + 1, probes, g + 1, self->engine_gallery_n, pair->score, pair->votes);
+      }
 
   fp_info ("Engine verify: probes=%u best_score=%d best_votes=%d max_votes=%d "
            "best_probe=%u best_gallery=%u => %s",
-           probes, summary.best_score, summary.best_votes, summary.max_votes,
-           summary.best_probe_index, summary.best_gallery_index,
+           probes, summary->best_score, summary->best_votes, summary->max_votes,
+           summary->best_probe_index, summary->best_gallery_index,
            verdict == EGIS0575_ENGINE_VERDICT_MATCH ? "MATCH" :
            verdict == EGIS0575_ENGINE_VERDICT_RETRY ? "RETRY" : "NO-MATCH");
   engine_state_clear (self);
@@ -2850,9 +3172,7 @@ engine_finalize_verify (FpDeviceEgis0575 *self, FpiSsm *ssm, FpDevice *dev)
   fpi_ssm_jump_to_state (ssm, SM_DONE);
 
   if (verdict == EGIS0575_ENGINE_VERDICT_RETRY)
-    fpi_device_verify_report (dev, FPI_MATCH_ERROR, NULL,
-                              fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
-                                                        "EH575 could not capture usable features; press more firmly and keep the finger still"));
+    fpi_device_verify_report (dev, FPI_MATCH_ERROR, NULL, verify_retry_error (empty_retry));
   else
     fpi_device_verify_report (dev,
                               verdict == EGIS0575_ENGINE_VERDICT_MATCH ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
@@ -2860,10 +3180,18 @@ engine_finalize_verify (FpDeviceEgis0575 *self, FpiSsm *ssm, FpDevice *dev)
   fpi_device_verify_complete (dev, NULL);
 }
 
+static guint
+verify_probe_count (FpDeviceEgis0575 *self)
+{
+  if (self->engine_mode)
+    return self->engine_summary.valid_probes;
+  return self->verify_probes ? self->verify_probes->len : 0;
+}
+
 /* Multi-frame verify: verdict when the probe target is reached, the finger
  * is lifted, or the turn times out. */
 static void
-finalize_verify (FpDeviceEgis0575 *self, FpiSsm *ssm, FpDevice *dev)
+finalize_verify (FpDeviceEgis0575 *self, FpiSsm *ssm, FpDevice *dev, FpDeviceRetry empty_retry)
 {
   FpPrint *verify_print = NULL;
   g_autoptr(GVariant) stored = NULL;
@@ -2873,7 +3201,7 @@ finalize_verify (FpDeviceEgis0575 *self, FpiSsm *ssm, FpDevice *dev)
 
   if (self->engine_mode)
     {
-      engine_finalize_verify (self, ssm, dev);
+      engine_finalize_verify (self, ssm, dev, empty_retry);
       return;
     }
 
@@ -2897,9 +3225,7 @@ finalize_verify (FpDeviceEgis0575 *self, FpiSsm *ssm, FpDevice *dev)
       self->stop = TRUE;
       self->capture_action = FPI_DEVICE_ACTION_NONE;
       fpi_ssm_jump_to_state (ssm, SM_DONE);
-      fpi_device_verify_report (dev, FPI_MATCH_ERROR, NULL,
-                                fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
-                                                          "EH575 could not capture usable features; press more firmly and keep the finger still"));
+      fpi_device_verify_report (dev, FPI_MATCH_ERROR, NULL, verify_retry_error (empty_retry));
       fpi_device_verify_complete (dev, NULL);
       return;
     }
@@ -3107,25 +3433,28 @@ on_frame_accepted (FpDevice *dev,
  *     set, arm for next touch. A lift mid-turn (settle or evaluate window) thus
  *     immediately ends the turn and re-arms.
  *  2. Finger present, waiting_for_lift or not armed → ignore.
- *  3. Finger present, armed → open turn; skip frames until FINGER_SETTLE_MS.
- *  4. Past settle, still within TURN_TIMEOUT_MS → run quality gate once per frame.
- *     First frame that passes: enhance, submit to on_frame_accepted, done.
- *  5. TURN_TIMEOUT_MS elapsed without a valid frame → report absent, set
- *     waiting_for_lift so no new turn starts until the finger is actually lifted.
+ *  3. Once armed, wait for the settle window. Adaptive v5 verification may
+ *     evaluate one stable frame early.
+ *  4. Run the quality gate per frame. Verification collects probes. Enrollment
+ *     uses the first pass by default or selects one frame within this press.
+ *  5. A turn deadline ends collection and requires a lift before another turn.
  */
 static void
 save_img (FpiUsbTransfer *transfer, FpDevice *dev)
 {
   FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
   FpiSsm *ssm = transfer->ssm;
-  gboolean has_valid_data = valid_data (transfer);
+  gsize nonzero = count_nonzero_bytes (transfer);
+  gboolean has_valid_data = nonzero > 0;
+  gboolean select_enroll = self->engine_enroll && self->enroll_select &&
+                           fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_ENROLL;
 
   /* Small command/ack successes do not prove that imaging recovered. Only
    * a complete raw frame (even an idle one) clears the recovery budget. */
   if (transfer->actual_length == EGIS0575_IMGSIZE)
     self->timeout_recoveries = 0;
 
-  dump_frame_if_requested (self, transfer, count_nonzero_bytes (transfer));
+  dump_frame_if_requested (self, transfer, nonzero);
   self->frame_reads_this_claim += 1;
   fp_dbg ("Frame reads in current claim: %u/%u",
           self->frame_reads_this_claim,
@@ -3176,7 +3505,16 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
             }
           self->background_warmup_remaining--;
           if (self->background_warmup_remaining == 0)
-            self->background_warmup_started_at = 0;
+            {
+              self->background_warmup_started_at = 0;
+              /* The last warmup frame already established idle. A touch on
+               * the very next frame must start a usable turn. */
+              if (!self->waiting_for_lift && !pgm_debug_enabled ())
+                {
+                  self->capture_armed = TRUE;
+                  report_finger_status (self, FALSE, "background ready");
+                }
+            }
           fp_dbg ("Background warmup: grabbed idle baseline (%u frame(s) left)",
                   self->background_warmup_remaining);
         }
@@ -3194,9 +3532,9 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
     {
       gboolean present_now;
 
-      pgm_debug_maybe_capture (self, transfer, has_valid_data);
+      pgm_debug_maybe_capture (self, transfer, (guint) nonzero);
       present_now = has_valid_data && finger_detected (self, transfer);
-      if (!present_now && has_valid_data && frame_pixel_std (transfer) < EGIS0575_BG_UPDATE_MAX_STD)
+      if (!present_now && has_valid_data)
         update_warm_background (self, transfer);
       report_finger_status (self, present_now, present_now ? "pgm debug present" : "pgm debug absent");
       restart_for_next_poll (self, ssm, dev, "pgm debug poll");
@@ -3206,8 +3544,19 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
   /* ---- No-finger path (zero frame or below detection threshold) ---- */
   if (!has_valid_data || !finger_detected (self, transfer))
     {
-      if (has_valid_data && frame_pixel_std (transfer) < EGIS0575_BG_UPDATE_MAX_STD)
-        update_warm_background (self, transfer);
+      gboolean idle_frame = has_valid_data && update_warm_background (self, transfer);
+
+      /* Only a full idle frame confirms a lift. Discard a pending selection
+       * on a blank or ambiguous read so it cannot carry into the next press. */
+      if (select_enroll && self->selection.frames)
+        {
+          if (idle_frame)
+            {
+              finish_enroll_selection (self, ssm, dev, TRUE);
+              return;
+            }
+          press_samples_clear (self);
+        }
 
       /* Lift during a verify turn ends collection: match what we have.
        * The action guard is load-bearing: residual probes from a cancelled
@@ -3215,18 +3564,20 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
        * or capture trips the current-action asserts without ever completing
        * that action (verify-complete hangs the enroll). */
       if (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_VERIFY &&
-          (self->turn_open ||
-           (self->engine_mode && self->engine_probes && self->engine_probes->len > 0) ||
-           (!self->engine_mode && self->verify_probes && self->verify_probes->len > 0)))
+          (self->turn_open || verify_probe_count (self) > 0))
         {
-          guint collected = self->engine_mode ? self->engine_probes->len : self->verify_probes->len;
+          /* Only a full idle frame during settling supports a quick-lift
+           * hint. A blank or broken read gives no evidence of touch length. */
+          gboolean quick_lift = idle_frame && self->turn_open && !self->early_evaluated &&
+                                g_get_monotonic_time () - self->finger_first_detected_time <
+                                self->finger_settle_ms * 1000;
 
-          fp_dbg ("Lift detected with %u verify probes; finalizing", collected);
+          fp_dbg ("Lift detected with %u verify probes; finalizing", verify_probe_count (self));
           self->turn_open = FALSE;
           self->capture_armed = FALSE;
           self->waiting_for_lift = TRUE;
           report_finger_status (self, FALSE, "lift (verify finalize)");
-          finalize_verify (self, ssm, dev);
+          finalize_verify (self, ssm, dev, quick_lift ? FP_DEVICE_RETRY_TOO_FAST : FP_DEVICE_RETRY_GENERAL);
           return;
         }
 
@@ -3243,10 +3594,10 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
        * This covers a lift at any point during a turn (settle or evaluate
        * window), not just after a timeout. */
       self->turn_open = FALSE;
-      self->capture_armed = TRUE;
-      report_finger_status (self, FALSE, has_valid_data ? "below threshold" : "zero frame");
       if (has_valid_data && sensor_health_watchdog (self, transfer, ssm, dev))
         return;   /* watchdog redirected the SSM into recovery */
+      self->capture_armed = TRUE;
+      report_finger_status (self, FALSE, has_valid_data ? "below threshold" : "zero frame");
       /* Duty-cycled idle frame poll */
       restart_for_next_poll_delayed (self, ssm, dev, "idle poll",
                                      idle_frame_delay_ms (self, dev));
@@ -3290,7 +3641,17 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
     }
 
   {
-    gint64 elapsed = g_get_monotonic_time () - self->finger_first_detected_time;
+    gint64 now = g_get_monotonic_time ();
+    gint64 elapsed = now - self->finger_first_detected_time;
+
+    /* Check deadlines at frame arrival, before extracting another candidate. */
+    if (select_enroll && self->selection.frames &&
+        (now - self->selection.started_us >= EGIS0575_ENROLL_SELECT_MS * 1000 ||
+         elapsed > EGIS0575_TURN_TIMEOUT_MS * 1000))
+      {
+        finish_enroll_selection (self, ssm, dev, FALSE);
+        return;
+      }
 
     /* Turn timeout: fail, require lift before next attempt. A verify turn
      * with collected probes finalizes instead of discarding them. */
@@ -3301,14 +3662,11 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
          * the plain timeout handling below. */
         if (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_VERIFY)
           {
-            guint collected = self->engine_mode ? self->engine_probes->len : self->verify_probes->len;
-
-            fp_dbg ("Turn timed out with %u verify probes; finalizing", collected);
+            fp_dbg ("Turn timed out with %u verify probes; finalizing", verify_probe_count (self));
             self->turn_open = FALSE;
             self->capture_armed = FALSE;
             self->waiting_for_lift = TRUE;
-            report_finger_status (self, FALSE, "turn timeout (verify finalize)");
-            finalize_verify (self, ssm, dev);
+            finalize_verify (self, ssm, dev, FP_DEVICE_RETRY_REMOVE_FINGER);
             return;
           }
 
@@ -3330,8 +3688,7 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
         return;
       }
 
-    /* Settle window: finger just landed, let the press stabilise. */
-    if (elapsed < self->finger_settle_ms * 1000)
+    if (!press_settled (self, transfer, elapsed))
       {
         fp_dbg ("Finger settling (%lld ms / %u ms)", (long long) (elapsed / 1000), self->finger_settle_ms);
         restart_for_next_poll (self, ssm, dev, "finger settling");
@@ -3382,6 +3739,22 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
 
       maybe_write_live_frame_pgm (resized);
 
+      /* The first gate pass opens the window. Count later rejections too,
+       * so a noisy press cannot extend collection indefinitely. */
+      if (select_enroll && (quality_ok || self->selection.frames))
+        {
+          collect_enroll_frame (self, now, quality_ok);
+          now = g_get_monotonic_time ();
+          if (self->selection.frames >= EGIS0575_ENROLL_SELECT_FRAMES ||
+              now - self->selection.started_us >= EGIS0575_ENROLL_SELECT_MS * 1000 ||
+              now - self->finger_first_detected_time >= EGIS0575_TURN_TIMEOUT_MS * 1000 ||
+              claim_needs_recycle (self))
+            finish_enroll_selection (self, ssm, dev, FALSE);
+          else
+            restart_for_next_poll (self, ssm, dev, "enrollment selection");
+          return;
+        }
+
       if (quality_ok)
         {
           guint tone_mean, low_rail, high_rail;
@@ -3389,29 +3762,22 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
           image_tone_stats (resized, &tone_mean, &low_rail, &high_rail);
           fp_dbg ("Frame accepted at %lld ms (tone: mean=%u, low-rail=%u/1000, high-rail=%u/1000)",
                   (long long) (elapsed / 1000), tone_mean, low_rail, high_rail);
-          if ((fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_ENROLL && self->engine_enroll) ||
-              (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_VERIFY && self->engine_mode))
+
+          if (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_VERIFY && self->engine_mode)
             {
+              Egis0575EFeatureSet probe = { 0 };
+              gboolean extracted = self->engine_raw && extract_engine_probe (self, self->engine_raw, &probe) == 0;
+              guint collected;
+
               engine_raw_clear (self);
-              self->engine_raw = g_memdup2 (transfer->buffer, EGIS0575_IMGSIZE);
-            }
-          /* resized is already normalised and stretch-enhanced by stage2. */
-
-          if (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_VERIFY &&
-              self->engine_mode && self->engine_probes)
-            {
-              Egis0575EFeatureSet *eset = g_new0 (Egis0575EFeatureSet, 1);
-
-              if (!self->engine_raw || extract_engine_probe (self, self->engine_raw, eset) < 0 ||
-                  eset->count < EGIS0575_M_MIN_FEATURES)
+              if (!extracted || !engine_collect_probe (self, &probe))
                 {
-                  fp_dbg ("Engine quality: extraction failed or feature count=%d (<%d)",
-                          eset->count, EGIS0575_M_MIN_FEATURES);
-                  engine_set_free (eset);
+                  fp_dbg ("Engine quality: unusable probe, feature count=%d", probe.count);
+                  engine_set_clear (&probe);
                   restart_for_next_poll (self, ssm, dev, "insufficient engine features");
                   return;
                 }
-              g_ptr_array_add (self->engine_probes, eset);
+              collected = self->engine_summary.valid_probes;
               fp_info ("Engine quality: stage2=%s grain=%u.%03u%% ridge=%u minutiae=%u "
                        "stretch=%u..%u features=%d binarize=0x%02x probe=%u/%u gallery=%u",
                        !self->quality_stage2_evaluated ? "bypassed-native" :
@@ -3420,20 +3786,15 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
                        self->quality_grain_pct_x1000 % 1000,
                        self->quality_ridge_pixels, self->quality_minutiae,
                        self->quality_stretch_p5, self->quality_stretch_p99,
-                       eset->count, eset->binarize_status,
-                       self->engine_probes->len, EGIS0575_VERIFY_PROBE_FRAMES,
-                       self->engine_gallery_n);
+                       probe.count, probe.binarize_status,
+                       collected, EGIS0575_VERIFY_PROBE_FRAMES, self->engine_gallery_n);
               fp_info ("Engine probe %u/%u captured (%d features)",
-                       self->engine_probes->len, EGIS0575_VERIFY_PROBE_FRAMES, eset->count);
-              if (engine_probe_matches_gallery (eset, self->engine_gallery,
-                                                self->engine_gallery_n))
-                {
-                  fp_info ("Engine probe %u already matches; finalizing early",
-                           self->engine_probes->len);
-                  engine_finalize_verify (self, ssm, dev);
-                }
-              else if (self->engine_probes->len >= EGIS0575_VERIFY_PROBE_FRAMES)
-                engine_finalize_verify (self, ssm, dev);
+                       collected, EGIS0575_VERIFY_PROBE_FRAMES, probe.count);
+              engine_set_clear (&probe);
+              if (self->engine_summary.matched)
+                fp_info ("Engine probe %u already matches; finalizing early", collected);
+              if (self->engine_summary.matched || collected >= EGIS0575_VERIFY_PROBE_FRAMES)
+                engine_finalize_verify (self, ssm, dev, FP_DEVICE_RETRY_GENERAL);
               else
                 restart_for_next_poll (self, ssm, dev, "engine probe collection");
               return;
@@ -3469,10 +3830,10 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
                 {
                   fp_info ("Verify probe %u already matches; finalizing early",
                            self->verify_probes->len);
-                  finalize_verify (self, ssm, dev);
+                  finalize_verify (self, ssm, dev, FP_DEVICE_RETRY_GENERAL);
                 }
               else if (self->verify_probes->len >= EGIS0575_VERIFY_PROBE_FRAMES)
-                finalize_verify (self, ssm, dev);
+                finalize_verify (self, ssm, dev, FP_DEVICE_RETRY_GENERAL);
               else
                 restart_for_next_poll (self, ssm, dev, "verify probe collection");
               return;
@@ -3481,11 +3842,7 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
           self->turn_open = FALSE;
           self->capture_armed = FALSE;
           on_frame_accepted (dev, g_steal_pointer (&resized));
-
-          if (self->stop)
-            fpi_ssm_jump_to_state (ssm, SM_DONE);
-          else
-            restart_capture_cycle (self, ssm, dev, "post-accept poll", EGIS0575_POST_CAPTURE_POLL_DELAY_MS);
+          poll_after_capture (self, ssm, dev);
           return;
         }
     }
@@ -3542,6 +3899,7 @@ timeout_recover_or_fail (FpDeviceEgis0575 *self,
                          FpiSsm           *ssm,
                          FpDevice         *dev)
 {
+  press_samples_clear (self);
   self->timeout_recoveries++;
   if (self->timeout_recoveries > EGIS0575_TIMEOUT_RECOVERY_MAX)
     {
@@ -4260,6 +4618,13 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
           fpi_ssm_jump_to_state (ssm, SM_DONE);
           break;
         }
+      /* A full restart needs a fresh idle baseline even when calibration
+       * upload is disabled. Keep the touch prompt off until warmup ends. */
+      press_samples_clear (self);
+      self->capture_armed = FALSE;
+      report_finger_status (self, FALSE, "calibration");
+      clear_background (self);
+      self->background_warmup_remaining = EGIS0575_BACKGROUND_WARMUP_FRAMES;
       if (self->cal_skip)
         {
           fp_dbg ("Calibration skipped (EGIS0575_SKIP_CALIBRATION=1)");
@@ -4274,10 +4639,6 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
         }
       else
         {
-          /* Mid-action watchdog recovery also needs a new baseline and the
-           * adopted-block frame check, not only startup after a new action. */
-          clear_background (self);
-          self->background_warmup_remaining = EGIS0575_BACKGROUND_WARMUP_FRAMES;
           /* Cached upload-only re-arm can leave subsequent actions blank.
            * Keep a validated copy only as fallback, then run the full chain.
            * An adopted block survives a poll retry until its frame self-check. */
@@ -4672,6 +5033,7 @@ loop_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
   if (owns_action && self->capture_action_cancellable)
     g_cancellable_set_error_if_cancelled (self->capture_action_cancellable, &cancelled);
 
+  press_samples_clear (self);
   self->running = FALSE;
   self->capture_ssm = NULL;
   self->capture_action = FPI_DEVICE_ACTION_NONE;
@@ -4686,6 +5048,13 @@ loop_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
    * poll is the sole owner of interface release and close completion. */
   if (!owns_action)
     {
+      /* Wake the existing waiter on its own context. Its callback still
+       * checks cancellation and owns starting the next action or closing. */
+      if (self->close_poll_source)
+        g_source_set_ready_time (self->close_poll_source, 0);
+      else if (self->action_start_source)
+        g_source_set_ready_time (self->action_start_source, 0);
+
       if (error)
         fp_dbg ("Ignoring old capture loop error after action completion: %s", error->message);
       g_clear_error (&error);
@@ -4710,6 +5079,8 @@ static void
 reset_action_state (FpDeviceEgis0575 *self)
 {
   stash_calibration (self);
+  press_samples_clear (self);
+  self->early_evaluated = FALSE;
   self->stop = FALSE;
   self->finger_reported = FALSE;
   self->capture_armed = FALSE;
@@ -4724,6 +5095,9 @@ reset_action_state (FpDeviceEgis0575 *self)
   self->turn_open = FALSE;
   self->has_pre_init_run = FALSE;
   self->enroll_sim_rejects = 0;
+  self->engine_enroll_rejects = 0;
+  self->engine_enroll_attempts = 0;
+  self->engine_enroll_pooled = 0;
   memset (self->enroll_candidate_counts, 0, sizeof (self->enroll_candidate_counts));
   self->quality_stage2_ok = FALSE;
   self->quality_stage2_evaluated = FALSE;
@@ -4848,6 +5222,7 @@ dev_cancel (FpDevice *dev)
 
   fp_dbg ("Cancel requested (running=%d stop=%d)", self->running, self->stop);
   self->stop = TRUE;
+  press_samples_clear (self);
   if (self->action_start_cancellable &&
       self->action_start_cancellable == fpi_device_get_cancellable (dev))
     {
@@ -5057,6 +5432,9 @@ dev_enroll (FpDevice *dev)
   FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
 
   fp_dbg ("Enroll requested");
+  fpi_device_set_nr_enroll_stages (dev,
+                                   self->engine_enroll ? self->engine_enroll_samples :
+                                   EGIS0575_ENROLL_FRAMES);
   wipe_enroll_feats (self);
   if (self->active_width != EGIS0575_SENSOR_ACTIVE_WIDTH_DEFAULT)
     {
@@ -5068,7 +5446,9 @@ dev_enroll (FpDevice *dev)
   self->enroll_feats = g_new0 (Egis0575MFeatureSet, EGIS0575_ENROLL_FRAMES);
   self->enroll_stage = 0;
   self->engine_enroll_rejects = 0;
-  for (guint i = 0; i < EGIS0575_ENROLL_FRAMES; i++)
+  self->engine_enroll_attempts = 0;
+  self->engine_enroll_pooled = 0;
+  for (guint i = 0; i < G_N_ELEMENTS (self->engine_enroll_payloads); i++)
     g_clear_pointer (&self->engine_enroll_payloads[i], g_bytes_unref);
 
   start_capture_action (dev);
@@ -5121,8 +5501,6 @@ dev_verify (FpDevice *dev)
       return;
     }
   g_clear_pointer (&self->verify_probes, g_ptr_array_unref);
-  self->verify_probes = g_ptr_array_new_with_free_func (feature_set_free);
-
   wipe_verify_gallery (self);
 
   fpi_device_get_verify_data (dev, &verify_print);
@@ -5130,10 +5508,12 @@ dev_verify (FpDevice *dev)
   g_clear_pointer (&self->embedded_cal, g_free);
   engine_state_clear (self);
 
-  /* Template version 5 carries the Windows engine's own feature payloads. */
-  if (stored && g_variant_is_of_type (stored, G_VARIANT_TYPE ("(yaay)")))
+  /* Template version 5 carries the engine records and optional input policy. */
+  if (stored && (g_variant_is_of_type (stored, G_VARIANT_TYPE ("(yaay)")) ||
+                 g_variant_is_of_type (stored, G_VARIANT_TYPE ("(yyaay)"))))
     {
-      if (!unpack_engine_frames (stored, &self->engine_gallery, &self->engine_gallery_n))
+      if (!unpack_engine_frames (stored, &self->engine_gallery, &self->engine_gallery_n,
+                                 &self->engine_verify_input))
         {
           fp_warn ("Engine print is invalid (type %s); re-enroll", g_variant_get_type_string (stored));
           fpi_device_verify_complete (dev,
@@ -5142,8 +5522,9 @@ dev_verify (FpDevice *dev)
           return;
         }
       self->engine_mode = TRUE;
-      self->engine_probes = g_ptr_array_new_with_free_func (engine_set_free);
-      fp_info ("Engine verify: %u gallery frames (final matcher)", self->engine_gallery_n);
+      fp_info ("Engine verify: %u gallery frames (final matcher, input=%s)",
+               self->engine_gallery_n,
+               self->engine_verify_input == EGIS0575_ENGINE_INPUT_CENTERED ? "centered" : "raw");
       start_capture_action (dev);
       return;
     }
@@ -5155,7 +5536,6 @@ dev_verify (FpDevice *dev)
       /* Fail fast: running a whole capture turn only to report a bad
        * template afterwards wastes seconds and confuses the user. */
       fp_warn ("Verify print has no valid feature gallery; re-enroll");
-      g_clear_pointer (&self->verify_probes, g_ptr_array_unref);
       fpi_device_verify_complete (dev,
                                   fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
                                                             "enrolled print is incompatible or invalid; EH575 v3 preprocessing and matcher identity is required; re-enroll manually"));
@@ -5170,7 +5550,6 @@ dev_verify (FpDevice *dev)
     {
       fp_warn ("Verify print has only %u gallery frame(s); minimum is %d; re-enroll",
                self->verify_gallery_n, EGIS0575_M_AGREE_FRAMES);
-      g_clear_pointer (&self->verify_probes, g_ptr_array_unref);
       fpi_device_verify_complete (dev,
                                   fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
                                                             "enrolled print has too few EH575 frames to ever match; delete it and re-enroll"));
@@ -5203,6 +5582,7 @@ dev_verify (FpDevice *dev)
         }
     }
 
+  self->verify_probes = g_ptr_array_new_with_free_func (feature_set_free);
   dump_verify_gallery (dev);
   log_gallery_diag (self);
 
@@ -5255,6 +5635,8 @@ fpi_device_egis0575_init (FpDeviceEgis0575 *self)
 
   self->finger_settle_ms = EGIS0575_FINGER_SETTLE_MS_DEFAULT;
   env = g_getenv ("EGIS0575_FINGER_SETTLE_MS");
+  self->adaptive_settle = (!env || !env[0]) &&
+                          g_strcmp0 (g_getenv ("EGIS0575_ADAPTIVE_SETTLE"), "1") == 0;
   if (env && env[0])
     {
       gint64 parsed = g_ascii_strtoll (env, NULL, 10);
@@ -5270,12 +5652,31 @@ fpi_device_egis0575_init (FpDeviceEgis0575 *self)
   self->engine_enroll = g_strcmp0 (env, "0") != 0;
   if (env && env[0] && g_strcmp0 (env, "0") != 0 && g_strcmp0 (env, "1") != 0)
     fp_warn ("Ignoring EGIS0575_ENGINE=%s (must be 0 or 1; using v5)", env);
+  self->engine_enroll_samples = EGIS0575_E_ENROLL_SAMPLES;
+  env = g_getenv ("EGIS0575_ENGINE_SAMPLES");
+  if (env && env[0])
+    {
+      gint64 parsed = g_ascii_strtoll (env, NULL, 10);
+
+      if (parsed >= EGIS0575_E_ENROLL_MIN_SAMPLES && parsed <= EGIS0575_E_ENROLL_MAX_SAMPLES)
+        self->engine_enroll_samples = (guint) parsed;
+      else
+        fp_warn ("Ignoring EGIS0575_ENGINE_SAMPLES=%s (must be %d..%d; using %d)",
+                 env, EGIS0575_E_ENROLL_MIN_SAMPLES, EGIS0575_E_ENROLL_MAX_SAMPLES,
+                 EGIS0575_E_ENROLL_SAMPLES);
+    }
+  env = g_getenv ("EGIS0575_ENGINE_INPUT");
+  self->engine_enroll_input = g_strcmp0 (env, "raw") == 0 ? EGIS0575_ENGINE_INPUT_RAW :
+                                                         EGIS0575_ENGINE_INPUT_CENTERED;
+  if (env && env[0] && g_strcmp0 (env, "raw") != 0 && g_strcmp0 (env, "centered") != 0)
+    fp_warn ("Ignoring EGIS0575_ENGINE_INPUT=%s (must be raw or centered; using centered)", env);
 
   /* Opt-in only: historical replay results do not validate these acceptance-
    * expanding features under the current preprocessing and matcher policy. */
   self->verify_feedback = (g_strcmp0 (g_getenv ("EGIS0575_VERIFY_FEEDBACK"), "1") == 0);
   self->second_chance = (g_strcmp0 (g_getenv ("EGIS0575_SECOND_CHANCE"), "1") == 0);
   self->engine_rescue = (g_strcmp0 (g_getenv ("EGIS0575_ENGINE_RESCUE"), "1") == 0);
+  self->enroll_select = (g_strcmp0 (g_getenv ("EGIS0575_ENROLL_SELECT"), "1") == 0);
   env = g_getenv ("EGIS0575_ENGINE_QUALITY");
   self->engine_quality = g_strcmp0 (env, "native") == 0 ? EGIS0575_ENGINE_QUALITY_NATIVE :
                          g_strcmp0 (env, "shadow") == 0 ? EGIS0575_ENGINE_QUALITY_SHADOW :
@@ -5291,6 +5692,17 @@ fpi_device_egis0575_init (FpDeviceEgis0575 *self)
   agc_reset_state (self);
 
   self->padded_img_width = ((self->active_width + 3) / 4) * 4;
+}
+
+static void
+fpi_device_egis0575_constructed (GObject *object)
+{
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (object);
+
+  G_OBJECT_CLASS (fpi_device_egis0575_parent_class)->constructed (object);
+  fpi_device_set_nr_enroll_stages (FP_DEVICE (self),
+                                   self->engine_enroll ? self->engine_enroll_samples :
+                                   EGIS0575_ENROLL_FRAMES);
 }
 
 static void
@@ -5318,6 +5730,7 @@ fpi_device_egis0575_class_init (FpDeviceEgis0575Class *klass)
   FpDeviceClass *dev_class = FP_DEVICE_CLASS (klass);
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
 
+  object_class->constructed = fpi_device_egis0575_constructed;
   object_class->dispose = fpi_device_egis0575_dispose;
 
   dev_class->id = "egis0575";
@@ -5325,7 +5738,7 @@ fpi_device_egis0575_class_init (FpDeviceEgis0575Class *klass)
   dev_class->type = FP_DEVICE_TYPE_USB;
   dev_class->id_table = id_table;
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
-  dev_class->nr_enroll_stages = EGIS0575_ENROLL_FRAMES;
+  dev_class->nr_enroll_stages = EGIS0575_E_ENROLL_SAMPLES;
   dev_class->temp_hot_seconds = -1;
 
   dev_class->open = dev_open;

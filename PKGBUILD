@@ -10,7 +10,7 @@
 #   makepkg -f -i
 
 pkgname=libfprint-egis0575
-pkgver=0.2.3
+pkgver=0.2.5
 pkgrel=1
 pkgdesc="EgisTec EH575 (1c7a:0575) fingerprint driver on current libfprint (default v5 engine; security acceptance incomplete)"
 arch=(x86_64)
@@ -39,9 +39,9 @@ prepare() {
 
 build() {
   # align with the deb/rpm builds: no docs, introspection or installed tests.
-  # udev_hwdb=enabled: meson's auto mode skips the autosuspend hwdb when
-  # systemd >= 248 ships one, but systemd's list lacks the out-of-tree
-  # EH575 — install ours (intentional duplicate, meson warns).
+  # Install libfprint's hwdb alongside the systemd fingerprint-reader hwdb.
+  # EH575 is deliberately not marked autosuspend-capable in our list;
+  # distribution or local power-management rules may still apply.
   arch-meson libfprint build \
     -D introspection=false -D doc=false -D installed-tests=false \
     -D gtk-examples=false \

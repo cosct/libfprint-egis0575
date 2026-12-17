@@ -1,20 +1,24 @@
 # EH575 当前优化计划与验收边界
 
-本文件描述 `0.2.3` 变更和下一步工作；尚未在测试主机系统安装，安全验收未完成。它不把历史单机数字当作 FAR/FRR 证明，也不把 Windows DLL 的局部移植写成完整 parity。
+本文件描述**本次发布版本 `0.2.5-1`（tag `egis0575-v0.2.5`）**的实现与剩余验收；尚无此版系统安装后的独立硬件/安全验收。当前用户已安装 `0.2.4-2`，反馈体验不错，但成功/未命中日志没有逐次身份标签，仅属本机有限体验检查，不是 FAR/FRR 或安全验收。
+
+此前独立 `build-check` 检查时主机为 `0.2.2-10`、`0.2.3` 尚未系统安装且系统库/PAM 未改动；这些历史记录保留在 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)，不能当作当前状态。本文件不把历史单机数字当作安全证明，也不把 Windows DLL 的局部移植写成完整 parity。发布门禁与实际包验证边界见下文；更新 Windows 驱动的研究留在发布之后。
 
 ## 当前实现
 
 - 采集：EH575 采用 press snapshot，原始帧为 103×52；当前驱动使用全宽 103 列。每 claim 的本地防护预算为 200 次读帧，计数跨 action 保留；仅成功的首次 claim 或 re-claim 清零，action reset 不重置该预算。这不是已证实的硬件读帧上限。
 - 背景：有背景时使用 `ABS(value-background)>15` 检测变化，图像使用 `CLAMP(128+value-background,0,255)`；无背景时保留原值。启动需要连续 3 个低扩散空闲帧建立基线。
 - 校准：每个新 action 运行完整的校准读取、复位、上传链。有效校准块只作为 `last_session_cal` fallback；模板内嵌校准和上一会话副本都要经过完整复位链和首帧检查。
-- 图像质量：中值去噪、p5..p99 stretch、grain/ridge/minutiae Stage-2 NBIS 门。Stage-2 失败帧继续轮询，不推进录入阶段，也不消耗下述连续拒绝候选预算。
+- 图像质量与性能：3×3 中值使用固定比较和两行原始像素缓冲；p5..p99 stretch 使用 256 项查表，并复用直方图统计 stretch 后的 ridge pixels；grain 复用同一中值计算。像素与统计等价已有合成覆盖，grain/ridge/minutiae Stage-2 NBIS 门不变，不据此承诺端到端真机提速。Stage-2 失败帧继续轮询，不推进录入阶段，也不消耗下述连续拒绝候选预算。
 - 新录入默认 v5：`EGIS0575_ENGINE` 未设置或为空时选择 v5；精确 `=0` 才选择 legacy/v3，精确 `=1` 显式选择 v5，其他非空值告警后仍用 v5。验证始终按已存模板类型分派；不自动转换、迁移或删除现有模板，也不在 v5 与 legacy/v3 之间自动回退。
 - v3 legacy 路径：本地 tuple `(yaa(qqyay)ay)`，匹配门是旧路径的 `335/150` 族；旧 v1/v2 报 `DATA_INVALID`，仅由用户决定后手动删除旧录入并重录。录入同位置近似使用 `egis0575_m_score`，默认门 650，`EGIS0575_ENROLL_SIM_THRESHOLD` 可调，0 仅关闭分数门；另有与特征排列顺序无关的精确重复检查，分数门关闭时仍有效。
-- v5 engine 路径：模板为 `(y aay)`，每帧保存型号 5 engine 序列化 feature payload。驱动判决保持 `votes >= 5 && score >= 660`；达到该门的单个 probe 会立即成功收尾，未达到时最多收集 6 个 probe。录入去重使用本地平移桶描述子重叠分（桶内累加 `128 - Hamming distance`），固定门 650，不受 legacy 环境变量控制；与 legacy 650 没有相同尺度的标定依据。
+- v5 engine 路径：新模板使用 version 6 的 `(yyaay)`，第二个字节记录 engine 输入策略（`raw` 或默认的 `centered`）；历史 version 5 的 `(yaay)` 模板按 raw 输入兼容读取。新录入默认对 warm-background signed-centered 的 103×52 帧运行 model-5 engine，可用 `EGIS0575_ENGINE_INPUT=raw|centered` 做受控 A/B。验证门保持 `votes >= 5 && score >= 660`，达到该门的单个 probe 会立即成功收尾，未达到时最多收集 6 个 probe。v5 录入默认收集 10 个样本，`EGIS0575_ENGINE_SAMPLES` 可在 8..20 内覆盖；已通过提取和序列化的相似候选继续入池并记录 `highly-similar-pooled`，不会套用 legacy 的 650 门。达到样本数后调用 model-5 的 directed graph、priority/merge 和 170000-byte budget，输出合并后的一个或多个 feature group。该 pool/finalize 核心已用 pinned DLL 的合成夹具对拍；WinBio 的完整 `REDUNDANT_*`、总尝试状态和 AE/反馈持久化仍未移植。
 - v5 matcher 已实现 Windows `FUN_18000ab80` 的普通分支和 `FUN_18000a6c0` 的图像重算 rescue：gallery 顺序最近/次近邻、完整 Hamming 距离配合 `115` 最佳距离门、`700/1024` 歧义门、碰撞替换、唯一 probe、角度/位置模式、未匹配扣分和重算描述子均有 DLL 合成对拍。驱动仅在验证期显式 `EGIS0575_ENGINE_RESCUE=1` 时保留 probe 图像上下文；默认 feature-record 路径不改变模板格式。
-- v5 默认仍先运行 Stage-2 NBIS 门，再从同一 raw frame 运行 engine；设置 `EGIS0575_ENGINE_QUALITY=shadow` 只观测原生质量分类，`native` 才以原生 model-5 class 3 替代 v5 Stage-2 门。两种开关都默认关闭。本轮 shadow 中 5 张成功匹配帧全部为非 3 类，当前 native 规则会挡住这些帧，故暂停替换；Windows 原调用另有活动控制台会话条件，不能把 Linux 的无条件 class-3-only 门视为完整对齐。具体证据及限制见 [本轮本机验证](windows-engine-pipeline.md#8-local-hardware-checks)。
-- 录入保持 12 阶段，每阶段保留首个通过本路径质量、去重及必要序列化检查的候选；未启用复合质量排名（composite quality rank）、多候选择优或已接纳帧替换。libfprint 有 `fpi_device_set_nr_enroll_stages()`；保留 12 是本地选择，动态阶段数的 fprintd/前端行为仍需验证，不是框架只能静态设置。
-- 两条录入路径各使用本地连续拒绝候选预算 4：Stage-2 通过后的候选因本路径特征数量、去重、engine 提取或序列化检查失败而拒绝时，不入池、不推进阶段；前三次报 `FP_DEVICE_RETRY_GENERAL`，第四次以 `FP_DEVICE_ERROR_GENERAL` 结束录入，绝不强制接纳，接纳候选后清零。它不是总尝试次数上限，也不是 Windows `MAX_ENROLL_TRY` / `REDUNDANT_*` 的完整复刻；Windows 已观察的 `HIGHLY_SIMILARITY` 不入池但计数增加，与 Linux 拒绝时不推进阶段不同。
+- v5 默认仍先运行 Stage-2 NBIS 门，再从同一 warm-background centered frame 运行 engine；设置 `EGIS0575_ENGINE_INPUT=raw` 可做 raw 对照。设置 `EGIS0575_ENGINE_QUALITY=shadow` 只观测原生质量分类，`native` 才以原生 model-5 class 3 替代 v5 Stage-2 门。两种开关都默认关闭。此前独立 build-check 的 shadow 检查中，5 张成功匹配帧全部为非 3 类，当前 native 规则会挡住这些帧，故暂停替换；这不是 0.2.4-2 或 0.2.5 的整次 action 识别率。Windows 原调用另有活动控制台会话条件，不能把 Linux 的无条件 class-3-only 门视为完整对齐。具体历史证据及限制见 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)。
+- 录入选帧实验 `EGIS0575_ENROLL_SELECT=1` 只影响新录入的 v5 模板。第一帧通过质量检查后，同一次按压最多看 3 帧，处理帧时检查 180 ms 的窗口。优先比较有效特征的空间覆盖，再按饱和像素数、Stage-2 噪点和有效特征数择优。只把一个候选交给现有入池流程，见[录入候选规则](windows-enrollment.md#61-当前候选接纳与失败边界)。
+- 自适应稳定检测 `EGIS0575_ADAPTIVE_SETTLE=1` 只用于 v5 验证。驱动把原始帧与本段起始帧比较，要求平均绝对差不超过 4，差值大于 15 的像素占比不超过 1%。达到至少 3 帧、跨度至少 80 ms 后，最早在检测到手指 150 ms 时做一次提前质量检查。有效 probe 计入原有 6 帧上限。手指仍在且未命中时，从 250 ms 起按原流程继续。`EGIS0575_FINGER_SETTLE_MS` 非空时固定窗口优先。
+- 两项都是 Linux 本地实验，默认关闭，独立开启。时间参数从驱动观察到相应帧的时刻起算，端到端延迟还包括设备初始化、采集和匹配。
+- 两条录入路径各使用本地连续拒绝候选预算 4：Stage-2 通过后的候选因本路径特征数量、去重、engine 提取或序列化检查失败而拒绝时，不入池、不推进阶段；前三次报 `FP_DEVICE_RETRY_GENERAL`，第四次以 `FP_DEVICE_ERROR_GENERAL` 结束录入，绝不强制接纳，接纳候选后清零。v5 的相似入池记录为 `highly-similar-pooled`，不消耗拒绝预算。v5 另记录 `attempts`（进入 candidate helper 的 post-Stage-2 候选数）和 `pooled`（当前 payload 池数）诊断字段；它们不是 Windows `MAX_ENROLL_TRY`、WinBio `CurrentEnrollNum` 或完整 `REDUNDANT_*` 状态的等价物。
 - feedback、second chance、AGC 默认关闭，只能由精确环境变量 `=1` 显式打开。
 - 电源和生命周期：EH575 禁用 runtime autosuspend；捕获结束有 shutdown；cancel、close、校准超时和长时间轮询有边界处理。
 
@@ -23,33 +27,36 @@
 - Windows 型号 5 提取链已在 `libfprint/libfprint/drivers/egis0575-engine.c` 逐函数移植，并有合成 golden vectors。
 - issue #1 中发现的双向背景差分和 signed remap 已进入当前驱动。
 - PR #3 的跨 action 校准 reset/fallback 方向已进入当前驱动。
-- v5 payload 解析已有尺寸、通道、记录长度、特征数量和版本校验。
+- v5/v6 payload 解析已有尺寸、通道、记录长度、特征数量、版本、坐标和取向校验。合法已存 gallery group 的解析下限为 5 条 feature records，合成测试覆盖 5..10-record 回读；实时 engine 候选/probe 质量下限仍为 11，验证仍为 660/5。0.2.5 兼容历史 v5（raw）与 legacy/v3，但降回 0.2.3 可能不能读取新 v6；不要求自动迁移、删除或重录已有可读模板。
 - 录入不可用/重复候选使用上述连续拒绝上限；Stage-2 轮询失败不计入该预算。
-- v5 verify 在任一有效 probe 对 gallery 达到 `votes >= 5 && score >= 660` 时逐帧成功收尾。已开始的按压回合若抬指或在收到帧时触发 1400ms 回合超时：存在至少一个有效 probe 但没有通过 pair 时为 `NO_MATCH`（包括零票/低票）；没有有效 probe 时为 `RETRY`。真正尚未开始接触的 idle verify 保持等待。该 1400ms 检查不是包含 USB、校准和关闭的全 action deadline。取消或异常后的 engine gallery/probes/raw 会在下一次非 VERIFY action 前清理，避免残留状态进入录入或 capture。
+- v5 verify 在任一有效 probe 对 gallery 达到 `votes >= 5 && score >= 660` 时逐帧成功收尾。已开始的按压回合若抬指或在收到帧时触发 1400ms 回合超时：存在至少一个有效 probe 但没有通过 pair 时为 `NO_MATCH`（包括零票/低票）；没有有效 probe 时为 `RETRY`。真正尚未开始接触的 idle verify 保持等待。该 1400ms 检查不是包含 USB、校准和关闭的全 action deadline。
+- 每个有效 probe 与各 gallery 仅匹配一次，提前成功、最终判定和日志共用同一组分数与票数。probe 特征和可选的 rescue 图像在当前帧匹配后擦除。取消或异常后的 gallery、匹配记录和汇总状态会在下一次非 VERIFY action 前清理。
+- v5 默认在 Stage-2 通过后才准备 103×52 的 engine 输入。`shadow` 和 `native` 模式下，分类和特征提取复用同一帧的输入。驱动在质量检查拒绝该帧或特征提取结束后立即擦除这份缓冲区。
 - v5 engine 的 success/no-match/retry 已抽成纯 verdict 规则并有边界测试；所有 pair 的最大 votes 独立于最高 score pair 记录。普通 v3 的 335/150 判决仍是另一套路径。
+- 首按就绪只在 3 帧空闲背景预热完成后报告 `finger-needed`；接触/抬指用统一 `finger-present` 状态转换，避免收尾时短暂要求再次按压。无有效 probe 的快速抬指/超时给 retry，已开始且有有效 probe 的未命中按上述规则收尾。cancel/close 的 shutdown、单次排空、延迟状态清理与旧循环跨 action 清理已有合成生命周期覆盖，不代表所有硬件故障已验收。
 
 ## 录入候选可观测性（当前主实现）
 
-统一 debug 行 `Enroll candidate:` 仅记录观测，不改变门限、12 阶段或首个合格非重复候选即接纳的策略：
+统一 debug 行 `Enroll candidate:` 仅记录观测，不改变门限、legacy 的 12 阶段、v5 的 10（可配置 8..20）样本目标或候选池策略：
 
-- 上下文：`action=enroll`、`path=v3/v5`、`stage=N/12` 和 `candidate`。后者是当前阶段的 **Stage-2 评估计数**，包含 Stage-2 失败后继续轮询的帧，不是独立按压数或拒绝预算。
-- 原因：`reason=stage2-reject/features-low/features-high/exact-duplicate/same-spot/engine-extract-failed/serialize-failed/accept`。`features-high`、`exact-duplicate` 适用于 legacy；`engine-extract-failed`、`serialize-failed` 适用于 engine。v5 使用同位置重叠门，没有单独的精确重复检查。
+- `stage` 记录当前录入进度。legacy 共 12 阶段，v5 默认 10 阶段，按实际配置显示总数。`candidate` 统计本阶段累计评估的帧数，包括未通过质量检查的帧。选帧时 `Enroll selection:` 单独记录窗口内的选中帧序号和帧数，窗口提交只计一次 `attempts`。
+- 原因：`reason=stage2-reject/features-low/features-high/exact-duplicate/same-spot/highly-similar-pooled/engine-extract-failed/engine-match-failed/serialize-failed/accept`。`features-high`、`exact-duplicate` 适用于 legacy；`highly-similar-pooled`、`engine-extract-failed`、`engine-match-failed`、`serialize-failed` 适用于 engine。v5 的同位置 helper 现在用于区分相似入池诊断与真正失败；相似候选仍推进阶段。
 - 质量：`stage2=accept/retry`、`grain` 百分比、`ridge` 像素数、NBIS `minutiae` 数、p5..p99 `stretch` 端点；另记 `features` 和适用时的 engine `binarize` status。未提取或不适用的值为 -1；binarize status 是观测字段，不是新增质量门，也不能据此声称与 DLL 原生质量等价。
-- 重叠：`similarity`、`threshold`、`pairs`、`matched_stage` 关联当前路径的分数、门限、对应配对数与已记录的重叠/重复阶段（1 起，0 表示未记录匹配）。v5 分数与 pairs 来自同一最高分平移桶，再取已录帧中的最高分；不能将该分数与 legacy 分数横向比较。尚未评估时的零值也不是候选独立性的证明。
+- `match_score`、`threshold`、`pairs`、`matched_stage` 记录当前路径的重叠分、门限、对应配对数与重叠阶段（1 起，0 表示未记录匹配）。v5 数值来自 DLL 对拍的 `ab80` matcher，same-placement 门使用 `score >= 240`、`votes >= 2`、平移严格小于 20 像素、旋转严格落在 0° 附近；它不是 legacy 的 650，也不是 v5 验证的 660/5。尚未评估时的零值也不是候选独立性的证明。
 - 预算：`rejects=N/4` 是本路径连续拒绝计数。`stage2-reject` 只增加 Stage-2 评估计数，不消耗该预算；`accept` 在清零预算后记录。第四个被拒候选终止录入，不存在“拒绝四次后照收”。
 
 该诊断不转储原始图像或描述子，但指标仍可能敏感，不能宣称匿名或隐私无风险；其他独立调试转储功能不由此关闭。
 
 历史 `enroll-sim-calibration.txt` 的 23 次按压 / 130 帧仅对应旧 legacy 数据集：同按压 312 对的 p10=1889，同指跨按压 39 对最大 642，650 对后者误拒 0/39。它不是当前 matcher 的安全证明，不是真实 FAR/FRR，更不是 v5 重叠分或两个 650 同尺度的标定。
 
-证据锚：本地 `libfprint/libfprint/drivers/egis0575.c` 的 `log_enroll_candidate`、`enroll_observe_stage2`、`enroll_reject_candidate`、`enroll_frame_is_usable`、`engine_prepare_enroll_candidate` 和 `engine_similarity`；动态阶段 API 见 `libfprint/libfprint/fpi-device.c`。Windows 观察及差异见 [windows-enrollment.md](windows-enrollment.md) §3/§6。以上是源代码/既有文档范围内的描述，不替代真机验收。
+本地实现见 `libfprint/libfprint/drivers/egis0575.c` 的 `log_enroll_candidate`、`enroll_observe_stage2`、`enroll_reject_candidate`、`enroll_frame_is_usable`、`collect_enroll_frame`、`engine_prepare_enroll_candidate` 和 `engine_frame_too_similar`。动态阶段 API 见 `libfprint/libfprint/fpi-device.c`。Windows 观察及差异见 [windows-enrollment.md](windows-enrollment.md) §3/§6。
 
 ## 下一步
 
-1. **模板和生命周期测试**：继续补齐 v5 payload round-trip、截断、错误 header、错误尺寸、异常 count、dispatch、cancel/dispose 和短 probe finalize 的纯合成测试。
+1. **已完成：发布前合成门禁复核**。现有测试覆盖 v5/v6 payload round-trip、版本与输入策略分派、截断、错误 header/尺寸/通道/count、坐标/取向、合法 5..10-record group 回读，以及短 probe 的 no-match/retry 收尾；cancel/dispose、close 排空与旧循环跨 action 清理也已有用例。本轮普通和 ASan/UBSan `unit-tests` 均 7/7 通过，8/10/20 samples 的整套 driver 回归均通过；这些不再列为待补。实际包构建/安装与真实 USB 故障仍是独立验收，Deb 包构建待 CI。
 2. **采集质量可观测性验收**：在授权回归中核对上述录入原因、每阶段 Stage-2 评估计数和连续拒绝预算；结合已有 engine 的 probe/gallery 数、best score/votes 诊断定位失败，不改变门限，也不因新增日志就宣称真机验收完成。
-3. **质量选择优化（研究，未启用）**：研究在固定门限下保留更高质量的录入帧和 probe 帧，优先使用现有 Stage-2/原生质量观测和日志，不放宽 minutiae、特征数量或匹配阈值。复合质量排名尚未实现为接纳策略，当前仍保留首个合格非重复候选；原生 class 3 对拍不等于真机质量或活体能力通过。
-4. **真实设备验收（部分完成）**：本机 SFX14-41G 已用独立 v5 模板检查默认质量路由、shadow、rescue 开启和取消收尾，见 [限定结果](windows-engine-pipeline.md#8-local-hardware-checks)。仍缺同序 rescue 关闭对照、跨设备与 fprintd/PAM 集成验收；用户选择暂时保留默认配置、不继续开关实验。native 替换因 shadow 分歧暂停，AGC 也未验证。未修改系统安装或 PAM。原始帧和模板不入仓库，统计按需记录并审查后分享；指标仍可能敏感，不能保证匿名。
+3. **分别验证两项实验**。先用同一份 v5 模板对比固定和自适应等待，记录从首次检测到手指到结果返回的中位数、p95 和重试次数。再固定验证策略，用分别录入的模板比较选帧开关对录入耗时、重试和跨按压识别的影响。保持质量和匹配门限一致，使用独立按压，分开记录居中和偏移情况。
+4. **真实设备验收（仍有限）**：当前 `0.2.4-2` 已系统安装且用户反馈体验不错，但日志没有逐次身份标签，不是 FAR/FRR 或安全验收；本次 `0.2.5-1` 尚无系统安装后的独立硬件/安全验收。此前独立 build-check 用 v5 模板检查默认路由、shadow、rescue 开启与取消收尾，属于 [历史限定结果](windows-engine-pipeline.md#8-local-hardware-checks)，当时未替换系统库或改动 PAM。新版安装后集成、跨设备、身份标注评估与同序 rescue 关闭对照仍缺；用户暂保留默认配置、不继续开关实验。native 替换因历史 shadow 分歧暂停，AGC 未验证，两项新实验也没有真机收益结论。后续硬件检查须另获授权，Windows 更新研究留在发布之后。原始帧和模板不入仓库，统计分享前仍需审查，不能保证匿名。
 
 ## 安全约束
 
@@ -68,11 +75,21 @@ meson setup build-ci libfprint \
   -D introspection=false -D doc=false -D installed-tests=false \
   -D gtk-examples=false
 meson compile -C build-ci
-meson test -C build-ci --suite=unit-tests --print-errorlogs
-meson test -C build-ci egis0575 egis0575-matcher egis0575-engine egis0575-quality --print-errorlogs
-make -C tools egis0575-feedback-eval
-./tools/egis0575-feedback-eval --self-test
+meson test -C build-ci --no-rebuild --suite=unit-tests --list \
+  egis0575 egis0575-matcher egis0575-engine egis0575-quality
+meson test -C build-ci --no-rebuild --suite=unit-tests --print-errorlogs
+make -C tools check
 python3 scripts/egis_matcher.py --self-test
 ```
 
-sanitizer 构建执行同一组 EH575 测试。introspection/umockdev 回放、真实 USB、fprintd 全链路和安装后包验证属于独立环境，当前不由合成门禁替代。
+CI 在普通构建和 sanitizer 构建中都先检查四组 EH575 测试是否属于 `unit-tests`，再运行一次完整的单元测试套件。`v5-match-once-miss` 和 `v5-match-once-hit` 用三组模板验证每对特征只匹配一次，分别覆盖六帧均未命中和首帧命中。`median-windows` 和 `stage2-pixels` 用插入排序作为参考，对照 512 种二值窗口和 16 组合成图像的像素及质量统计。`stage2-input` 用合成条纹图运行 NBIS，检查默认模式与 `shadow` 的质量统计和交给特征提取的输入是否一致。`quality-optin-routing` 覆盖拒绝帧清理、连续帧更新以及录入和验证使用不同输入策略的情况。
+
+`/egis0575/selection/complete` 用重复的合成纹理完成多次按压、抬指、特征提取、合并、模板回读和验证。可控时钟下，默认 NBIS 质量检查在检测到手指 150 ms 时通过，随后同一图案匹配成功。`/egis0575/verify/adaptive-*` 另测局部移动、提前检查失败、6 帧上限和跨操作清理。这些用例验证状态与时序，真实按压的识别率和耗时仍需实测。
+
+可选的性能测试使用 208×104 合成图像，每轮预热一帧后计时 100 帧。计时包含输入复制、3×3 中值去噪、对比度拉伸和脊线、噪点统计，不含 USB 采集、NBIS 细节点提取和特征匹配。对比时固定编译选项和 CPU 核心，多轮取中位数并核对校验和。CI 不设耗时门限。
+
+```sh
+EGIS0575_DISABLE_STRETCH=0 ./build-ci/tests/test-egis0575 -m perf -p /egis0575/perf/stage2-pixels
+```
+
+introspection/umockdev 回放、真实 USB、fprintd 全链路和安装后包验证属于独立环境，当前不由合成门禁替代。

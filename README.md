@@ -6,17 +6,45 @@
 > 上使用不同/未录入手指也得到 `fprintd verify-match`。确切根因尚未证实；
 > 该历史版本不安全，请勿依赖其进行安全认证，并保留密码等替代认证方式。
 > 本警告取代旧版“达到 KDE 解锁水准/安全已验证”的全局结论。报告针对历史
-> `0.2.2-1.1`；本轮检查时测试主机安装的 `0.2.2-10` 仅是该主机的版本快照，
-> 不代表读者的安装版本。`0.2.3` 变更尚未在测试主机系统安装，
-> 系统库与 PAM 未改动。独立 `build-check` + 新 v5 模板已有有限本机检查，但
-> 安全验收仍未完成；重新录入本身不是安全证明。历史统计不适用于新的
-> 预处理/匹配器，不构成 FAR 保证。
+> `0.2.2-1.1`；**当前用户已安装 `0.2.4-2`，反馈体验不错**。已有成功/未命中
+> 日志但没有逐次身份标签，仅属本机有限体验检查，不是 FAR/FRR 或安全验收。
+> **本次发布版本为 `0.2.5-1`（tag `egis0575-v0.2.5`）；尚无此版系统安装后的
+> 独立硬件/安全验收。**
+> 此前独立 `build-check` 检查时主机安装 `0.2.2-10`、`0.2.3` 尚未系统安装，
+> 且系统库与 PAM 未改动；这些是历史记录，不是当前状态。安全验收仍未完成；
+> 重新录入本身不是安全证明，历史统计不适用于新的预处理/匹配器。
 
 本项目为 EgisTec EH575 指纹传感器（Acer SFX14-41G 等机型）开发 Linux 驱动。
 驱动源码随本仓库分发（`libfprint/` 子树，含上游 libfprint 完整历史），逆向
 研究与工程决策留档 docs/，最终目标是产出可提交给
 [libfprint 上游](https://gitlab.freedesktop.org/libfprint/libfprint)的驱动；
 目前不能宣称达到安全解锁标准。
+
+## 0.2.5 更新摘要
+
+本次发布版本为 **`0.2.5-1`**，tag 为 **`egis0575-v0.2.5`**。
+真机体验反馈来自本机 `0.2.4-2`；尚无 0.2.5-1 系统安装后的独立硬件/安全验收。
+以下是实现改动，不把有限体验反馈当作新版验收。
+
+- **model-5 输入与模板**：新录入默认使用 103×52 warm-background signed-centered
+  输入，version-6 `(yyaay)` 模板记录 `raw`/`centered` tag；验证遵循已存策略。
+  兼容读取历史 v5（raw）与 legacy/v3，不自动迁移、删除或要求重录已有可读模板。
+  **降回 `0.2.3` 可能不能读取新 v6 模板**。
+- **录入池与定稿**：默认 10 个样本，`EGIS0575_ENGINE_SAMPLES` 可配 8..20。
+  通过 engine 提取与序列化的高相似候选仍入池并推进阶段；达到目标后执行
+  directed pool、priority/merge/finalize，保存合并后的 feature groups。
+- **图像性能**：优化 3×3 中值计算与两行缓冲、stretch 查表和复用直方图的脊线统计；
+  质量分类与特征提取复用 engine 输入。已有像素/统计等价合成测试，不据此承诺真机提速。
+- **验证与生命周期**：每个 probe/gallery pair 只匹配一次，早退、最终判定和日志
+  复用结果；修复首按就绪、`finger-needed`/`finger-present` 状态、retry 与 shutdown
+  收尾。默认 250ms settle、6-probe 上限及同一 pair 的 **660 分 / 5 票**不变。
+- **合法已存 group**：v5/v6 gallery 解析下限为 **5** 条 feature records，支持合法
+  合并 group；实时候选/probe 的质量下限仍为 **11**，验证门仍为 **660/5**。
+  尺寸、通道、长度、坐标及取向校验保留，不是降低实时接纳门。
+- **两项默认关闭的实验已包含**：`EGIS0575_ENROLL_SELECT=1` 只影响后续 v5 新录入；
+  `EGIS0575_ADAPTIVE_SETTLE=1` 仅用于 v5 verify，固定非空
+  `EGIS0575_FINGER_SETTLE_MS` 优先。rescue、native/shadow、AGC、feedback、second
+  chance 也默认关闭；不声称完整 Windows parity 或安全验收完成。
 
 ## 安装
 
@@ -25,10 +53,23 @@
   提供 `.deb` 与 `.rpm`（每个 `egis0575-v*` 标签自动构建发布）。当前 Debian
   打包的 `Version` 与 `Provides` 版本带 `1:` epoch，`.deb` 文件名不带 epoch
 - **本地开发**：`makepkg -f -i`（根目录 PKGBUILD，从工作树构建）
-- **模板升级边界**：v0.2.0 曾丢失取向字段；当前区分 **legacy/v3** 与
-  **engine/v5** 本地模板。旧 v1/v2 未标记预处理语义，与新管线不兼容，须报
-  `DATA_INVALID` 拒绝。不自动删除、迁移，也不读取用户原始指纹数据。只有用户
-  决定后才手动删除旧录入（如 `fprintd-delete`）并重新录入；这不代表误接受已修好。
+- **模板升级/降级边界**：v0.2.0 曾丢失取向字段；0.2.5 新 engine 模板为
+  **v6**，兼容读取历史 **engine/v5（raw）** 与 **legacy/v3**。
+  **降回 `0.2.3` 可能不能读取新 v6 模板**。升级不要求自动迁移、删除或重录
+  已有可读模板，也不读取用户原始指纹数据。旧 v1/v2 未标记预处理语义，仍以
+  `DATA_INVALID` 拒绝。只有用户决定替换不可读旧录入后才手动删除（如
+  `fprintd-delete`）并重录；这不代表误接受已修好。
+
+## 解锁时怎样按指纹
+
+启动和传感器自动恢复时先移开手指。驱动收到连续 3 帧合格的空闲图像后，
+就会通过 `finger-needed` 表示可以按压。此时把手指平放在传感器上，
+保持不动直到收到结果。检测到按压后，`finger-present` 会变为真。
+
+- 若提示按得太快（`verify-too-fast`），下次按住久一点。默认稳定等待为 250 毫秒。
+- 若提示移开后重试（`verify-remove-and-retry`），先完全抬起手指，再等传感器就绪。
+
+具体提示取决于 fprintd 和锁屏界面。请保留密码等备用认证方式。
 
 ## 当前状态与历史证据
 
@@ -40,18 +81,19 @@
 - **历史优化**：v0.2.1 同点拒绝阈值 650、230/500ms 空闲轮询；后续加入
   120ms 活跃轮询、250ms 稳定窗、内嵌校准恢复副本及 USB 自动挂起防护。
   旧跨 close 校准快路径已改为恢复 fallback；电源管理细节见故障排除。
-- **0.2.3 变更；安全验收未完成**：互为唯一最近邻、特征数
-  门、反馈/二次机会默认关闭、录入重试上限失败、背景门加固、v3 模板边界，以及
-  Windows 提取链和 v5 engine payload 已实现并有合成回归通过记录；新录入默认
-  v5。v5 matcher 已包含 DLL 普通分支和图像重采样 rescue，但 rescue 仅在验证期
-  显式开关下运行；原生 model-5 质量也仅以 shadow/native 试验开关提供。
-  两者都没有真机 FAR/FRR 或 Windows 会话验收。检查时测试主机安装的是
-  `0.2.2-10`，本轮未替换系统库或改动 PAM，`0.2.3` 变更尚未在该主机系统安装。
-  独立 `build-check` + 新 v5 模板已做有限本机检查，详情与验收限制见
-  [Local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)；
-  不能外推到 legacy/v3、其他机型或 Windows parity。
+- **当前本机体验（0.2.4-2）**：用户已系统安装并反馈体验不错；成功/未命中日志
+  没有逐次身份标签，仅是有限体验检查，不是 FAR/FRR 或安全验收。
+- **0.2.5-1 实现**：改动见上方[更新摘要](#025-更新摘要)。有合成回归覆盖与
+  通过记录，但尚无此版系统安装后的独立硬件/安全验收，不能借用 0.2.4-2 的
+  体验宣称新版验收通过。rescue、shadow/native 与两项选帧/自适应实验默认关闭。
+- **此前 0.2.3 / build-check（历史记录）**：互为唯一最近邻、特征数门、默认关闭
+  feedback/second chance、录入重试上限、背景门、v3 边界及 Windows 提取链/v5
+  payload 已有实现与合成回归记录。当时测试主机安装 `0.2.2-10`、`0.2.3` 尚未
+  系统安装，系统库与 PAM 未改动；独立 `build-check` + 新 v5 模板的有限本机
+  检查另见 [Local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)。
+  这些是历史范围，不是当前安装状态，不外推到 legacy/v3、其他机型或 Windows parity。
 
-### 0.2.3 变更与验证边界（测试主机尚未系统安装）
+### 已有加固与 0.2.5 实现边界（尚无安装后独立硬件验收）
 
 - **已知证据（legacy matcher）**：实际 C matcher 的合成特征复现中，多个 probe 点复用一个
   gallery 特征可得 **390 > 335**，关闭 second chance 也会发生。这只证明
@@ -78,15 +120,21 @@
   副本，否则 `last_session_cal`，adopted 首帧全 0/FF 则清缓存并有上限重读。
 - **engine/v5 是默认新录入路径**：`EGIS0575_ENGINE` 未设置或为空时选择 v5；
   精确 `=0` 才选择 legacy/v3，精确 `=1` 显式选择 v5，其他非空值告警后仍用 v5。
-  模板为 `(y aay)`，保存 model-5 feature payload；验证始终按已存模板类型分派，
-  不由该变量切换，不自动转换、迁移或删除现有模板，也不在两条路径间自动回退。
-  v5 不套用 legacy 的 335/150 或反馈/second chance。任一有效 probe 对 gallery 同时达到
-  `votes >= 5 && score >= 660` 即成功早退，否则最多收集 6 个 probe。已开始的
-  按压回合在抬指或帧回调检查到 1400ms 回合超时时收尾：有有效 probe 但无通过
-  pair（包括零票/低票）为 `NO_MATCH`，没有有效 probe 才为 `RETRY`；未接触的
-  idle verify 继续等待。1400ms 不是整个 action 的总期限。rescue 仅使用显式保留的
-  实时 probe 图像，从不序列化，与现有 v5 payload 兼容。录入仍是本地固定 12 阶段
-  与重叠拒绝策略，未完整移植 Windows 的 HIGHLY_SIMILARITY/REDUNDANT、选帧或合并。
+  新模板为 version 6 `(yyaay)`，第二字节记录 `raw`/`centered` 输入策略；历史 version 5
+  `(yaay)` 模板按 raw 兼容读取。新 v5 录入默认使用 centered 输入、10 个样本，
+  `EGIS0575_ENGINE_INPUT=raw|centered` 可做 A/B，`EGIS0575_ENGINE_SAMPLES` 可在
+  8..20 内覆盖。达到样本数后运行已用 pinned DLL 合成夹具对拍的 directed pool/
+  priority/merge/finalize，并把合并 feature groups 写入模板；通过 engine 提取和序列化
+  的 `HIGHLY_SIMILARITY` 对应候选仍入池并推进阶段。验证始终按已存模板类型分派，不由
+  环境变量切换，不自动转换、迁移或删除现有模板，也不在两条路径间自动回退。
+  v5 不套用 legacy 的 335/150 或 feedback/second chance。任一有效 probe 对 gallery
+  同时达到 `votes >= 5 && score >= 660` 即成功早退，否则最多收集 6 个 probe。已开始的
+  按压回合在抬指或帧回调检查到 1400ms 回合超时时收尾：有有效 probe 但无通过 pair
+  （包括零票/低票）为 `NO_MATCH`，没有有效 probe 才为 `RETRY`；未接触的 idle verify
+  继续等待。1400ms 不是整个 action 的总期限。rescue 仅使用显式保留的实时 probe 图像，
+  从不序列化，与现有 v5 payload 兼容。Windows 的完整 WinBio `REDUNDANT_*`、总尝试
+  状态以及 AE/反馈持久化仍未完整移植；v5 日志中的 `attempts`/`pooled` 只是 Linux
+  诊断计数，不是 Windows `MAX_ENROLL_TRY`/`CurrentEnrollNum` 的等价实现。
 - **合成回归结果**：驱动 `egis0575`、legacy matcher `egis0575-matcher`、engine
   提取/匹配/rescue `egis0575-engine`、原生质量 `egis0575-quality`、离线工具
   `--self-test` 及 Python `egis_matcher.py --self-test` 策略套件通过，单测套件
@@ -170,6 +218,12 @@ egis_matcher.py 的特征提取与 eval_sigfm 需 OpenCV，hwpoll 另需 pyusb�
   验证按已存模板类型分派，无需为 v5 验证重新设置此变量，也不因设置 `0` 回退到
   legacy。不会自动转换、迁移或删除模板；旧 v1/v2 仍报 `DATA_INVALID`，仅由用户
   决定后手动删除并重录。两条路径均未完成安全验收。
+- `EGIS0575_ENGINE_INPUT=raw|centered` — 仅影响后续 v5 新录入；默认 `centered`，
+  使用 warm-background signed-centered 103×52 输入。新模板记录该策略，历史 version 5
+  `(yaay)` 模板按 raw 读取。改变此变量不会转换已有模板。
+- `EGIS0575_ENGINE_SAMPLES=8..20` — v5 新录入的样本目标，默认 10；型号 5 的
+  Windows DLL 默认值和 WinBio 8..20 覆盖范围已有合成 pool/finalize 对拍，完整
+  WinBio 注册表及总尝试策略仍未移植。
 - `EGIS0575_ACTIVE_WIDTH` — 默认 103；本轮非默认宽度仅允许采集实验，
   enroll/verify 返回 `NOT_SUPPORTED`，v3/v5 固定默认几何（待验收）
 - `EGIS0575_SKIP_CALIBRATION=1` — 跳过校准上传走 EH577 式初始化（已知会全零帧，仅 A/B 用）
@@ -182,8 +236,19 @@ egis_matcher.py 的特征提取与 eval_sigfm 需 OpenCV，hwpoll 另需 pyusb�
 - `EGIS0575_DISABLE_STRETCH=1` — 关闭 stretch5 对比度增强
 - `EGIS0575_ENROLL_SIM_THRESHOLD` — 仅 legacy/v3 的录入同点重复拒绝阈值（默认 650；
   0 关闭。标定见 [enroll-sim-calibration.txt](docs/enroll-sim-calibration.txt)）
-- `EGIS0575_FINGER_SETTLE_MS` — 按压稳定窗（默认 250ms；调小解锁更快但
-  不稳定帧更多，A/B 用）
+- `EGIS0575_FINGER_SETTLE_MS` — 固定按压稳定窗，默认 250 ms。设为非空值时停用自适应检测。
+- `EGIS0575_ADAPTIVE_SETTLE=1` — 仅 v5 验证，已有模板可用。检测到手指后，若至少
+  3 帧在不少于 80 ms 内保持稳定，最早在 150 ms 提前做一次质量检查。若未命中且
+  手指仍在，250 ms 起按原流程继续。有效帧仍计入 6 帧上限，判决仍要求同一对特征
+  达到 5 票和 660 分。试用时请取消设置 `EGIS0575_FINGER_SETTLE_MS`。
+- `EGIS0575_ENROLL_SELECT=1` — 仅 v5 新录入。从首帧通过质量检查起，同次按压最多
+  看 3 帧，优先选有效特征分布更广的帧。正常抬指或处理帧时检测到 180 ms 窗口
+  到期就提前收尾。每次按压最多推进一个阶段，可能增加录入等待时间。已有模板不变。
+  详见[录入候选规则](docs/windows-enrollment.md#61-当前候选接纳与失败边界)。
+
+  以上两个 v5 实验均为 Linux 本地策略，默认关闭，独立设置且只接受精确的 `1`。
+  合成测试覆盖了选帧、模板回读和提前验证。实际解锁耗时与误拒、误受率仍需真机评估。
+
 - `EGIS0575_VERIFY_FEEDBACK=1` — 仅 legacy/v3，本轮策略默认 **OFF**，仅精确 `=1` 显式
   启用实验性内存回授（真机验收未完成，不表示已安装版本具有该默认值）。
   同一 probe 必须对原始 `n_enrolled` 帧严格通过且自身 ≥365；完全重复帧

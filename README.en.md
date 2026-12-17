@@ -6,15 +6,17 @@
 > `fprintd verify-match` with a different/un-enrolled finger on local `0.2.2-1.1`.
 > The exact cause is unproven; treat that build as unsafe. Retain a password or
 > another authentication method. This supersedes earlier desktop/KDE-grade or
-> “security verified” claims. The `0.2.2-10` installation recorded during these
-> checks is a test-host snapshot, not a statement about readers' installed versions.
-> The `0.2.3` changes and are not system-installed
-> on that test host; its system library and PAM are untouched. Limited local
-> build-check tests with a newly enrolled independent v5 template have completed;
-> see [local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks).
-> Acceptance remains incomplete. Neither re-enrollment nor these small checks
-> establish safety or FAR/FRR; historical statistics do not apply to the new
-> preprocessing/matcher.
+> “security verified” claims. **The user currently has `0.2.4-2` installed and
+> reports a good experience.** Success/no-match logs lack per-attempt identity
+> labels: this is a limited local experience check, not FAR/FRR or security acceptance.
+> **This release targets `0.2.5-1` (tag `egis0575-v0.2.5`); independent hardware/
+> security acceptance after system installation of this version is not available.**
+> Earlier independent `build-check` checks recorded host `0.2.2-10`, with `0.2.3`
+> not system-installed and the system library/PAM untouched. Those are historical
+> snapshots, not the current state; see
+> [local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks).
+> Acceptance remains incomplete. Re-enrollment is not proof of safety, and historical
+> statistics do not apply to the new preprocessing/matcher.
 
 This project develops a Linux driver for the EgisTec EH575 fingerprint sensor
 (found in the Acer SFX14-41G and similar machines). The source ships in this
@@ -23,6 +25,42 @@ reverse-engineering research and engineering decisions are documented in docs/.
 The goal is a driver submittable to
 [libfprint upstream](https://gitlab.freedesktop.org/libfprint/libfprint), not a
 claim that secure desktop unlock has already been achieved.
+
+## 0.2.5 update summary
+
+This release uses version **`0.2.5-1`**, tagged **`egis0575-v0.2.5`**. Hardware
+experience feedback comes from local `0.2.4-2`; independent hardware/security
+acceptance after system installation of 0.2.5-1 is not available. These are
+implementation changes, not new-version acceptance based on that limited feedback.
+
+- **Model-5 input and templates**: new enrollment defaults to 103×52 warm-background
+  signed-centered input. Version-6 `(yyaay)` templates store the `raw`/`centered`
+  tag, and verification follows that stored policy. Historical v5 (raw) and
+  legacy/v3 remain readable without automatic migration, deletion, or required
+  re-enrollment of readable templates. **Downgrading to `0.2.3` may make new v6
+  templates unreadable.**
+- **Enrollment pool and finalization**: 10 samples by default, configurable within
+  8..20 through `EGIS0575_ENGINE_SAMPLES`. Highly similar candidates that pass
+  engine extraction and serialization remain pooled and advance progress. The
+  target pool runs through directed pool, priority/merge/finalize and stores merged
+  feature groups.
+- **Image performance**: optimize 3×3 median computation and two-row buffering,
+  stretch lookup, and histogram-based ridge statistics; quality classification and
+  feature extraction reuse engine input. Synthetic pixel/statistics equivalence
+  tests do not establish an on-hardware speedup.
+- **Verification and lifecycle**: compute each probe/gallery pair once and reuse
+  results for early exit, final verdict and logs. Fix first-touch readiness,
+  `finger-needed`/`finger-present`, retry and shutdown cleanup. Default 250 ms
+  settling, the 6-probe cap and the same-pair **660 score / 5 votes** gate remain.
+- **Valid stored groups**: v5/v6 gallery parsing accepts **5** or more feature records
+  to support valid merged groups; live candidate/probe quality still requires
+  **11**, and verification still requires **660/5**. Size, channel, length,
+  coordinate and orientation checks remain; this is not a lower live-admission gate.
+- **Two included, default-off experiments**: `EGIS0575_ENROLL_SELECT=1` affects only
+  future v5 enrollment; `EGIS0575_ADAPTIVE_SETTLE=1` applies only to v5 verify, with
+  any nonempty fixed `EGIS0575_FINGER_SETTLE_MS` taking precedence. Rescue,
+  native/shadow, AGC, feedback and second chance also default off. This is not
+  complete Windows parity or completed security acceptance.
 
 ## Install
 
@@ -34,13 +72,29 @@ claim that secure desktop unlock has already been achieved.
   `Provides` version, but not in the `.deb` filename
 - **Local development**: `makepkg -f -i` (root PKGBUILD, builds from the
   working tree)
-- **Template upgrade boundary**: v0.2.0 once lost orientation data; current local
-  templates distinguish **legacy/v3** from **engine/v5**. Old v1/v2 templates do
-  not tag preprocessing semantics and are incompatible: reject with `DATA_INVALID`.
-  Never auto-delete, migrate, or read users' raw fingerprint data. Only after
-  the user decides should they manually delete the old enrollment (e.g.
-  `fprintd-delete`) and re-enroll; this does not establish that false acceptance
-  is fixed.
+- **Template upgrade/downgrade boundary**: v0.2.0 once lost orientation data.
+  New 0.2.5 engine templates use **v6**, while historical **engine/v5 (raw)** and
+  **legacy/v3** remain readable. **Downgrading to `0.2.3` may make new v6 templates
+  unreadable.** Upgrading requires no automatic migration, deletion or re-enrollment
+  of readable templates, and does not read users' raw fingerprint data. Old v1/v2
+  still lack preprocessing tags and return `DATA_INVALID`. Only if the user decides
+  to replace an unreadable old enrollment should they manually delete it (e.g.
+  `fprintd-delete`) and re-enroll; that does not establish that false acceptance is fixed.
+
+## Using the sensor to unlock
+
+Keep your finger off the sensor during startup and automatic recovery. After
+three consecutive usable idle frames, the driver signals readiness through
+`finger-needed`. Place your finger flat on the sensor and hold it still until
+you get a result. `finger-present` becomes true when the driver detects contact.
+
+- For `verify-too-fast`, hold your finger a little longer on the next try.
+  The default settling time is 250 ms.
+- For `verify-remove-and-retry`, lift your finger completely and wait for the
+  sensor to be ready again.
+
+The prompts you see depend on fprintd and your lock screen. Keep a password
+or another authentication method available.
 
 ## Current status and historical evidence
 
@@ -55,25 +109,27 @@ claim that secure desktop unlock has already been achieved.
   embedded calibration recovery, and USB autosuspend protection. The old
   cross-close calibration fast path is now recovery fallback only; see
   Troubleshooting for power management.
-- **0.2.3 changes; security acceptance is incomplete**:
-  reciprocal unique nearest neighbors, feature-count gates, default-off
-  feedback/second chance, bounded enrollment retries, background safeguards,
-  the v3 boundary, the Windows extraction chain, and v5 engine payloads are
-  implemented with recorded synthetic regression passes; new enrollment defaults
-  to v5. The v5 matcher includes the DLL ordinary branch and an explicitly opt-in
-  image-resampling rescue branch during verify; native model-5 quality is also
-  available only as explicit shadow/native experiments.
-  Local build-check tests used a newly enrolled independent v5 template with
-  `EGIS0575_ENGINE=1` on a DMI-checked Acer Swift SFX14-41G/EH575. The baseline
-  kept the default NBIS gate and rescue/native/AGC/feedback/second chance off;
-  separate shadow and rescue-ON checks do not complete acceptance. See
-  [local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)
-  for labeled outcomes and control limitations. These are not FAR/FRR, Windows
-  parity, SF314-43/-59 acceptance, or legacy/v3 validation. At the time of those
-  checks the test host used `0.2.2-10`; its system library and PAM were untouched.
-  The `0.2.3` changes are not system-installed on that host.
+- **Current local experience (0.2.4-2)**: the user has this version system-installed
+  and reports a good experience. Success/no-match logs lack per-attempt identity
+  labels; this is a limited experience check, not FAR/FRR or security acceptance.
+- **0.2.5-1 implementation**: see the [update summary](#025-update-summary).
+  Synthetic regression coverage and pass records exist, but independent hardware/
+  security acceptance after system installation of this version is unavailable.
+  The 0.2.4-2 experience cannot establish acceptance of the new build. Rescue,
+  shadow/native, selection and adaptive settling default off.
+- **Earlier 0.2.3 / build-check (historical record)**: reciprocal-unique matching,
+  feature-count gates, default-off feedback/second chance, bounded enrollment
+  retries, background guards, the v3 boundary and Windows extraction/v5 payloads
+  had implementation and synthetic regression records. Independent checks used a
+  new v5 template with `EGIS0575_ENGINE=1` on a DMI-checked Acer Swift SFX14-41G/EH575.
+  The baseline kept NBIS and rescue/native/AGC/feedback/second chance off; separate
+  shadow and rescue-ON checks did not complete acceptance. The host then used
+  `0.2.2-10`, with `0.2.3` not system-installed and its system library/PAM untouched.
+  See [local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)
+  for the historical outcomes and control limits, separate from current feedback.
+  These are not FAR/FRR, Windows parity, SF314-43/-59 or legacy/v3 acceptance.
 
-### 0.2.3 changes and evidence boundary (not system-installed on the test host)
+### Existing hardening and 0.2.5 implementation boundary (no independent post-install hardware acceptance)
 
 - **Observed evidence (legacy matcher)**: with synthetic features in the actual C
   matcher, many probe points reusing one gallery feature can score **390 > 335**,
@@ -112,11 +168,18 @@ claim that secure desktop unlock has already been achieved.
   frame of all 0/FF clears caches and resumes bounded re-reads.
 - **Engine/v5 is the default for new enrollment**: unset or empty `EGIS0575_ENGINE`
   selects v5; only exact `=0` selects legacy/v3, exact `=1` explicitly selects v5,
-  and other nonempty values warn and use v5. It stores model-5 feature payloads in
-  `(y aay)`. Verification always dispatches by stored template type, not this
-  variable. Existing templates are never automatically converted, migrated, or
-  deleted, and there is no automatic fallback between the two paths. V5 does not
-  use the legacy 335/150, feedback, or second-chance rules.
+  and other nonempty values warn and use v5. New templates use version 6 `(yyaay)`;
+  the second byte records the `raw`/`centered` input policy. Historical version 5
+  `(yaay)` templates are read as raw. New v5 enrollment defaults to centered input
+  and 10 samples; `EGIS0575_ENGINE_INPUT=raw|centered` provides a controlled A/B,
+  and `EGIS0575_ENGINE_SAMPLES` can override the target within 8..20. Once the
+  target is reached, the driver runs the pinned-DLL-tested directed pool,
+  priority/merge, and finalize path and stores the resulting feature groups. A
+  candidate that passes engine extraction and serialization but is highly similar
+  remains pooled and advances progress. Verification always dispatches by stored
+  template type, not this variable. Existing templates are never automatically
+  converted, migrated, or deleted, and there is no automatic fallback between the
+  two paths. V5 does not use the legacy 335/150, feedback, or second-chance rules.
   Any valid probe/gallery pair meeting `votes >= 5 && score >= 660` succeeds
   immediately; otherwise at most 6 probes are collected. An opened press turn
   finalizes on lift or when a frame callback detects the 1400 ms turn timeout:
@@ -124,8 +187,9 @@ claim that secure desktop unlock has already been achieved.
   no valid probe means `RETRY`. Untouched idle verify keeps waiting; 1400 ms is
   not a whole-action deadline. Rescue uses explicitly retained live probe images
   only, never serializes them, and remains compatible with existing v5 payloads.
-  Enrollment still uses local fixed 12-stage/overlap-rejection rules, not the full
-  Windows HIGHLY_SIMILARITY/REDUNDANT, frame-selection, or merge policy.
+  The complete WinBio `REDUNDANT_*`, total-attempt, and AE/feedback persistence
+  behavior is still not fully ported. The v5 `attempts`/`pooled` log fields are Linux
+  diagnostics, not a claimed Windows `MAX_ENROLL_TRY`/`CurrentEnrollNum` mapping.
 - **Synthetic regression results**: driver `egis0575`, legacy matcher
   `egis0575-matcher`, engine extraction/matcher/rescue `egis0575-engine`, native
   quality `egis0575-quality`, offline evaluator `--self-test`, and Python
@@ -232,6 +296,13 @@ data: **do not upload them**; share only sanitized, non-biometric diagnostics.
   and re-enrollment only after the user decides. Limited local v5 checks do not
   complete security acceptance or validate legacy/v3; see
   [local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks).
+- `EGIS0575_ENGINE_INPUT=raw|centered` — affects future v5 enrollment only;
+  `centered` is the default and uses warm-background signed-centered 103×52 input.
+  New templates record the policy; historical version-5 `(yaay)` templates are read
+  as raw. Changing this variable does not convert existing templates.
+- `EGIS0575_ENGINE_SAMPLES=8..20` — v5 enrollment target, default 10. The model-5
+  DLL default and WinBio 8..20 range have synthetic pool/finalize coverage; the full
+  WinBio registry and total-attempt policy are not ported.
 - `EGIS0575_ACTIVE_WIDTH` — default 103; this repair permits nondefault width
   only for capture experiments. Enroll/verify return `NOT_SUPPORTED`; v3/v5 use
   fixed default geometry (validation pending)
@@ -249,8 +320,26 @@ data: **do not upload them**; share only sanitized, non-biometric diagnostics.
 - `EGIS0575_ENROLL_SIM_THRESHOLD` — legacy/v3-only enrollment same-spot reject threshold
   (default 650; 0 disables; calibration in
   [enroll-sim-calibration.txt](docs/enroll-sim-calibration.txt))
-- `EGIS0575_FINGER_SETTLE_MS` — press-settle window (default 250 ms;
-  smaller unlocks faster at the cost of more unstable frames; A/B knob)
+- `EGIS0575_FINGER_SETTLE_MS` — fixed settling time, 250 ms by default. Any
+  nonempty value disables adaptive settling.
+- `EGIS0575_ADAPTIVE_SETTLE=1` — v5 verification, including existing templates.
+  With at least 3 stable frames spanning 80 ms or more, the driver can run one
+  early quality check as soon as 150 ms after detecting contact. If there is
+  no match and contact continues, normal checks resume at 250 ms. A usable
+  early probe counts toward the 6-probe limit. The same pair still needs at
+  least 5 votes and a score of 660. Leave `EGIS0575_FINGER_SETTLE_MS` unset.
+- `EGIS0575_ENROLL_SELECT=1` — new v5 enrollments only. Starting with the first
+  frame to pass the quality gate, consider up to 3 frames per press and prefer
+  wider coverage by usable features. Selection ends early on a confirmed lift
+  or when frame processing detects that the 180 ms window has elapsed. This
+  can add enrollment time. Each press advances at most one stage. Existing
+  templates are unchanged. See [candidate admission](docs/windows-enrollment.en.md#61-current-candidate-admission-and-failure-boundaries).
+
+  Both v5 experiments are Linux policies. Each defaults off and requires an
+  exact `1`. Synthetic tests cover selection, template readback and early
+  verification. Unlock latency and false rejection and acceptance rates still
+  need hardware measurements.
+
 - `EGIS0575_VERIFY_FEEDBACK=1` — legacy/v3 only; repair policy defaults **OFF**; only exact
   `=1` explicitly enables experimental in-memory feedback (hardware validation
   pending; not a claim about the installed version's defaults). The same probe

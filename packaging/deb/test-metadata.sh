@@ -61,6 +61,9 @@ check_metadata 0.2.0 amd64 \
 check_metadata 0.2.1 arm64 \
   '1:1.94.100+egis0575.0.2.1-1' \
   'libfprint-egis0575_1.94.100+egis0575.0.2.1-1_arm64.deb'
+check_metadata 0.2.5 amd64 \
+  '1:1.94.100+egis0575.0.2.5-1' \
+  'libfprint-egis0575_1.94.100+egis0575.0.2.5-1_amd64.deb'
 
 if ! command -v dpkg >/dev/null 2>&1; then
   printf 'SKIP: dpkg version validation/comparison (not installed)\n'
@@ -69,4 +72,4 @@ if ! command -v dpkg-deb >/dev/null 2>&1; then
   printf 'SKIP: dpkg-deb build/field validation (not installed)\n'
 fi
 [ "$failures" -eq 0 ] || exit 1
-printf 'PASS: generated control fields and epoch-free .deb filenames (2 cases)\n'
+printf 'PASS: generated control fields and epoch-free .deb filenames (3 cases)\n'

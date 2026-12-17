@@ -1,10 +1,19 @@
 # Windows 引擎管线逐函数移植与对拍（v3.7.1.1，型号 5）
 
+> Linux 本次发布版本：**`0.2.5-1`（tag `egis0575-v0.2.5`）**；尚无此版系统安装后
+> 的独立硬件/安全验收。
+> 当前用户已安装 `0.2.4-2`，反馈体验不错；成功/未命中日志缺少逐次身份标签，
+> 仅是本机有限体验检查，不是 FAR/FRR 或安全验收。此前独立 `build-check` 记录
+> 与当前反馈分开保留在 §8；本文不包含新的 Windows 驱动调查。
+>
 > 状态：**特征提取链路、v5 普通 matcher 与图像重算 rescue 已有合成 DLL 对拍覆盖**；
 > 驱动只在显式 `EGIS0575_ENGINE_RESCUE=1` 时为 v5 验证保留 probe 图像并启用
 > rescue，默认仍关闭。原生图像质量分类器也已移植为显式 `shadow`/`native` 试验开关，
-> 未完成真机 FAR/FRR 或 Windows 会话验收。本文件区分可重复的仓库回归、DLL 合成
-> 对拍和真实设备证据，不把局部移植写成完整 parity；英文版待补。
+> 未完成真机 FAR/FRR 或 Windows 会话验收。0.2.5 的输入改动基于此前已记录的
+> Issue #1 两台 SF314-43 反馈，将 v5 新录入默认输入从 sensor raw 改为 warm-background signed-centering
+> 的 103×52 帧；这与当前 Linux Stage-2 输入一致，但 Windows 调用方是否在
+> `AcceptSampleData` 前使用完全相同的变换仍是未知。本文件区分可重复的仓库回归、
+> DLL 合成对拍和真实设备证据，不把局部移植写成完整 parity；英文版待补。
 >
 > 背景：2026-12-05 真机诊断证明，此前随 v0.2.1 发布的 `egis0575-matcher.c`
 > **不是** Windows 引擎的算法移植（只借用了 DLL 的系数表，算法结构是在离线数据集
@@ -87,8 +96,11 @@ gallery 顺序配对、碰撞替换、角度/位置模式、未匹配扣分，�
 合成对拍，不是真机 FAR/FRR 证明。本轮另有受限的本机验证，见 §8；它不证明
 救援分支已触发或优于关闭配置。
 
-驱动的 v5 验证默认仍只保留 feature records；设置 `EGIS0575_ENGINE_RESCUE=1`
-才调用 `egis0575_e_extract_live()` 并把单次实时 probe 图像上下文传给 matcher。
+驱动的 v5 验证按已存模板策略准备 **103×52 engine 输入**：v6 遵循其
+`raw`/`centered` tag，历史 v5 按 raw；只有新录入默认 centered。它不把 NBIS 的
+208×104 stretch 输出再喂给 engine。设置 `EGIS0575_ENGINE_RESCUE=1` 才调用
+`egis0575_e_extract_live()` 并把
+单次实时 probe 图像上下文传给 matcher。
 该上下文从不序列化，不需要 gallery 图像，与现有 v5 payload 兼容。rescue 不会降低
 `votes >= 5 && score >= 660`，不会改变录入模板格式，也不会替代真机验收。
 
@@ -96,6 +108,13 @@ v5 验证在任一有效 probe 对任一 gallery 帧同时达到 5/660 时立即
 最多收集 6 个 probe。已开始的按压回合在抬指或帧回调触发 1400ms 回合超时时收尾：
 有有效 probe 但无通过 pair（包括零票/低票）为 `NO_MATCH`，没有有效 probe 才为
 `RETRY`；尚未接触的 idle verify 继续等待。1400ms 不是整个 action 的总期限。
+
+0.2.5 每个 probe/gallery pair 只匹配一次，早退、最终判定和日志共用结果。合法已存
+v5/v6 gallery group 的解析下限为 **5** 条 feature records；实时 engine 候选/probe
+质量下限仍为 **11**，同一 pair 的 **660/5** 门不变，其他 payload 边界校验保留。
+已包含的 adaptive settle 仅用于 v5 verify、默认关闭，固定非空
+`EGIS0575_FINGER_SETTLE_MS` 优先；录入选帧是独立的默认关闭实验，只影响后续
+新录入，不修改已有模板。这些有合成覆盖，但不是 0.2.5 真机收益或安全验收。
 
 ## 6. 证据索引
 
@@ -118,7 +137,12 @@ v5 验证在任一有效 probe 对任一 gallery 帧同时达到 5/660 时立即
 | 同指跨按压（0043 vs 0074） | **788（历史 fresh-instance 对拍）** | **773 / 10 votes** |
 | 异指（0043 vs 0398，左食指） | **0** | **0** |
 
-上表保留历史离线测量与合成边界参考，不能作为当前 matcher 的回归期望或把分数与 DLL 等同。当前 v5 模板仍保存 feature records；rescue 仅在验证期显式保留实时 probe 图像上下文时可用。rescue 已有合成 DLL 对拍，但没有真机 FAR/FRR 或 Windows 会话验收。
+上表保留历史离线测量与合成边界参考，不能作为当前 matcher 的回归期望或把分数与 DLL 等同。
+0.2.5 新模板是 version-6 `(yyaay)`，保存 pool/finalize 输出的 merged feature groups；
+**每个合并 group 内仍是 feature records**，不是序列化的 probe 图像，也不是 Windows
+注册表 blob。历史 version-5 模板的逐帧 payload 仍可读取。
+rescue 仅在验证期显式保留实时 probe 图像上下文时可用；已有合成 DLL 对拍，但没有
+真机 FAR/FRR 或 Windows 会话验收。
 
 要点与勘误：
 
@@ -138,27 +162,53 @@ v5 验证在任一有效 probe 对任一 gallery 帧同时达到 5/660 时立即
 - 目标帧数：型号 5 默认 **10**；注册表 `Minimum Fingerprint Samples`（8..20）
   覆盖后按模式 −1/−2。
 - 逐帧评估 `FUN_180005b10` 返回 1=IMAGE_OK（入池）、3=HIGHLY_SIMILARITY
-  （计数不入池）、4=REDUNDANT_ACCEPT、2=触发合并。
+  （pinned DLL 实跑显示仍入池，池计数继续增加）、4=REDUNDANT_ACCEPT、2=触发合并。
+  这一区分来自十帧 deterministic pool 夹具；完整 WinBio 的 REDUNDANT 参数和总尝试
+  状态仍需更多证据。
 - 合并 `FUN_18000f0f0`：对池内每帧，若有效记录数 ≥ cfg[0x16]=5，则用
   `FUN_18000ec70` 把该帧记录**原样拼接**进合并块（头 0x145），不是坐标融合；
   外层再经 `FUN_180004ec0` 加 0x44/长度/0x45 封装与混淆（真机 trace 169959 字节）。
+  当前 C port 的 directed graph、priority、merge 和 170000-byte budget 已接入
+  finalize API，并用 pinned DLL 的 identical/separated synthetic fixtures 对拍：
+  12-feature merged group 的 feature payload 为 839 bytes，SHA-256
+  `7b43be59c1d9ba2634263bc0c5ab0ddda5e0a0203004af1657579d72a275dfb3`。
 
-因此两者仅在「多帧特征集」结构上类似：本地录入固定 12 阶段并使用同位置重叠门，未复刻 Windows 的 HIGHLY_SIMILARITY / REDUNDANT 计数、选帧或合并策略。当前 v5 的特征记录匹配已按 `ab80` 普通分支接入，驱动还增加了单个 probe 达到既定 5/660 门时的成功早退。固定 `660/5`
-是本地 fail-closed 判决，不等于 Windows 自适应阈值状态机；`a6c0` rescue 现已
-在纯合成输入上对拍，但默认关闭，且不代表完整 Windows 录入或安全 parity。
+当前驱动 v5 默认使用 model-5 的 10 个样本（`EGIS0575_ENGINE_SAMPLES` 可覆盖
+8..20），相似但提取/序列化成功的候选继续入池；日志还记录 post-Stage-2 `attempts`
+和当前 `pooled` 数量，但这两个字段是 Linux 诊断，不是 Windows `MAX_ENROLL_TRY` 或
+`CurrentEnrollNum` 的定案映射；达到目标后输出 version-6 `(yyaay)`
+模板中的一个或多个 merged feature groups。same-placement helper 仍保留
+`score >= 240`、`votes >= 2`、严格平移/旋转边界，用于诊断和候选路径保护，不再把
+相似返回码当作拒绝。验证的 feature-record matcher 已按 `ab80` 普通分支接入，单个
+probe 达到既定 5/660 门时成功早退；`a6c0` rescue 已在纯合成输入上对拍但默认关闭。
+这证明的是明确夹具上的 pool/finalize 路径，不是完整 Windows WinBio enrollment parity
+或安全验收；AE/feedback 持久化也仍未移植。
+
+0.2.5 新 v6 模板记录 `raw`/默认 `centered` 输入 tag；兼容读取历史 v5（raw），
+legacy/v3 也继续按自身格式验证。**降回 `0.2.3` 可能不能读取新 v6 模板**。
+升级不要求迁移、删除或重录已有可读模板，不在 engine 与 legacy 之间自动回退；
+这不是 Windows 注册表 blob 的格式兼容性，也不是安全验收。
 
 ## 8. Local hardware checks
 
-本轮只在 **Acer Swift SFX14-41G / EH575** 上运行本地 `build-check` 的独立
-`enroll` / `verify` 示例，显式使用 `EGIS0575_ENGINE=1` 新录入 v5 测试模板。
-这些检查使用的历史构建默认仍为 legacy/v3 录入；`0.2.3` 变更改为
-新录入默认 v5，验证仍按模板格式分派。以下结果不覆盖 legacy/v3，也不等于
-issue #1 的 SF314-43 或 PR #3 的 SF314-59 已通过验收。检查时该测试主机的
-系统 fprintd 使用未改动的 `0.2.2-10` 包，此版本号仅是该主机的历史快照，
-不代表读者的安装版本。`0.2.3` 变更尚未在测试主机系统安装，安全验收未完成；
-本轮没有改写现有系统模板或修改 PAM。
+### 当前系统安装的 0.2.4-2（本机有限体验检查）
 
-| 配置 | 本轮观察 | 限制 |
+用户当前已安装 **`0.2.4-2`**，明确反馈体验不错；已有成功与未命中日志，但没有
+逐次按压的身份标签，不能据此把每次 MATCH/NO-MATCH 归为真接受/误拒/误受，
+也不能计算 FAR/FRR 或宣称安全验收。**本次 `0.2.5-1` 尚无系统安装后的独立
+硬件/安全验收**；下述独立构建记录不是 0.2.5 真机结果，也不覆盖两项默认关闭的新实验。
+
+### 此前独立 build-check（历史记录）
+
+此前检查只在 **Acer Swift SFX14-41G / EH575** 上运行本地 `build-check` 的独立
+`enroll` / `verify` 示例，显式使用 `EGIS0575_ENGINE=1` 新录入 v5 测试模板。
+这些历史构建默认仍为 legacy/v3 录入；当时 `0.2.3` 变更改为新录入默认 v5，
+验证按模板格式分派。以下历史结果不覆盖 legacy/v3，也不等于 issue #1 的
+SF314-43 或 PR #3 的 SF314-59 已通过验收。当时系统 fprintd 使用未改动的
+`0.2.2-10` 包、`0.2.3` 尚未系统安装；该主机快照不代表当前状态或读者的安装版本。
+当时没有改写现有系统模板或修改 PAM，安全验收未完成。
+
+| 历史独立构建配置 | 历史观察（非 0.2.4-2/0.2.5 结果） | 限制 |
 |---|---|---|
 | v5、默认 NBIS 质量门，rescue/native/AGC/feedback/second chance 关闭 | 用户确认 6 次同指 MATCH、4 次异指 NO-MATCH；5 次成功只用 1 个 probe，另一次用 2 个 | 小样本功能检查，不是 FAR/FRR、跨设备或完整系统认证验收 |
 | quality=shadow，其他实验开关关闭 | 共 5 次 MATCH、6 次 NO-MATCH；5 张成功帧的原生类别为 `5,2,4,4,4`，均非 3；用户另指出一次靠右同指 no-match | 未取得全部按压身份标签，不据此计算识别率；shadow 不改变接纳规则 |
@@ -183,7 +233,8 @@ Linux 当前实验 native 门没有该会话条件。定位锚为本地保留反
 完整的采集到 `AcceptSampleData` 交接。真实输入、预处理和调用策略的对应关系仍需
 核对，尚不能把分类分歧归因于会话条件、像素极性或移植错误中的任何一项。
 
-**当前决策：继续保留默认质量路由，rescue、native、AGC、feedback、second chance
-均默认关闭。** 本轮未测试 native 替换或 AGC，用户暂不继续实验。原始帧、模板、
-完整日志及 DLL 不随提交发布；这些有限观察不撤销历史误接受警告，也不构成安全
-验收、活体能力或 Windows parity 声明。
+**当前决策：继续保留默认质量路由，rescue、native/shadow、AGC、feedback、second
+chance、adaptive settle 与录入选帧均默认关闭。** 上述历史检查未测试 native 替换
+或 AGC，用户暂不继续开关实验；0.2.4-2 的有限体验也不证明两项新实验的收益。
+原始帧、模板、完整日志及 DLL 不随提交发布；这些观察不撤销历史误接受警告，
+也不构成安全验收、活体能力或 Windows parity 声明。

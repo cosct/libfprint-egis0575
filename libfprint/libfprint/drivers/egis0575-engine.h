@@ -147,6 +147,52 @@ typedef struct
   int rescued;
 } Egis0575EMatchResult;
 
+/* Model-5 enrollment same-placement thresholds from FUN_18000d110's config:
+ * cfg[0x1d] = 5, cfg[0x1e] = 240. */
+#define EGIS0575_E_ENROLL_SAME_SCORE 240
+#define EGIS0575_E_ENROLL_SAME_MIN_VOTES 2
+#define EGIS0575_E_ENROLL_SAME_SHIFT 20
+#define EGIS0575_E_ENROLL_SAME_ROTATION 20
+
+/* Compare one candidate press with a stored enrollment frame using the
+ * Windows same-placement predicate (FUN_18000d110). Returns 1 for same spot,
+ * 0 otherwise, or -1 on invalid input/allocation failure. Optional match data
+ * reports the ordinary DLL matcher result. Neither frame is modified. */
+int egis0575_e_enroll_same_placement (const Egis0575EFeatureSet *gallery,
+                                     const Egis0575EFeatureSet *candidate,
+                                     Egis0575EMatchResult *match_out);
+
+typedef enum
+{
+  EGIS0575_E_ENROLL_ACCEPT,
+  EGIS0575_E_ENROLL_HIGHLY_SIMILAR_POOLED,
+  EGIS0575_E_ENROLL_MATCH_FAILED,
+} Egis0575EEnrollDecision;
+
+/* Compare a candidate with every already-pooled frame. A high-similarity
+ * candidate is still admitted, matching the observed D500 return-3 path. */
+Egis0575EEnrollDecision egis0575_e_enroll_decide (
+                                     const Egis0575EFeatureSet *gallery,
+                                     int gallery_count,
+                                     const Egis0575EFeatureSet *candidate,
+                                     Egis0575EMatchResult *best_match_out);
+
+/* Model-5 enrollment uses ten samples by default. The Windows registry can
+ * raise or lower the accepted sample count within 8..20; the port keeps the
+ * same bounded range for a caller-side policy override. Finalization applies
+ * the DLL's directed match graph, merge and 170000-byte feature budget
+ * (bfc0/d500/cee0/d2c0/cab0/c7e0/c570/c0f0). Input frames are not modified.
+ * Output contains only serializable groups with at least five oriented
+ * features; free each group's features and the returned array. Failure leaves
+ * both outputs empty. */
+#define EGIS0575_E_ENROLL_SAMPLES 10
+#define EGIS0575_E_ENROLL_MIN_SAMPLES 8
+#define EGIS0575_E_ENROLL_MAX_SAMPLES 20
+#define EGIS0575_E_ENROLL_MAX_FEATURES 4096
+#define EGIS0575_E_ENROLL_MAX_BYTES 170000
+int egis0575_e_enroll_finalize (const Egis0575EFeatureSet *frames, int n_frames,
+                               Egis0575EFeatureSet **groups_out, int *n_groups_out);
+
 /* Match one gallery against one probe. Only the live probe needs an image for
  * the DLL's rescue branch; persisted v5 gallery records remain sufficient.
  * Neither input is modified. An absent image selects the feature-only branch.

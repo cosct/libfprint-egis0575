@@ -13,6 +13,8 @@
 static int test_classify103 (const uint8_t *raw, Egis0575QResult *result);
 static int test_extract (const uint8_t *raw, Egis0575EFeatureSet *set);
 static int test_extract_live (const uint8_t *raw, Egis0575EFeatureSet *set);
+static int test_match (const Egis0575EFeatureSet *gallery, const Egis0575EFeatureSet *probe, int *votes);
+#define egis0575_e_match test_match
 #define egis0575_q_classify103 test_classify103
 #define egis0575_e_extract test_extract
 #define egis0575_e_extract_live test_extract_live
@@ -26,12 +28,23 @@ static void test_transfer_submit (FpiUsbTransfer *transfer, guint timeout,
                                   GCancellable *cancellable, FpiUsbTransferCallback callback,
                                   gpointer user_data);
 static void test_ssm_jump_delayed (FpiSsm *ssm, int state, int delay);
+
+/* Advance only the driver's clock for deterministic frame sequences. */
+static gint64 frame_time;
+static gint64
+test_monotonic_time (void)
+{
+  return frame_time ? frame_time : g_get_monotonic_time ();
+}
+
+#define g_get_monotonic_time test_monotonic_time
 #define fpi_ssm_jump_to_state_delayed test_ssm_jump_delayed
 #define fpi_device_get_usb_device test_usb_device
 #define g_usb_device_claim_interface test_claim_interface
 #define g_usb_device_release_interface test_release_interface
 #define fpi_usb_transfer_submit test_transfer_submit
 #include "../libfprint/drivers/egis0575.c"
+#undef g_get_monotonic_time
 #undef fpi_ssm_jump_to_state_delayed
 #undef fpi_device_get_usb_device
 #undef g_usb_device_claim_interface
@@ -40,9 +53,18 @@ static void test_ssm_jump_delayed (FpiSsm *ssm, int state, int delay);
 #undef egis0575_q_classify103
 #undef egis0575_e_extract
 #undef egis0575_e_extract_live
+#undef egis0575_e_match
 
 static int quality_override = G_MININT;
-static guint quality_calls, extract_calls, extract_live_calls;
+static const Egis0575EFeatureSet *extract_override;
+static guint quality_calls, extract_calls, extract_live_calls, match_calls;
+
+static int
+test_match (const Egis0575EFeatureSet *gallery, const Egis0575EFeatureSet *probe, int *votes)
+{
+  match_calls++;
+  return egis0575_e_match (gallery, probe, votes);
+}
 
 static int
 test_classify103 (const uint8_t *raw, Egis0575QResult *result)
@@ -61,6 +83,12 @@ static int
 test_extract (const uint8_t *raw, Egis0575EFeatureSet *set)
 {
   extract_calls++;
+  if (extract_override)
+    {
+      *set = *extract_override;
+      set->features = g_memdup2 (set->features, set->count * sizeof (*set->features));
+      return 0;
+    }
   return egis0575_e_extract (raw, set);
 }
 
@@ -290,6 +318,153 @@ test_snapshot_signed (void)
     g_assert_cmpuint (img->data[i], ==, 98);
 }
 
+/* Slow reference for both passes. Each window reads unmodified pixels. */
+static guint8
+reference_median (const guint8 *center, gint stride)
+{
+  guint8 sorted[9];
+  guint n = 0;
+
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++)
+      {
+        guint8 v = center[y * stride + x];
+        guint i = n++;
+
+        while (i && sorted[i - 1] > v)
+          {
+            sorted[i] = sorted[i - 1];
+            i--;
+          }
+        sorted[i] = v;
+      }
+  return sorted[4];
+}
+
+static void
+test_median_windows (void)
+{
+  g_autoptr(FpImage) img = fp_image_new (3, 3);
+
+  for (guint mask = 0; mask < 512; mask++)
+    {
+      guint8 expected[9];
+
+      for (guint i = 0; i < 9; i++)
+        expected[i] = img->data[i] = (mask & (1u << i)) ? 255 : 0;
+      expected[4] = reference_median (expected + 4, 3);
+      denoise_snapshot_median3x3 (img);
+      g_assert_cmpmem (img->data, 9, expected, 9);
+    }
+}
+
+static void
+check_stage2_pixels (guint w, guint h, guint pattern, gboolean disabled)
+{
+  g_autoptr(FpImage) img = fp_image_new (w, h);
+  g_autofree guint8 *expected = g_malloc (w * h);
+  guint histogram[256] = { 0 };
+  guint lo, hi, p5, p99, ridge, expected_ridge = 0, noise = 0, interior = 0;
+
+  for (guint i = 0; i < w * h; i++)
+    {
+      guint v = (i * 17 + i / w * 29 + (i % 31) * 3) & 0xff;
+
+      if (pattern == 1)
+        v = 179;
+      else if (pattern == 2)
+        v = i % 2 ? 180 : 179;
+      else if (pattern == 3)
+        v = i % 113 ? 180 : 0;
+      img->data[i] = expected[i] = v;
+    }
+  for (guint y = 1; y + 1 < h; y++)
+    for (guint x = 1; x + 1 < w; x++)
+      expected[y * w + x] = reference_median (img->data + y * w + x, w);
+  denoise_snapshot_median3x3 (img);
+  g_assert_cmpmem (img->data, w * h, expected, w * h);
+
+  for (guint i = 0; i < w * h; i++)
+    histogram[expected[i]]++;
+  lo = histogram_percentile_value (histogram, w * h, 5);
+  hi = histogram_percentile_value (histogram, w * h, 99);
+  for (guint i = 0; i < w * h; i++)
+    {
+      if (!disabled && hi > lo)
+        {
+          guint v = CLAMP (expected[i], lo, hi) - lo;
+
+          expected[i] = 20 + (v * 225 + (hi - lo) / 2) / (hi - lo);
+        }
+      expected_ridge += expected[i] < 180;
+    }
+  ridge = enhance_snapshot_image_stretch5 (img, &p5, &p99);
+  g_assert_cmpuint (p5, ==, lo);
+  g_assert_cmpuint (p99, ==, hi);
+  g_assert_cmpuint (ridge, ==, expected_ridge);
+  g_assert_cmpmem (img->data, w * h, expected, w * h);
+
+  for (guint y = 1; y + 1 < h; y++)
+    for (guint x = 1; x + 1 < w; x++)
+      {
+        const guint8 *center = expected + y * w + x;
+        int median = reference_median (center, w);
+
+        noise += ABS ((int) *center - median) > 25;
+        interior++;
+      }
+  g_assert_cmpuint (stage2_grain_pct_x1000 (img), ==,
+                    interior ? noise * 100000ULL / interior : G_MAXUINT);
+}
+
+static void
+test_stage2_pixels (void)
+{
+  g_autofree gchar *saved = g_strdup (g_getenv ("EGIS0575_DISABLE_STRETCH"));
+
+  for (guint disabled = 0; disabled <= 1; disabled++)
+    {
+      g_setenv ("EGIS0575_DISABLE_STRETCH", disabled ? "1" : "0", TRUE);
+      check_stage2_pixels (2, 5, 0, disabled);
+      check_stage2_pixels (7, 2, 0, disabled);
+      check_stage2_pixels (5, 7, 0, disabled);
+      check_stage2_pixels (200, 104, 0, disabled);
+      for (guint pattern = 0; pattern < 4; pattern++)
+        check_stage2_pixels (208, 104, pattern, disabled);
+    }
+  if (saved)
+    g_setenv ("EGIS0575_DISABLE_STRETCH", saved, TRUE);
+  else
+    g_unsetenv ("EGIS0575_DISABLE_STRETCH");
+}
+
+static void
+benchmark_stage2_pixels (void)
+{
+  g_autoptr(FpImage) img = fp_image_new (208, 104);
+  guint8 raw[208 * 104];
+  const guint iterations = 100;
+  guint checksum = 0;
+  gint64 start = 0;
+  double us;
+  guint handler = g_log_set_handler (G_LOG_DOMAIN, G_LOG_LEVEL_DEBUG, g_log_default_handler, NULL);
+
+  for (guint i = 0; i < sizeof raw; i++)
+    raw[i] = (i * 17 + i / 208 * 29 + (i % 31) * 3) & 0xff;
+  for (guint i = 0; i <= iterations; i++)
+    {
+      if (i == 1)
+        start = g_get_monotonic_time ();
+      memcpy (img->data, raw, sizeof raw);
+      denoise_snapshot_median3x3 (img);
+      checksum += enhance_snapshot_image_stretch5 (img, NULL, NULL);
+      checksum += stage2_grain_pct_x1000 (img);
+    }
+  us = (g_get_monotonic_time () - start) / (double) iterations;
+  g_log_remove_handler (G_LOG_DOMAIN, handler);
+  g_test_minimized_result (us, "Stage-2 preprocessing %.2f us/frame (checksum %u)", us, checksum);
+}
+
 static void
 test_mixed_signal (void)
 {
@@ -297,6 +472,57 @@ test_mixed_signal (void)
   const guint8 bg[] = { 110, 110, 110, 110 };
 
   check_heuristics (raw, bg, G_N_ELEMENTS (raw), 50, 16);
+}
+
+static void
+test_engine_input_background (gconstpointer data)
+{
+  Egis0575EngineInput input = GPOINTER_TO_UINT (data);
+  FpDeviceEgis0575 self = { 0 };
+  FpiUsbTransfer transfer = { 0 };
+  guint8 raw[EGIS0575_IMGSIZE], bg[EGIS0575_IMGSIZE];
+  guint8 original[EGIS0575_IMGSIZE], expected[EGIS0575_IMGSIZE];
+  const guint8 values[] = { 0, 80, 110, 140, 255 };
+  const guint8 centered[] = { 18, 98, 128, 158, 255 };
+  g_autofree guint8 *prepared = NULL;
+
+  memset (bg, 110, sizeof bg);
+  for (guint i = 0; i < sizeof raw; i++)
+    {
+      raw[i] = original[i] = values[i % G_N_ELEMENTS (values)];
+      expected[i] = input == EGIS0575_ENGINE_INPUT_RAW ? raw[i] :
+                    centered[i % G_N_ELEMENTS (centered)];
+    }
+  raw[0] = original[0] = 0;
+  bg[0] = 255;
+  expected[0] = 0;
+  transfer.buffer = raw;
+  transfer.actual_length = sizeof raw;
+  self.background = bg;
+  prepared = prepare_engine_raw (&self, &transfer, input);
+  g_assert_nonnull (prepared);
+  g_assert_true (prepared != raw);
+  g_assert_cmpmem (prepared, sizeof raw, expected, sizeof expected);
+  g_assert_cmpmem (raw, sizeof raw, original, sizeof original);
+  g_assert_cmpuint (bg[0], ==, 255);
+  g_assert_cmpuint (bg[EGIS0575_IMGSIZE - 1], ==, 110);
+
+  g_assert_null (prepare_engine_raw (&self, NULL, input));
+  transfer.actual_length--;
+  g_assert_null (prepare_engine_raw (&self, &transfer, input));
+  transfer.actual_length++;
+  transfer.buffer = NULL;
+  g_assert_null (prepare_engine_raw (&self, &transfer, input));
+  transfer.buffer = raw;
+  g_assert_null (prepare_engine_raw (&self, &transfer, 255));
+
+  self.background = NULL;
+  g_clear_pointer (&prepared, g_free);
+  prepared = prepare_engine_raw (&self, &transfer, input);
+  if (input == EGIS0575_ENGINE_INPUT_CENTERED)
+    g_assert_null (prepared);
+  else
+    g_assert_cmpmem (prepared, sizeof raw, raw, sizeof raw);
 }
 
 static void
@@ -375,7 +601,11 @@ test_cached_calibration_full_chain (void)
 
   self->calibration = new_calibration ();
   self->background = g_malloc0 (EGIS0575_IMGSIZE);
+  self->capture_armed = TRUE;
+  fpi_device_report_finger_status (FP_DEVICE (self), FP_FINGER_STATUS_NEEDED);
   ssm_run_state (ssm, FP_DEVICE (self));
+  g_assert_false (self->capture_armed);
+  g_assert_cmpuint (fp_device_get_finger_status (FP_DEVICE (self)), ==, FP_FINGER_STATUS_NONE);
   g_assert_cmpint (fpi_ssm_get_cur_state (ssm), ==, SM_PRE_CAL_RESET);
   g_assert_null (self->calibration);
   g_assert_nonnull (self->last_session_cal);
@@ -598,7 +828,50 @@ flip_descriptor_bits (Egis0575MFeatureSet *set, guint n_bits)
 }
 
 static void
-test_engine_enroll_selection (gconstpointer data)
+test_engine_sample_targets (gconstpointer data)
+{
+  guint target = data ? GPOINTER_TO_UINT (data) : EGIS0575_E_ENROLL_SAMPLES;
+  g_autofree gchar *old_engine = g_strdup (g_getenv ("EGIS0575_ENGINE"));
+  g_autofree gchar *old_samples = g_strdup (g_getenv ("EGIS0575_ENGINE_SAMPLES"));
+  g_autofree gchar *pattern = g_strdup_printf ("*path=v5 stage=%u/%u candidate=1 reason=stage2-reject *",
+                                              target, target);
+  g_autoptr(FpDeviceEgis0575) self = NULL;
+
+  if (data)
+    {
+      g_autofree gchar *value = g_strdup_printf ("%u", target);
+
+      g_setenv ("EGIS0575_ENGINE", "1", TRUE);
+      g_setenv ("EGIS0575_ENGINE_SAMPLES", value, TRUE);
+    }
+  else
+    {
+      g_unsetenv ("EGIS0575_ENGINE");
+      g_unsetenv ("EGIS0575_ENGINE_SAMPLES");
+    }
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  g_assert_true (self->engine_enroll);
+  g_assert_cmpuint (self->engine_enroll_samples, ==, target);
+  g_assert_cmpuint (fp_device_get_nr_enroll_stages (FP_DEVICE (self)), ==, target);
+  self->engine_quality = EGIS0575_ENGINE_QUALITY_OFF;
+  self->enroll_stage = target - 1;
+  g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_DEBUG, pattern);
+  enroll_observe_stage2 (self);
+  g_test_assert_expected_messages ();
+  g_assert_cmpuint (self->enroll_candidate_counts[target - 1], ==, 1);
+  g_clear_object (&self);
+  if (old_engine)
+    g_setenv ("EGIS0575_ENGINE", old_engine, TRUE);
+  else
+    g_unsetenv ("EGIS0575_ENGINE");
+  if (old_samples)
+    g_setenv ("EGIS0575_ENGINE_SAMPLES", old_samples, TRUE);
+  else
+    g_unsetenv ("EGIS0575_ENGINE_SAMPLES");
+}
+
+static void
+ test_engine_enroll_selection (gconstpointer data)
 {
   guint mode = GPOINTER_TO_UINT (data);
   const char *values[] = { NULL, "", "0", "1", "true", "false", " 0" };
@@ -619,13 +892,16 @@ test_engine_enroll_selection (gconstpointer data)
 }
 
 static void
-test_experimental_defaults_off (void)
+ test_experimental_defaults_off (void)
 {
   g_autoptr(FpDeviceEgis0575) self = NULL;
 
   g_unsetenv ("EGIS0575_ENGINE");
   g_unsetenv ("EGIS0575_VERIFY_FEEDBACK");
   g_unsetenv ("EGIS0575_SECOND_CHANCE");
+  g_unsetenv ("EGIS0575_FINGER_SETTLE_MS");
+  g_unsetenv ("EGIS0575_ADAPTIVE_SETTLE");
+  g_unsetenv ("EGIS0575_ENROLL_SELECT");
   g_unsetenv ("EGIS0575_ENGINE_RESCUE");
   g_unsetenv ("EGIS0575_ENGINE_QUALITY");
   g_unsetenv ("EGIS0575_AGC");
@@ -638,6 +914,29 @@ test_experimental_defaults_off (void)
   g_assert_cmpint (self->engine_quality, ==, EGIS0575_ENGINE_QUALITY_OFF);
   g_assert_false (self->agc_enabled);
   g_assert_false (self->agc_patch_71);
+  g_assert_false (self->adaptive_settle);
+  g_assert_false (self->enroll_select);
+
+  g_clear_object (&self);
+  g_setenv ("EGIS0575_ADAPTIVE_SETTLE", "1", TRUE);
+  g_setenv ("EGIS0575_ENROLL_SELECT", "true", TRUE);
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  g_assert_true (self->adaptive_settle);
+  g_assert_false (self->enroll_select);
+  g_clear_object (&self);
+  g_setenv ("EGIS0575_FINGER_SETTLE_MS", "350", TRUE);
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  g_assert_false (self->adaptive_settle);
+  g_assert_cmpuint (self->finger_settle_ms, ==, 350);
+  g_clear_object (&self);
+  g_unsetenv ("EGIS0575_FINGER_SETTLE_MS");
+  g_setenv ("EGIS0575_ADAPTIVE_SETTLE", "01", TRUE);
+  g_setenv ("EGIS0575_ENROLL_SELECT", "1", TRUE);
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  g_assert_false (self->adaptive_settle);
+  g_assert_true (self->enroll_select);
+  g_unsetenv ("EGIS0575_ADAPTIVE_SETTLE");
+  g_unsetenv ("EGIS0575_ENROLL_SELECT");
 }
 
 static void
@@ -933,6 +1232,39 @@ test_warmup_requires_consecutive_idle (void)
 }
 
 static void
+test_ready_after_recovery (gconstpointer data)
+{
+  g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  FpDevice *dev = FP_DEVICE (self);
+  g_autoptr(FpiSsm) ssm = new_test_ssm (self, SM_RESP);
+  guint8 raw[EGIS0575_IMGSIZE];
+  FpiUsbTransfer transfer = { .buffer = raw, .actual_length = sizeof raw, .ssm = ssm };
+
+  reset_test_usb ();
+  self->cal_skip = GPOINTER_TO_INT (data);
+  self->capture_armed = TRUE;
+  fpi_device_report_finger_status (dev, FP_FINGER_STATUS_NEEDED);
+  self->last_full_init_time = g_get_monotonic_time () - (EGIS0575_IDLE_REINIT_MS + 1) * 1000;
+  for (guint i = 0; i < sizeof raw; i++)
+    raw[i] = 99 + i % 3;
+  self->background = g_memdup2 (raw, sizeof raw);
+  g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_WARNING, "*prophylactic full re-init*");
+  save_img (&transfer, dev);
+  g_test_assert_expected_messages ();
+  g_assert_cmpint (last_delay_state, ==, SM_CAL_START);
+  g_assert_cmpuint (fp_device_get_finger_status (dev), ==, FP_FINGER_STATUS_NONE);
+  fpi_ssm_cancel_delayed_state_change (ssm);
+  fpi_ssm_jump_to_state (ssm, SM_CAL_START);
+  ssm_run_state (ssm, dev);
+  for (guint i = 0; i < EGIS0575_BACKGROUND_WARMUP_FRAMES; i++)
+    {
+      g_assert_cmpuint (fp_device_get_finger_status (dev), ==, FP_FINGER_STATUS_NONE);
+      save_img (&transfer, dev);
+    }
+  g_assert_cmpuint (fp_device_get_finger_status (dev), ==, FP_FINGER_STATUS_NEEDED);
+}
+
+static void
 test_warmup_timeout (void)
 {
   g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
@@ -1005,7 +1337,8 @@ test_enroll_candidate_names (void)
 {
   const char *names[] = {
     "accept", "stage2-reject", "features-low", "features-high",
-    "exact-duplicate", "same-spot", "engine-extract-failed", "serialize-failed",
+    "exact-duplicate", "same-spot", "highly-similar-pooled", "engine-extract-failed",
+    "engine-match-failed", "serialize-failed",
   };
 
   for (guint i = 0; i < G_N_ELEMENTS (names); i++)
@@ -1081,19 +1414,25 @@ synthetic_engine_descriptors (Egis0575EFeatureSet *set, guint32 seed)
 }
 
 static void
-test_engine_enroll_descriptor_bounds (void)
+test_engine_enroll_invalid_gallery (void)
 {
-  guint8 a[EGIS0575_E_DESC_BYTES] = { 0 };
-  guint8 b[EGIS0575_E_DESC_BYTES] = { 0 };
-  Egis0575EFeature f = { 0 }, g = { 0 };
+  g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  Egis0575EFeatureSet candidate = { 0 };
+  Egis0575EnrollCandidateCheck check;
 
-  /* Exactly 61 bytes: the final chunk cannot read three bytes past b. */
-  b[EGIS0575_E_DESC_BYTES - 1] = 0xff;
-  g_assert_cmpuint (hamming_desc (a, b, 115), ==, 8);
-  /* Priority and structure padding are not descriptor bits. */
-  f.priority = -5;
-  g.priority = 127;
-  g_assert_cmpuint (hamming_desc (f.desc, g.desc, 115), ==, 0);
+  synthetic_engine_set (&candidate, EGIS0575_M_MIN_FEATURES);
+  self->enroll_stage = 1;
+  g_assert_true (engine_frame_too_similar (self, &candidate, &check));
+  g_assert_cmpint (check.result, ==, EGIS0575_ENROLL_CANDIDATE_ENGINE_MATCH_FAILED);
+  self->engine_enroll_payloads[0] = g_bytes_new_static ("invalid", 7);
+  g_assert_true (engine_frame_too_similar (self, &candidate, &check));
+  g_assert_cmpint (check.result, ==, EGIS0575_ENROLL_CANDIDATE_ENGINE_MATCH_FAILED);
+  g_clear_pointer (&self->engine_enroll_payloads[0], g_bytes_unref);
+  self->engine_enroll_payloads[0] = engine_set_pack (&candidate);
+  candidate.features[0].angle = 360;
+  g_assert_true (engine_frame_too_similar (self, &candidate, &check));
+  g_assert_cmpint (check.result, ==, EGIS0575_ENROLL_CANDIDATE_ENGINE_MATCH_FAILED);
+  engine_set_clear (&candidate);
 }
 
 static void
@@ -1102,16 +1441,11 @@ test_engine_enroll_overlap (void)
   g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
   Egis0575EFeatureSet stored = { 0 }, candidate = { 0 };
   Egis0575EnrollCandidateCheck check;
-  guint pairs;
-  int score;
 
   synthetic_engine_set (&stored, EGIS0575_M_MIN_FEATURES);
   synthetic_engine_descriptors (&stored, 1);
   synthetic_engine_set (&candidate, EGIS0575_M_MIN_FEATURES);
   synthetic_engine_descriptors (&candidate, 1);
-  engine_similarity (&candidate, &stored, &pairs, &score);
-  g_assert_cmpint (score, ==, 128 * stored.count);
-  g_assert_cmpuint (pairs, ==, stored.count);
   self->engine_enroll_payloads[0] = engine_set_pack (&stored);
   self->engine_enroll_payloads[1] = engine_set_pack (&stored);
   self->enroll_stage = 2;
@@ -1122,49 +1456,38 @@ test_engine_enroll_overlap (void)
       candidate.features[i].y += 8;
     }
   g_assert_true (engine_frame_too_similar (self, &candidate, &check));
-  g_assert_cmpint (check.result, ==, EGIS0575_ENROLL_CANDIDATE_SAME_SPOT);
+  g_assert_cmpint (check.result, ==, EGIS0575_ENROLL_CANDIDATE_HIGHLY_SIMILAR_POOLED);
   g_assert_cmpint (check.similarity, ==, 128 * stored.count);
   g_assert_cmpuint (check.pairs, ==, stored.count);
   g_assert_cmpuint (check.matched_stage, ==, 1);
 
-  /* Four weaker pairs must not be reported as the three-pair score winner. */
-  candidate.count = 7;
+  /* A high matcher score alone does not establish the same placement. */
   for (int i = 0; i < candidate.count; i++)
-    {
-      candidate.features[i] = stored.features[i];
-      if (i >= 3)
-        {
-          candidate.features[i].x += 24;
-          for (guint bit = 0; bit < 60; bit++)
-            candidate.features[i].desc[bit / 8] ^= 1 << (bit % 8);
-        }
-    }
-  engine_similarity (&candidate, &stored, &pairs, &score);
-  g_assert_cmpint (score, ==, 3 * 128);
-  g_assert_cmpuint (pairs, ==, 3);
-
-  candidate.count = stored.count;
-  for (int i = 0; i < candidate.count; i++)
-    {
-      candidate.features[i] = stored.features[i];
-      if (i >= 5)
-        candidate.features[i].x += EGIS0575_ENGINE_SIM_RANGE + 1;
-    }
+    candidate.features[i].x += 4;
   g_assert_false (engine_frame_too_similar (self, &candidate, &check));
-  g_assert_cmpint (check.similarity, ==, 640);
-  g_assert_cmpuint (check.pairs, ==, 5);
-  candidate.features[5] = stored.features[5];
-  g_assert_true (engine_frame_too_similar (self, &candidate, &check));
-  g_assert_cmpint (check.similarity, ==, 768);
-  g_assert_cmpuint (check.pairs, ==, 6);
+  g_assert_cmpint (check.result, ==, EGIS0575_ENROLL_CANDIDATE_ACCEPT);
+  g_assert_cmpint (check.similarity, ==, 128 * stored.count);
 
-  /* The diagnostic maximum scans beyond the first rejecting gallery frame. */
+  memcpy (candidate.features, stored.features, stored.count * sizeof *stored.features);
   for (int i = 0; i < stored.count; i++)
     stored.features[i].desc[0] ^= 1;
   g_clear_pointer (&self->engine_enroll_payloads[0], g_bytes_unref);
   self->engine_enroll_payloads[0] = engine_set_pack (&stored);
   g_assert_true (engine_frame_too_similar (self, &candidate, &check));
-  g_assert_cmpint (check.similarity, ==, 768);
+  g_assert_cmpint (check.similarity, ==, 128 * stored.count);
+  g_assert_cmpuint (check.matched_stage, ==, 2);
+
+  /* Report the rejecting frame even when a different placement scores higher. */
+  for (int i = 0; i < stored.count; i++)
+    {
+      stored.features[i] = candidate.features[i];
+      stored.features[i].x += 20;
+      candidate.features[i].desc[0] ^= 1;
+    }
+  g_clear_pointer (&self->engine_enroll_payloads[0], g_bytes_unref);
+  self->engine_enroll_payloads[0] = engine_set_pack (&stored);
+  g_assert_true (engine_frame_too_similar (self, &candidate, &check));
+  g_assert_cmpint (check.similarity, ==, 127 * stored.count);
   g_assert_cmpuint (check.matched_stage, ==, 2);
   engine_set_clear (&candidate);
   engine_set_clear (&stored);
@@ -1178,28 +1501,39 @@ test_engine_enroll_threshold (void)
   Egis0575EnrollCandidateCheck check;
 
   synthetic_engine_set (&stored, EGIS0575_M_MIN_FEATURES);
-  synthetic_engine_descriptors (&stored, 1);
   synthetic_engine_set (&candidate, EGIS0575_M_MIN_FEATURES);
-  self->engine_enroll_payloads[0] = engine_set_pack (&stored);
   self->enroll_stage = 1;
   for (int delta = -1; delta <= 1; delta++)
     {
       for (int i = 0; i < candidate.count; i++)
         {
           candidate.features[i] = stored.features[i];
-          if (i >= 6)
-            candidate.features[i].x += EGIS0575_ENGINE_SIM_RANGE + 1;
-          if (i == 4 || i == 5)
+          if (i == 0)
             {
-              int flipped = i == 4 ? 61 : 57 - delta;
-
-              for (int bit = 0; bit < flipped; bit++)
+              memset (stored.features[i].desc, 0, EGIS0575_E_DESC_BYTES);
+              memset (candidate.features[i].desc, 0, EGIS0575_E_DESC_BYTES);
+              for (int bit = 0; bit < 8 - delta; bit++)
                 candidate.features[i].desc[bit / 8] ^= 1 << (bit % 8);
             }
+          else if (i == 1)
+            {
+              memset (stored.features[i].desc, 0xff, EGIS0575_E_DESC_BYTES);
+              memset (candidate.features[i].desc, 0xff, EGIS0575_E_DESC_BYTES);
+              for (int bit = 0; bit < 8; bit++)
+                candidate.features[i].desc[bit / 8] ^= 1 << (bit % 8);
+            }
+          else
+            candidate.features[i].flag ^= 0x80;
         }
-      g_assert_cmpint (engine_frame_too_similar (self, &candidate, &check), ==, delta >= 0);
-      g_assert_cmpint (check.similarity, ==, EGIS0575_ENGINE_SIM_SCORE + delta);
-      g_assert_cmpuint (check.pairs, ==, 6);
+      g_clear_pointer (&self->engine_enroll_payloads[0], g_bytes_unref);
+      self->engine_enroll_payloads[0] = engine_set_pack (&stored);
+      gboolean same_placement = engine_frame_too_similar (self, &candidate, &check);
+
+      g_test_message ("enrollment score boundary delta=%d score=%d votes=%u",
+                      delta, check.similarity, check.pairs);
+      g_assert_cmpint (same_placement, ==, delta >= 0);
+      g_assert_cmpint (check.similarity, ==, EGIS0575_E_ENROLL_SAME_SCORE + delta);
+      g_assert_cmpuint (check.pairs, ==, 2);
     }
   engine_set_clear (&candidate);
   engine_set_clear (&stored);
@@ -1231,13 +1565,14 @@ test_engine_enroll_results (void)
   self->engine_enroll_payloads[0] = g_bytes_ref (expected);
   self->enroll_stage = 1;
   check = engine_prepare_enroll_candidate (self, &set, TRUE, &payload);
-  g_assert_cmpint (check.result, ==, EGIS0575_ENROLL_CANDIDATE_SAME_SPOT);
-  g_assert_null (payload);
+  g_assert_cmpint (check.result, ==, EGIS0575_ENROLL_CANDIDATE_HIGHLY_SIMILAR_POOLED);
+  g_assert_nonnull (payload);
+  g_clear_pointer (&payload, g_bytes_unref);
   engine_set_clear (&set);
 
-  /* 950 valid records exceed the unchanged 64 KiB serializer capacity. */
+  /* A set beyond the bounded engine feature count cannot be serialized. */
   self->enroll_stage = 0;
-  synthetic_engine_set (&set, 950);
+  synthetic_engine_set (&set, EGIS0575_E_ENROLL_MAX_FEATURES + 1);
   check = engine_prepare_enroll_candidate (self, &set, TRUE, &payload);
   g_assert_cmpint (check.result, ==, EGIS0575_ENROLL_CANDIDATE_SERIALIZE_FAILED);
   g_assert_null (payload);
@@ -1261,7 +1596,7 @@ test_enroll_observation_payloads (void)
   synthetic_engine_set (&set, EGIS0575_M_MIN_FEATURES);
   self->engine_enroll_payloads[0] = engine_set_pack (&set);
   v3_before = g_variant_ref_sink (pack_feature_frames (self->enroll_feats, 2, NULL));
-  v5_before = g_variant_ref_sink (pack_engine_frames (self->engine_enroll_payloads, 1));
+  v5_before = g_variant_ref_sink (pack_engine_frames (self->engine_enroll_payloads, 1, self->engine_enroll_input));
 
   self->quality_grain_pct_x1000 = 1234;
   self->quality_ridge_pixels = 19000;
@@ -1273,87 +1608,158 @@ test_enroll_observation_payloads (void)
   enroll_observe_stage2 (self);
   g_assert_true (enroll_frame_is_usable (self, &self->enroll_feats[0], &check));
   g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_DEBUG,
-                         "*Enroll candidate: action=enroll path=v3 stage=1/12 candidate=2 reason=accept *features=11 binarize=-1 *rejects=0/4");
+                         "*Enroll candidate: action=enroll path=v3 stage=1/12 candidate=2 reason=accept *features=11 binarize=-1 *rejects=0/4*");
   log_enroll_candidate (self, &check, self->enroll_feats[0].n, -1);
   g_test_assert_expected_messages ();
   self->engine_enroll = TRUE;
   check = engine_prepare_enroll_candidate (self, &set, TRUE, &payload);
   g_assert_true (g_bytes_equal (payload, self->engine_enroll_payloads[0]));
-  g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_DEBUG,
-                         "*Enroll candidate: action=enroll path=v5 stage=1/12 candidate=2 reason=accept *features=11 binarize=128 *rejects=0/4");
+  g_autofree gchar *pattern = g_strdup_printf ("*Enroll candidate: action=enroll path=v5 stage=1/%u "
+                                              "candidate=2 reason=accept *features=11 binarize=128 *rejects=0/4*",
+                                              self->engine_enroll_samples);
+  g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_DEBUG, pattern);
   log_enroll_candidate (self, &check, set.count, set.binarize_status);
   g_test_assert_expected_messages ();
 
   v3_after = g_variant_ref_sink (pack_feature_frames (self->enroll_feats, 2, NULL));
-  v5_after = g_variant_ref_sink (pack_engine_frames (self->engine_enroll_payloads, 1));
+  v5_after = g_variant_ref_sink (pack_engine_frames (self->engine_enroll_payloads, 1, self->engine_enroll_input));
   g_assert_true (g_variant_equal (v3_before, v3_after));
   g_assert_true (g_variant_equal (v5_before, v5_after));
   engine_set_clear (&set);
 }
 
 static void
-test_quality_and_engine_paths (void)
+test_engine_template_input (void)
 {
   g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
-  guint8 raw[EGIS0575_IMGSIZE];
-  g_autofree guint8 *background_a = g_malloc (EGIS0575_IMGSIZE);
-  g_autofree guint8 *background_b = g_malloc (EGIS0575_IMGSIZE);
-  FpiUsbTransfer transfer = { 0 };
-  g_autoptr(FpImage) stage2_a = NULL;
-  g_autoptr(FpImage) stage2_b = NULL;
-  Egis0575EFeatureSet engine_a = { 0 };
-  Egis0575EFeatureSet engine_b = { 0 };
-  guint grain_a = 0, grain_b = 0;
-  guint ridge_a = 0, ridge_b = 0;
-  guint minutiae_a = 0, minutiae_b = 0;
-  guint p5_a = 0, p99_a = 0, p5_b = 0, p99_b = 0;
-  gboolean quality_a, quality_b;
-  guint8 payload_a[65536], payload_b[65536];
-  int size_a, size_b;
+  Egis0575EFeatureSet original = { 0 };
+  g_autoptr(GBytes) payload = NULL;
+  GBytes *payloads[1];
 
+  synthetic_engine_set (&original, EGIS0575_M_MIN_FEATURES);
+  payload = engine_set_pack (&original);
+  payloads[0] = payload;
+  const struct
+  {
+    gboolean tagged;
+    guint8 version, input;
+    gboolean valid;
+  } cases[] = {
+    { TRUE, 6, EGIS0575_ENGINE_INPUT_RAW, TRUE },
+    { TRUE, 6, EGIS0575_ENGINE_INPUT_CENTERED, TRUE },
+    { FALSE, 5, EGIS0575_ENGINE_INPUT_RAW, TRUE },
+    { TRUE, 6, 255, FALSE },
+    { TRUE, 5, EGIS0575_ENGINE_INPUT_RAW, FALSE },
+    { TRUE, 7, EGIS0575_ENGINE_INPUT_CENTERED, FALSE },
+    { FALSE, 6, EGIS0575_ENGINE_INPUT_RAW, FALSE },
+  };
+
+  for (guint mode = 0; mode < G_N_ELEMENTS (cases); mode++)
+    {
+      Egis0575EngineInput input = EGIS0575_ENGINE_INPUT_CENTERED;
+      Egis0575EFeatureSet *sets = NULL;
+      guint n = 99;
+      GVariant *tagged = g_variant_ref_sink (pack_engine_frames (payloads, 1,
+                                                                  EGIS0575_ENGINE_INPUT_CENTERED));
+      GVariant *frames = g_variant_get_child_value (tagged, 2);
+      GVariant *stored = cases[mode].tagged ?
+        g_variant_ref_sink (g_variant_new ("(yy@aay)", cases[mode].version,
+                                          cases[mode].input, frames)) :
+        g_variant_ref_sink (g_variant_new ("(y@aay)", cases[mode].version, frames));
+      GVariant *version = g_variant_get_child_value (tagged, 0);
+
+      g_assert_cmpuint (g_variant_get_byte (version), ==, 6);
+      if (!cases[mode].valid)
+        {
+          g_assert_false (unpack_engine_frames (stored, &sets, &n, &input));
+          g_assert_null (sets);
+          g_assert_cmpuint (n, ==, 0);
+          g_assert_cmpint (input, ==, EGIS0575_ENGINE_INPUT_RAW);
+          g_variant_unref (version);
+          g_variant_unref (stored);
+          g_variant_unref (frames);
+          g_variant_unref (tagged);
+          continue;
+        }
+      g_assert_true (unpack_engine_frames (stored, &sets, &n, &input));
+      g_assert_cmpuint (n, ==, 1);
+      g_assert_cmpint (input, ==, mode == 1 ? EGIS0575_ENGINE_INPUT_CENTERED : EGIS0575_ENGINE_INPUT_RAW);
+      g_assert_cmpint (sets[0].count, ==, original.count);
+      GBytes *repacked = engine_set_pack (&sets[0]);
+      g_assert_true (g_bytes_equal (payload, repacked));
+      self->engine_verify_input = input;
+      self->engine_enroll_input = input == EGIS0575_ENGINE_INPUT_RAW ?
+                                  EGIS0575_ENGINE_INPUT_CENTERED : EGIS0575_ENGINE_INPUT_RAW;
+      g_assert_cmpint (engine_action_input (self, FPI_DEVICE_ACTION_VERIFY), ==, input);
+      g_assert_cmpint (engine_action_input (self, FPI_DEVICE_ACTION_ENROLL), ==, self->engine_enroll_input);
+      g_bytes_unref (repacked);
+      engine_set_clear (&sets[0]);
+      g_free (sets);
+      g_variant_unref (version);
+      g_variant_unref (stored);
+      g_variant_unref (frames);
+      g_variant_unref (tagged);
+    }
+  g_assert_null (pack_engine_frames (payloads, 1, 255));
+  engine_set_clear (&original);
+}
+
+static void
+test_quality_and_engine_paths (void)
+{
+  FpDeviceEgis0575 self = { 0 };
+  guint8 raw_a[EGIS0575_IMGSIZE], raw_b[EGIS0575_IMGSIZE];
+  guint8 bg_a[EGIS0575_IMGSIZE], bg_b[EGIS0575_IMGSIZE];
+  FpiUsbTransfer transfer = { .actual_length = EGIS0575_IMGSIZE };
+
+  /* The same signed signal on two spatially varying sensor baselines. */
   for (guint i = 0; i < EGIS0575_IMGSIZE; i++)
     {
       guint x = i % EGIS0575_SENSOR_STRIDE_X;
       guint y = i / EGIS0575_SENSOR_STRIDE_X;
+      gint signal = (x * 17 + y * 29 + (x * y % 31) * 3) % 81 - 40;
 
-      raw[i] = (guint8) ((x * 17 + y * 29 + ((x * y) % 31) * 3) & 0xff);
-      background_a[i] = 0;
-      background_b[i] = (guint8) ((x * 5 + y * 3) & 31);
+      bg_a[i] = 80 + (x * 5 + y * 3) % 16;
+      bg_b[i] = 150 + (x * 11 + y * 7) % 16;
+      raw_a[i] = bg_a[i] + signal;
+      raw_b[i] = bg_b[i] + signal;
     }
+  for (int policy = EGIS0575_ENGINE_INPUT_RAW; policy <= EGIS0575_ENGINE_INPUT_CENTERED; policy++)
+    {
+      Egis0575EFeatureSet engine_a = { 0 }, engine_b = { 0 };
+      g_autofree guint8 *prepared_a = NULL, *prepared_b = NULL;
+      g_autoptr(GBytes) payload_a = NULL, payload_b = NULL;
 
-  self->background = background_a;
-  transfer.buffer = raw;
-  transfer.actual_length = sizeof raw;
-  stage2_a = create_processed_snapshot (self, &transfer);
-  g_assert_nonnull (stage2_a);
-  quality_a = stage2_snapshot_quality_ok (self, stage2_a,
-                                          &grain_a, &ridge_a, &minutiae_a,
-                                          &p5_a, &p99_a);
-
-  self->background = background_b;
-  stage2_b = create_processed_snapshot (self, &transfer);
-  g_assert_nonnull (stage2_b);
-  quality_b = stage2_snapshot_quality_ok (self, stage2_b,
-                                          &grain_b, &ridge_b, &minutiae_b,
-                                          &p5_b, &p99_b);
-  g_assert_cmpint (memcmp (stage2_a->data, stage2_b->data,
-                           (gsize) stage2_a->width * stage2_a->height), !=, 0);
-  g_test_message ("Stage-2 background A/B: accept=%d/%d grain=%u/%u ridge=%u/%u minutiae=%u/%u stretch=%u..%u/%u..%u",
-                  quality_a, quality_b, grain_a, grain_b, ridge_a, ridge_b,
-                  minutiae_a, minutiae_b, p5_a, p99_a, p5_b, p99_b);
-
-  g_assert_cmpint (egis0575_e_extract (raw, &engine_a), ==, 0);
-  g_assert_cmpint (egis0575_e_extract (raw, &engine_b), ==, 0);
-  size_a = egis0575_e_serialize (&engine_a, payload_a, sizeof payload_a);
-  size_b = egis0575_e_serialize (&engine_b, payload_b, sizeof payload_b);
-  g_assert_cmpint (size_a, >, 0);
-  g_assert_cmpint (size_a, ==, size_b);
-  g_assert_cmpint (engine_a.count, ==, engine_b.count);
-  g_assert_cmpint (engine_a.binarize_status, ==, engine_b.binarize_status);
-  g_assert_cmpmem (payload_a, size_a, payload_b, size_b);
-  engine_set_clear (&engine_a);
-  engine_set_clear (&engine_b);
-  self->background = NULL;
+      self.background = bg_a;
+      transfer.buffer = raw_a;
+      prepared_a = prepare_engine_raw (&self, &transfer, policy);
+      self.background = bg_b;
+      transfer.buffer = raw_b;
+      prepared_b = prepare_engine_raw (&self, &transfer, policy);
+      g_assert_cmpint (egis0575_e_extract (prepared_a, &engine_a), ==, 0);
+      g_assert_cmpint (egis0575_e_extract (prepared_b, &engine_b), ==, 0);
+      g_assert_cmpint (engine_a.count, >=, EGIS0575_M_MIN_FEATURES);
+      g_assert_cmpint (engine_b.count, >=, EGIS0575_M_MIN_FEATURES);
+      payload_a = engine_set_pack (&engine_a);
+      payload_b = engine_set_pack (&engine_b);
+      g_assert_nonnull (payload_a);
+      g_assert_nonnull (payload_b);
+      g_assert_cmpint (g_bytes_equal (payload_a, payload_b), ==,
+                       policy == EGIS0575_ENGINE_INPUT_CENTERED);
+      if (policy == EGIS0575_ENGINE_INPUT_CENTERED)
+        {
+          g_assert_cmpmem (prepared_a, EGIS0575_IMGSIZE, prepared_b, EGIS0575_IMGSIZE);
+          self.engine_gallery = g_new (Egis0575EFeatureSet, 1);
+          self.engine_gallery[0] = engine_a;
+          engine_a = (Egis0575EFeatureSet) { 0 };
+          self.engine_gallery_n = 1;
+          g_assert_true (engine_collect_probe (&self, &engine_b));
+          g_assert_true (self.engine_summary.matched);
+          engine_state_clear (&self);
+        }
+      engine_set_clear (&engine_a);
+      engine_set_clear (&engine_b);
+    }
 }
 
 static void
@@ -1368,63 +1774,66 @@ test_engine_verdict_boundaries (void)
   /* A valid extraction with zero correspondences is still a no-match. */
   g_assert_cmpint (engine_match_verdict (&summary), ==,
                    EGIS0575_ENGINE_VERDICT_NO_MATCH);
-  summary.max_votes = EGIS0575_ENGINE_MIN_VOTES;
-  g_assert_cmpint (engine_match_verdict (&summary), ==,
-                   EGIS0575_ENGINE_VERDICT_NO_MATCH);
+  /* Independent maxima must never combine into a passing pair. */
+  engine_record_pair (&summary, 1, (Egis0575EnginePair) { 659, 9 });
+  engine_record_pair (&summary, 2, (Egis0575EnginePair) { 660, 4 });
+  g_assert_cmpint (engine_match_verdict (&summary), ==, EGIS0575_ENGINE_VERDICT_NO_MATCH);
+  g_assert_cmpint (summary.max_votes, ==, 9);
+  g_assert_cmpint (summary.best_score, ==, 660);
+  g_assert_cmpint (summary.best_votes, ==, 4);
+  g_assert_cmpuint (summary.best_probe_index, ==, 1);
+  g_assert_cmpuint (summary.best_gallery_index, ==, 2);
 
-  summary.matched = TRUE;
-  g_assert_cmpint (engine_match_verdict (&summary), ==,
-                   EGIS0575_ENGINE_VERDICT_MATCH);
-
-  summary.matched = FALSE;
-  summary.best_score = EGIS0575_ENGINE_MATCH_SCORE - 1;
-  summary.best_votes = EGIS0575_ENGINE_MIN_VOTES - 1;
-  summary.max_votes = EGIS0575_ENGINE_MIN_VOTES;
-  g_assert_cmpint (engine_match_verdict (&summary), ==,
-                   EGIS0575_ENGINE_VERDICT_NO_MATCH);
-
-  summary.max_votes = EGIS0575_ENGINE_MIN_VOTES - 1;
-  g_assert_cmpint (engine_match_verdict (&summary), ==,
-                   EGIS0575_ENGINE_VERDICT_NO_MATCH);
-  summary.valid_probes = 0;
-  g_assert_cmpint (engine_match_verdict (&summary), ==,
-                   EGIS0575_ENGINE_VERDICT_RETRY);
+  /* Equal score prefers more votes. An exact tie keeps the first pair. */
+  summary.valid_probes++;
+  engine_record_pair (&summary, 1, (Egis0575EnginePair) { 660, 5 });
+  engine_record_pair (&summary, 2, (Egis0575EnginePair) { 660, 5 });
+  engine_record_pair (&summary, 3, (Egis0575EnginePair) { 0, 0 });
+  g_assert_cmpint (engine_match_verdict (&summary), ==, EGIS0575_ENGINE_VERDICT_MATCH);
+  g_assert_cmpint (summary.max_votes, ==, 9);
+  g_assert_cmpint (summary.best_votes, ==, 5);
+  g_assert_cmpuint (summary.best_probe_index, ==, 2);
+  g_assert_cmpuint (summary.best_gallery_index, ==, 1);
 }
 
 static void
 test_engine_state_reset (void)
 {
   g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
-  Egis0575EFeatureSet *probe;
+  Egis0575EFeatureSet probe = { 0 };
 
   self->engine_mode = TRUE;
   self->engine_gallery_n = 1;
   self->engine_gallery = g_new0 (Egis0575EFeatureSet, 1);
   synthetic_engine_set (&self->engine_gallery[0], EGIS0575_M_MIN_FEATURES);
-  self->engine_probes = g_ptr_array_new_with_free_func (engine_set_free);
-  probe = g_new0 (Egis0575EFeatureSet, 1);
-  synthetic_engine_set (probe, EGIS0575_M_MIN_FEATURES);
-  g_ptr_array_add (self->engine_probes, probe);
+  synthetic_engine_descriptors (self->engine_gallery, 1);
+  synthetic_engine_set (&probe, EGIS0575_M_MIN_FEATURES);
+  synthetic_engine_descriptors (&probe, 1234);
+  probe.count--;
+  g_assert_false (engine_collect_probe (self, &probe));
+  g_assert_null (self->engine_pairs);
+  g_assert_cmpuint (verify_probe_count (self), ==, 0);
+  probe.count++;
+  g_assert_true (engine_collect_probe (self, &probe));
+  synthetic_engine_descriptors (&probe, 1);
+  g_assert_true (engine_collect_probe (self, &probe));
+  engine_set_clear (&probe);
+  g_assert_cmpuint (verify_probe_count (self), ==, 2);
+  g_assert_cmpint (self->engine_pairs[0].votes, ==, 0);
+  g_assert_cmpint (self->engine_pairs[1].score, ==, self->engine_summary.best_score);
+  g_assert_cmpuint (self->engine_summary.best_probe_index, ==, 2);
+  g_assert_true (self->engine_summary.matched);
   self->engine_raw = g_malloc (EGIS0575_IMGSIZE);
   memset (self->engine_raw, 0xa5, EGIS0575_IMGSIZE);
-  g_assert_cmpint (egis0575_e_image_alloc (&probe->match_image, 176, 88), ==, 0);
-  memset (probe->match_image.data, 0xa5, 176 * 88);
 
   engine_state_clear (self);
   g_assert_null (self->engine_gallery);
   g_assert_cmpuint (self->engine_gallery_n, ==, 0);
-  g_assert_null (self->engine_probes);
+  g_assert_null (self->engine_pairs);
+  g_assert_cmpuint (self->engine_summary.valid_probes, ==, 0);
+  g_assert_cmpint (engine_match_verdict (&self->engine_summary), ==, EGIS0575_ENGINE_VERDICT_RETRY);
   g_assert_null (self->engine_raw);
   g_assert_false (self->engine_mode);
-}
-
-static void
-test_enroll_stage_count (void)
-{
-  g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
-
-  g_assert_cmpint (fp_device_get_nr_enroll_stages (FP_DEVICE (self)), ==,
-                   EGIS0575_ENROLL_FRAMES);
 }
 
 static void
@@ -1539,6 +1948,48 @@ submit_synthetic_enroll (FpDeviceEgis0575 *self, guint32 seed, guint reject_kind
   g_assert_true (self->waiting_for_lift);
 }
 
+static GVariant *
+pack_engine_finalized_frames (FpDeviceEgis0575 *self)
+{
+  Egis0575EFeatureSet *frames = NULL, *groups = NULL;
+  GBytes *payloads[EGIS0575_E_ENROLL_MAX_SAMPLES] = { 0 };
+  GVariant *result = NULL;
+  guint n_frames = 0;
+  int n_groups = 0;
+
+  frames = g_new0 (Egis0575EFeatureSet, self->enroll_stage);
+  for (guint i = 0; i < self->enroll_stage; i++)
+    {
+      gsize len = 0;
+      const guint8 *data = g_bytes_get_data (self->engine_enroll_payloads[i], &len);
+
+      if (!engine_set_parse (data, len, &frames[n_frames]))
+        goto done;
+      n_frames++;
+    }
+  if (egis0575_e_enroll_finalize (frames, (int) n_frames, &groups, &n_groups) < 0 ||
+      n_groups < 1 || n_groups > EGIS0575_E_ENROLL_MAX_SAMPLES)
+    goto done;
+  for (int i = 0; i < n_groups; i++)
+    {
+      payloads[i] = engine_set_pack (&groups[i]);
+      if (!payloads[i])
+        goto done;
+    }
+  result = pack_engine_frames (payloads, (guint) n_groups, self->engine_enroll_input);
+
+done:
+  for (guint i = 0; i < n_frames; i++)
+    engine_set_clear (&frames[i]);
+  g_free (frames);
+  for (int i = 0; i < n_groups; i++)
+    engine_set_clear (&groups[i]);
+  g_free (groups);
+  for (int i = 0; i < n_groups; i++)
+    g_clear_pointer (&payloads[i], g_bytes_unref);
+  return result;
+}
+
 static void
 mock_enroll_candidate_sequence (FpDevice *dev)
 {
@@ -1547,18 +1998,78 @@ mock_enroll_candidate_sequence (FpDevice *dev)
   guint *rejects = self->engine_enroll ? &self->engine_enroll_rejects : &self->enroll_sim_rejects;
 
   reset_action_state (self);
+  fpi_device_set_nr_enroll_stages (dev,
+                                   self->engine_enroll ? self->engine_enroll_samples :
+                                   EGIS0575_ENROLL_FRAMES);
   self->enroll_stage = 0;
   self->enroll_feats = g_new0 (Egis0575MFeatureSet, EGIS0575_ENROLL_FRAMES);
   submit_synthetic_enroll (self, 1, 0);
   g_assert_cmpuint (self->enroll_stage, ==, 1);
+
+  if (self->engine_enroll)
+    {
+      guint target = self->engine_enroll_samples;
+
+      /* Low feature count still rejects and leaves the stage unchanged. */
+      submit_synthetic_enroll (self, 99, 1);
+      g_assert_cmpuint (*rejects, ==, 1);
+      g_assert_cmpuint (self->enroll_stage, ==, 1);
+      g_assert_null (self->engine_enroll_payloads[1]);
+      g_assert_false (self->stop);
+
+      /* Windows HIGHLY_SIMILARITY is still pooled and advances progress. */
+      submit_synthetic_enroll (self, 99, 2);
+      g_assert_cmpuint (*rejects, ==, 0);
+      g_assert_cmpuint (self->enroll_stage, ==, 2);
+      g_assert_nonnull (self->engine_enroll_payloads[1]);
+      g_assert_false (self->stop);
+
+      /* Extraction failure remains a real rejected candidate. */
+      submit_synthetic_enroll (self, 99, 3);
+      g_assert_cmpuint (*rejects, ==, 1);
+      g_assert_cmpuint (self->enroll_stage, ==, 2);
+      g_assert_false (self->stop);
+
+      submit_synthetic_enroll (self, 2, 0);
+      g_assert_cmpuint (*rejects, ==, 0);
+      g_assert_cmpuint (self->enroll_stage, ==, 3);
+      if (mode < 2)
+        {
+          for (guint i = 0; i < EGIS0575_ENGINE_MAX_REJECTS; i++)
+            {
+              submit_synthetic_enroll (self, 99, 1);
+              if (i + 1 < EGIS0575_ENGINE_MAX_REJECTS)
+                {
+                  g_assert_cmpuint (*rejects, ==, i + 1);
+                  g_assert_false (self->stop);
+                }
+            }
+          g_assert_cmpuint (*rejects, ==, EGIS0575_ENGINE_MAX_REJECTS);
+          g_assert_cmpuint (self->enroll_stage, ==, 3);
+          g_assert_true (self->stop);
+          g_assert_cmpuint (self->engine_enroll_attempts, ==, 9);
+          g_assert_cmpuint (self->engine_enroll_pooled, ==, 3);
+          g_assert_null (self->engine_enroll_payloads[3]);
+          return;
+        }
+      while (self->enroll_stage < target)
+        {
+          submit_synthetic_enroll (self, self->enroll_stage + 1, 0);
+          g_assert_cmpuint (*rejects, ==, 0);
+        }
+      g_assert_cmpuint (self->enroll_stage, ==, target);
+      g_assert_cmpuint (self->engine_enroll_attempts, ==, target + 2);
+      g_assert_cmpuint (self->engine_enroll_pooled, ==, target);
+      g_assert_true (self->stop);
+      return;
+    }
+
   for (guint kind = 1; kind <= 3; kind++)
     {
       submit_synthetic_enroll (self, 99, kind);
       g_assert_cmpuint (*rejects, ==, kind);
       g_assert_cmpuint (self->enroll_stage, ==, 1);
       g_assert_false (self->stop);
-      if (self->engine_enroll)
-        g_assert_null (self->engine_enroll_payloads[1]);
     }
   submit_synthetic_enroll (self, 2, 0);
   g_assert_cmpuint (*rejects, ==, 0);
@@ -1576,15 +2087,12 @@ mock_enroll_candidate_sequence (FpDevice *dev)
       g_assert_cmpuint (*rejects, ==, 4);
       g_assert_cmpuint (self->enroll_stage, ==, 2);
       g_assert_true (self->stop);
-      if (self->engine_enroll)
-        g_assert_null (self->engine_enroll_payloads[2]);
       return;
     }
-  for (guint seed = 3; seed <= EGIS0575_ENROLL_FRAMES; seed++)
+  while (self->enroll_stage < EGIS0575_ENROLL_FRAMES)
     {
-      submit_synthetic_enroll (self, seed, 0);
+      submit_synthetic_enroll (self, self->enroll_stage + 1, 0);
       g_assert_cmpuint (*rejects, ==, 0);
-      g_assert_cmpuint (self->enroll_stage, ==, seed);
     }
   g_assert_true (self->stop);
 }
@@ -1593,6 +2101,8 @@ typedef struct
 {
   guint accepted;
   guint retries;
+  GArray *completed;
+  GArray *retry_completed;
 } EnrollProgressCounts;
 
 static void
@@ -1607,14 +2117,351 @@ count_enroll_progress (FpDevice *dev, gint completed, FpPrint *print,
       g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_GENERAL);
       g_assert_null (print);
       counts->retries++;
+      if (counts->retry_completed)
+        g_array_append_val (counts->retry_completed, completed);
     }
   else
     {
       g_assert_nonnull (print);
       g_assert_cmpint (fpi_print_get_type (print), ==, FPI_PRINT_UNDEFINED);
       counts->accepted++;
+      if (counts->completed)
+        g_array_append_val (counts->completed, completed);
     }
-  g_assert_cmpint (completed, ==, counts->accepted);
+  g_assert_cmpint (completed, ==, error ? completed : counts->accepted);
+}
+
+typedef enum
+{
+  SELECT_SPREAD,
+  SELECT_CLIPPING,
+  SELECT_TIE,
+  SELECT_LIFT,
+  SELECT_TIMEOUT,
+  SELECT_DEADLINE,
+  SELECT_BAD_FRAMES,
+  SELECT_RECOVER,
+  SELECT_EMPTY,
+  SELECT_CANCEL,
+  SELECT_USB_TIMEOUT,
+  SELECT_CLAIM_LIMIT,
+  SELECT_BLANK,
+  SELECT_DEFAULT,
+  SELECT_COMPLETE,
+} SelectionTest;
+
+/* A gap in one stripe gives NBIS two ridge endings. */
+static void
+fill_stage2_pattern (guint8 *raw)
+{
+  for (guint i = 0; i < EGIS0575_IMGSIZE; i++)
+    {
+      guint x = i % EGIS0575_SENSOR_STRIDE_X, y = i / EGIS0575_SENSOR_STRIDE_X;
+      gboolean gap = y / 6 == 4 && x >= 36 && x < 68;
+
+      raw[i] = y % 6 < 3 && !gap ? 210 : 40;
+    }
+}
+
+static gboolean
+selection_accepts (SelectionTest mode)
+{
+  return mode != SELECT_EMPTY && mode != SELECT_CANCEL &&
+         mode != SELECT_USB_TIMEOUT && mode != SELECT_BLANK;
+}
+
+/* Include the same synthetic sensor offset in both readings. The texture
+ * supplies descriptors for the engine in addition to NBIS ridge endings. */
+static void
+fill_engine_pattern (guint8 *raw, guint8 *idle)
+{
+  fill_stage2_pattern (raw);
+  for (guint i = 0; i < EGIS0575_IMGSIZE; i++)
+    {
+      guint x = i % EGIS0575_SENSOR_STRIDE_X, y = i / EGIS0575_SENSOR_STRIDE_X;
+
+      idle[i] = 119 + i % 3;
+      raw[i] += idle[i] - 120 + (int) ((x * 17 + y * 29 + (x * y % 31) * 3) % 61) - 30;
+    }
+}
+
+/* Exercise real extraction through finalization. Each pair of frames is
+ * followed by an idle frame, including the final press. */
+static void
+mock_selection_complete (FpDevice *dev, FpiSsm *ssm)
+{
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  guint8 raw[EGIS0575_IMGSIZE], idle[EGIS0575_IMGSIZE];
+  FpiUsbTransfer transfer = { .actual_length = sizeof raw, .ssm = ssm };
+
+  fill_engine_pattern (raw, idle);
+  memcpy (self->background, idle, sizeof idle);
+  frame_time = g_get_monotonic_time ();
+  self->last_full_init_time = frame_time;
+  extract_calls = 0;
+  for (guint stage = 0; stage < self->engine_enroll_samples; stage++)
+    {
+      transfer.buffer = raw;
+      g_assert_true (self->capture_armed);
+      save_img (&transfer, dev);
+      frame_time += 250000;
+      save_img (&transfer, dev);
+      frame_time += 60000;
+      save_img (&transfer, dev);
+      g_assert_cmpuint (self->enroll_stage, ==, stage);
+      g_assert_nonnull (self->selection.set.features);
+      transfer.buffer = idle;
+      frame_time += 30000;
+      save_img (&transfer, dev);
+      g_assert_cmpuint (self->enroll_stage, ==, stage + 1);
+      g_assert_null (self->selection.set.features);
+      g_assert_cmpuint (self->engine_enroll_attempts, ==, stage + 1);
+      if (stage + 1 < self->engine_enroll_samples)
+        {
+          g_assert_false (self->stop);
+          fpi_ssm_cancel_delayed_state_change (ssm);
+        }
+      frame_time += 200000;
+    }
+  frame_time = 0;
+  g_assert_cmpuint (extract_calls, ==, 2 * self->engine_enroll_samples);
+  g_assert_true (self->stop);
+  g_assert_cmpint (fpi_ssm_get_cur_state (ssm), ==, SM_DONE);
+}
+
+static void
+mock_selection_verify (FpDevice *dev)
+{
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  g_autoptr(FpiSsm) ssm = new_test_ssm (self, SM_RESP);
+  g_autoptr(GVariant) packed = NULL;
+  FpPrint *print = NULL;
+  guint8 raw[EGIS0575_IMGSIZE], idle[EGIS0575_IMGSIZE];
+  FpiUsbTransfer transfer = { .buffer = idle, .actual_length = sizeof idle, .ssm = ssm };
+
+  fpi_device_get_verify_data (dev, &print);
+  g_object_get (print, "fpi-data", &packed, NULL);
+  g_assert_true (unpack_engine_frames (packed, &self->engine_gallery, &self->engine_gallery_n,
+                                       &self->engine_verify_input));
+  g_assert_cmpint (self->engine_verify_input, ==, EGIS0575_ENGINE_INPUT_CENTERED);
+  self->engine_mode = TRUE;
+  self->engine_rescue = FALSE;
+  reset_action_state (self);
+  fill_engine_pattern (raw, idle);
+  for (guint i = 0; i < EGIS0575_BACKGROUND_WARMUP_FRAMES; i++)
+    save_img (&transfer, dev);
+  transfer.buffer = raw;
+  frame_time = g_get_monotonic_time ();
+  extract_calls = 0;
+  save_img (&transfer, dev);
+  frame_time += 80000;
+  save_img (&transfer, dev);
+  g_assert_cmpuint (extract_calls, ==, 0);
+  frame_time += 70000;
+  save_img (&transfer, dev);
+  frame_time = 0;
+  g_assert_cmpuint (extract_calls, ==, 1);
+  g_assert_true (self->quality_stage2_ok);
+  g_assert_true (self->stop);
+  g_assert_null (self->settle_reference);
+  g_assert_null (self->engine_gallery);
+  g_assert_cmpint (fpi_ssm_get_cur_state (ssm), ==, SM_DONE);
+}
+
+/* Use real NBIS screening, serialization and enrollment progress. The
+ * single-press cases override extraction to control feature placement. */
+static void
+mock_enroll_selection (FpDevice *dev)
+{
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  SelectionTest mode = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (self), "selection-test"));
+  g_autoptr(FpiSsm) ssm = new_test_ssm (self, SM_RESP);
+  guint8 raw[EGIS0575_IMGSIZE];
+  FpiUsbTransfer transfer = { .buffer = raw, .actual_length = sizeof raw, .ssm = ssm };
+  Egis0575EFeatureSet first = { 0 }, second = { 0 };
+  g_autoptr(GBytes) expected = NULL;
+
+  reset_test_usb ();
+  reset_action_state (self);
+  self->engine_enroll = TRUE;
+  self->enroll_select = mode != SELECT_DEFAULT;
+  self->adaptive_settle = TRUE;
+  self->engine_quality = EGIS0575_ENGINE_QUALITY_OFF;
+  self->engine_enroll_input = EGIS0575_ENGINE_INPUT_CENTERED;
+  self->finger_settle_ms = 250;
+  self->background_warmup_remaining = 0;
+  self->capture_armed = TRUE;
+  self->background = g_malloc (sizeof raw);
+  if (mode == SELECT_COMPLETE)
+    {
+      mock_selection_complete (dev, ssm);
+      return;
+    }
+
+  memset (self->background, 120, sizeof raw);
+  fill_stage2_pattern (raw);
+  synthetic_engine_set (&first, EGIS0575_M_MIN_FEATURES);
+  synthetic_engine_set (&second, EGIS0575_M_MIN_FEATURES);
+  synthetic_engine_descriptors (&first, 1);
+  synthetic_engine_descriptors (&second, 2);
+  if (mode == SELECT_SPREAD)
+    for (int i = 0; i < first.count; i++)
+      {
+        first.features[i].x = 20 + i;
+        first.features[i].y = 30;
+      }
+  if (mode == SELECT_CLIPPING)
+    raw[0] = 255;
+  if (mode == SELECT_EMPTY || mode == SELECT_RECOVER)
+    first.features[0].angle = -1;
+  if (mode == SELECT_EMPTY)
+    second.features[0].angle = -1;
+  expected = engine_set_pack (mode == SELECT_SPREAD || mode == SELECT_CLIPPING ||
+                              mode == SELECT_RECOVER ? &second : &first);
+  frame_time = g_get_monotonic_time ();
+  extract_calls = 0;
+  extract_override = &first;
+  for (guint i = 0; i < 3; i++)
+    {
+      save_img (&transfer, dev);
+      g_assert_cmpuint (extract_calls, ==, 0);
+      g_assert_null (self->settle_reference);
+      frame_time += 80000;
+    }
+  frame_time += 10000;
+  save_img (&transfer, dev);
+  g_assert_cmpuint (extract_calls, ==, 1);
+  g_assert_null (self->engine_raw);
+  if (mode != SELECT_DEFAULT)
+    {
+      g_assert_cmpuint (self->enroll_stage, ==, 0);
+      g_assert_true (self->turn_open);
+      g_assert_cmpint (self->selection.set.features != NULL, ==,
+                       mode != SELECT_EMPTY && mode != SELECT_RECOVER);
+      g_assert_null (self->engine_enroll_payloads[0]);
+      if (mode == SELECT_CANCEL)
+        dev_cancel (dev);
+      else if (mode == SELECT_USB_TIMEOUT)
+        {
+          self->pkt_array = EGIS0575_POST_INIT_PACKETS;
+          g_assert_false (timeout_recover_or_fail (self, ssm, dev));
+        }
+      else if (mode == SELECT_CLAIM_LIMIT)
+        {
+          self->frame_reads_this_claim = EGIS0575_MAX_FRAMES_PER_CLAIM - 1;
+          frame_time += 50000;
+          save_img (&transfer, dev);
+          g_assert_cmpuint (extract_calls, ==, 2);
+          g_assert_cmpuint (usb.releases, ==, 1);
+          g_assert_cmpuint (usb.claims, ==, 1);
+          g_assert_cmpuint (self->frame_reads_this_claim, ==, 0);
+          g_assert_cmpuint (last_delay_ms, ==, EGIS0575_POST_CAPTURE_POLL_DELAY_MS);
+        }
+      else if (mode == SELECT_BLANK || mode == SELECT_LIFT)
+        {
+          for (guint i = 0; i < sizeof raw; i++)
+            raw[i] = mode == SELECT_BLANK ? 0 : 119 + i % 3;
+          save_img (&transfer, dev);
+          g_assert_true (self->capture_armed);
+          g_assert_false (self->waiting_for_lift);
+        }
+      else if (mode == SELECT_TIMEOUT || mode == SELECT_DEADLINE)
+        {
+          frame_time += mode == SELECT_TIMEOUT ? 1400000 : 180000;
+          save_img (&transfer, dev);
+          g_assert_cmpuint (extract_calls, ==, 1);
+        }
+      else
+        {
+          if (mode == SELECT_CLIPPING)
+            raw[0] = 210;
+          if (mode == SELECT_BAD_FRAMES)
+            second.features[0].angle = -1;
+          extract_override = &second;
+          frame_time += 50000;
+          save_img (&transfer, dev);
+          g_assert_cmpuint (self->enroll_stage, ==, 0);
+          g_assert_cmpuint (extract_calls, ==, 2);
+          extract_override = &first;
+          if (mode == SELECT_BAD_FRAMES)
+            memset (raw, 40, sizeof raw); /* present but fails NBIS */
+          frame_time += 50000;
+          save_img (&transfer, dev);
+          g_assert_cmpuint (extract_calls, ==, mode == SELECT_BAD_FRAMES ? 2 : 3);
+        }
+    }
+  extract_override = NULL;
+  frame_time = 0;
+  engine_set_clear (&first);
+  engine_set_clear (&second);
+  g_assert_null (self->engine_raw);
+  g_assert_null (self->selection.set.features);
+  g_assert_cmpuint (self->selection.frames, ==, 0);
+  g_assert_cmpuint (self->engine_enroll_rejects, ==, mode == SELECT_EMPTY);
+  g_assert_cmpuint (self->engine_enroll_attempts, ==, selection_accepts (mode) || mode == SELECT_EMPTY);
+  if (selection_accepts (mode))
+    {
+      g_assert_cmpuint (self->enroll_stage, ==, 1);
+      g_assert_cmpuint (self->engine_enroll_pooled, ==, 1);
+      g_assert_true (g_bytes_equal (self->engine_enroll_payloads[0], expected));
+      g_assert_cmpint (self->waiting_for_lift, ==, mode != SELECT_LIFT);
+    }
+  else
+    {
+      g_assert_cmpuint (self->enroll_stage, ==, 0);
+      g_assert_null (self->engine_enroll_payloads[0]);
+    }
+  if (mode != SELECT_CANCEL)
+    fpi_ssm_cancel_delayed_state_change (ssm);
+  fpi_device_enroll_complete (dev, NULL, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                             "End of synthetic press"));
+}
+
+static void
+test_enroll_selection (gconstpointer data)
+{
+  SelectionTest mode = GPOINTER_TO_UINT (data);
+  FpDeviceClass *klass = g_type_class_ref (fpi_device_egis0575_get_type ());
+  FpDeviceClass saved = *klass;
+  g_autoptr(FpDeviceEgis0575) self = NULL;
+  g_autoptr(FpPrint) print = NULL, result = NULL;
+  g_autoptr(GError) error = NULL;
+  EnrollProgressCounts counts = { 0 };
+
+  klass->type = FP_DEVICE_TYPE_VIRTUAL;
+  klass->open = mock_open;
+  klass->close = mock_close;
+  klass->enroll = mock_enroll_selection;
+  klass->verify = mock_selection_verify;
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  g_object_set_data (G_OBJECT (self), "selection-test", (gpointer) data);
+  g_assert_true (fp_device_open_sync (FP_DEVICE (self), NULL, &error));
+  print = g_object_ref_sink (fp_print_new (FP_DEVICE (self)));
+  result = fp_device_enroll_sync (FP_DEVICE (self), print, NULL, count_enroll_progress, &counts, &error);
+  if (mode == SELECT_COMPLETE)
+    {
+      gboolean matched = FALSE;
+
+      g_assert_no_error (error);
+      g_assert_nonnull (result);
+      g_assert_cmpuint (counts.accepted, ==, self->engine_enroll_samples);
+      g_assert_true (fp_device_verify_sync (FP_DEVICE (self), result, NULL, NULL, NULL,
+                                            &matched, NULL, &error));
+      g_assert_no_error (error);
+      g_assert_true (matched);
+    }
+  else
+    {
+      g_assert_null (result);
+      g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+      g_assert_cmpuint (counts.accepted, ==, selection_accepts (mode));
+    }
+  g_assert_cmpuint (counts.retries, ==, mode == SELECT_EMPTY);
+  g_clear_error (&error);
+  g_assert_true (fp_device_close_sync (FP_DEVICE (self), NULL, &error));
+  g_clear_object (&self);
+  *klass = saved;
+  g_type_class_unref (klass);
 }
 
 static void
@@ -1627,7 +2474,10 @@ test_enroll_candidate_sequence (gconstpointer data)
   g_autoptr(FpPrint) print = NULL, result = NULL;
   g_autoptr(GVariant) raw = NULL, expected = NULL;
   g_autoptr(GError) error = NULL;
-  EnrollProgressCounts counts = { 0 };
+  EnrollProgressCounts counts = {
+    .completed = g_array_new (FALSE, FALSE, sizeof (gint)),
+    .retry_completed = g_array_new (FALSE, FALSE, sizeof (gint)),
+  };
 
   klass->type = FP_DEVICE_TYPE_VIRTUAL;
   klass->open = mock_open;
@@ -1641,27 +2491,37 @@ test_enroll_candidate_sequence (gconstpointer data)
   print = g_object_ref_sink (fp_print_new (FP_DEVICE (self)));
   result = fp_device_enroll_sync (FP_DEVICE (self), print, NULL,
                                   count_enroll_progress, &counts, &error);
-  g_assert_cmpuint (counts.retries, ==, 6);
+  g_assert_cmpuint (counts.retries, ==,
+                    self->engine_enroll ? (mode < 2 ? 5 : 2) : 6);
+  g_assert_cmpuint (counts.completed->len, ==, counts.accepted);
+  for (guint i = 0; i < counts.completed->len; i++)
+    g_assert_cmpint (g_array_index (counts.completed, gint, i), ==, (gint) i + 1);
+  if (counts.retries > 0)
+    for (guint i = 0; i < counts.retry_completed->len; i++)
+      g_assert_cmpint (g_array_index (counts.retry_completed, gint, i), >=, 0);
   if (mode < 2)
     {
       g_assert_null (result);
       g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL);
-      g_assert_cmpuint (counts.accepted, ==, 2);
+      g_assert_cmpuint (counts.accepted, ==, self->engine_enroll ? 3 : 2);
       g_assert_cmpint (fpi_print_get_type (print), ==, FPI_PRINT_UNDEFINED);
     }
   else
     {
       g_assert_no_error (error);
       g_assert_nonnull (result);
-      g_assert_cmpuint (counts.accepted, ==, EGIS0575_ENROLL_FRAMES);
+      g_assert_cmpuint (counts.accepted, ==,
+                        self->engine_enroll ? self->engine_enroll_samples : EGIS0575_ENROLL_FRAMES);
       g_assert_cmpint (fpi_print_get_type (result), ==, FPI_PRINT_RAW);
       g_object_get (result, "fpi-data", &raw, NULL);
       if (self->engine_enroll)
-        expected = g_variant_ref_sink (pack_engine_frames (self->engine_enroll_payloads, EGIS0575_ENROLL_FRAMES));
+        expected = g_variant_ref_sink (pack_engine_finalized_frames (self));
       else
         expected = g_variant_ref_sink (pack_feature_frames (self->enroll_feats, EGIS0575_ENROLL_FRAMES, NULL));
       g_assert_true (g_variant_equal (raw, expected));
     }
+  g_array_unref (counts.completed);
+  g_array_unref (counts.retry_completed);
   g_clear_error (&error);
   g_assert_true (fp_device_close_sync (FP_DEVICE (self), NULL, &error));
   g_assert_no_error (error);
@@ -1769,6 +2629,9 @@ test_engine_quality_routing (void)
     raw[i] = (i * 17 + i / 103 * 29 + (i % 31) * 3) & 0xff;
   self->engine_mode = TRUE;
   self->engine_enroll = TRUE;
+  self->engine_verify_input = EGIS0575_ENGINE_INPUT_RAW;
+  self->engine_enroll_input = EGIS0575_ENGINE_INPUT_RAW;
+  self->engine_quality = EGIS0575_ENGINE_QUALITY_OFF;
   baseline_image = create_processed_snapshot (self, &transfer);
   baseline = frame_quality_gate (self, FPI_DEVICE_ACTION_VERIFY, &transfer, baseline_image,
                                  &baseline_stats[0], &baseline_stats[1], &baseline_stats[2],
@@ -1791,6 +2654,10 @@ test_engine_quality_routing (void)
           accepted = frame_quality_gate (self, FPI_DEVICE_ACTION_VERIFY, &transfer, image,
                                           &stats[0], &stats[1], &stats[2], &stats[3], &stats[4]);
           g_assert_cmpuint (quality_calls, ==, mode == EGIS0575_ENGINE_QUALITY_OFF ? 0 : 1);
+          if (accepted)
+            g_assert_cmpmem (self->engine_raw, sizeof raw, raw, sizeof raw);
+          else
+            g_assert_null (self->engine_raw);
           if (mode == EGIS0575_ENGINE_QUALITY_NATIVE)
             {
               g_assert_cmpint (accepted, ==, image_type == EGIS0575_Q_WINDOWS_ACCEPT_CLASS);
@@ -1808,18 +2675,35 @@ test_engine_quality_routing (void)
             }
         }
     }
-  /* Invalid raw geometry cannot be classified or admitted by native mode. */
+  /* A new frame replaces the previous input, even across input policies. */
   quality_override = EGIS0575_Q_WINDOWS_ACCEPT_CLASS;
+  self->engine_verify_input = EGIS0575_ENGINE_INPUT_CENTERED;
+  self->background = g_memdup2 (raw, sizeof raw);
+  g_assert_true (frame_quality_gate (self, FPI_DEVICE_ACTION_VERIFY, &transfer, NULL,
+                                     &stats[0], &stats[1], &stats[2], &stats[3], &stats[4]));
+  g_assert_nonnull (self->engine_raw);
+  for (guint i = 0; i < sizeof raw; i++)
+    g_assert_cmpuint (self->engine_raw[i], ==, 128);
+  raw[0]++;
+  g_assert_true (frame_quality_gate (self, FPI_DEVICE_ACTION_VERIFY, &transfer, NULL,
+                                     &stats[0], &stats[1], &stats[2], &stats[3], &stats[4]));
+  g_assert_cmpuint (self->engine_raw[0], ==, 129);
+
+  /* Invalid geometry must also discard the previously accepted input. */
   quality_calls = 0;
   transfer.actual_length--;
   g_assert_false (frame_quality_gate (self, FPI_DEVICE_ACTION_VERIFY, &transfer, NULL,
                                       &stats[0], &stats[1], &stats[2], &stats[3], &stats[4]));
   g_assert_cmpuint (quality_calls, ==, 0);
+  g_assert_null (self->engine_raw);
   transfer.actual_length++;
+  raw[0]--;
 
   /* Native enrollment is an opt-in v5 path; v3 and CAPTURE never classify. */
   g_assert_true (frame_quality_gate (self, FPI_DEVICE_ACTION_ENROLL, &transfer, NULL,
                                      &stats[0], &stats[1], &stats[2], &stats[3], &stats[4]));
+  g_assert_cmpmem (self->engine_raw, sizeof raw, raw, sizeof raw);
+  clear_background (self);
   self->engine_mode = self->engine_enroll = FALSE;
   for (guint i = 0; i < 3; i++)
     {
@@ -1830,7 +2714,46 @@ test_engine_quality_routing (void)
       g_assert_cmpint (frame_quality_gate (self, actions[i], &transfer, image,
                                            &stats[0], &stats[1], &stats[2], &stats[3], &stats[4]), ==, baseline);
       g_assert_cmpuint (quality_calls, ==, 0);
+      g_assert_null (self->engine_raw);
       g_assert_cmpmem (stats, sizeof stats, baseline_stats, sizeof baseline_stats);
+    }
+  quality_override = G_MININT;
+}
+
+/* Both the default and shadow paths must hand extraction the original
+ * centered input. */
+static void
+test_engine_stage2_input (void)
+{
+  g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  guint8 raw[EGIS0575_IMGSIZE], expected[EGIS0575_IMGSIZE];
+  FpiUsbTransfer transfer = { .buffer = raw, .actual_length = sizeof raw };
+  guint stats[5], baseline[5];
+
+  self->engine_mode = TRUE;
+  self->engine_verify_input = EGIS0575_ENGINE_INPUT_CENTERED;
+  self->background = g_malloc (sizeof raw);
+  memset (self->background, 120, sizeof raw);
+  fill_stage2_pattern (raw);
+  for (guint i = 0; i < sizeof raw; i++)
+    expected[i] = raw[i] + 8;
+
+  quality_override = EGIS0575_Q_ERROR_STATISTICS;
+  for (int mode = EGIS0575_ENGINE_QUALITY_OFF; mode <= EGIS0575_ENGINE_QUALITY_SHADOW; mode++)
+    {
+      g_autoptr(FpImage) image = create_processed_snapshot (self, &transfer);
+
+      self->engine_quality = mode;
+      quality_calls = 0;
+      g_assert_true (frame_quality_gate (self, FPI_DEVICE_ACTION_VERIFY, &transfer, image,
+                                         &stats[0], &stats[1], &stats[2], &stats[3], &stats[4]));
+      g_assert_true (self->quality_stage2_evaluated);
+      g_assert_cmpuint (quality_calls, ==, mode == EGIS0575_ENGINE_QUALITY_SHADOW ? 1 : 0);
+      g_assert_cmpmem (self->engine_raw, sizeof raw, expected, sizeof expected);
+      if (mode == EGIS0575_ENGINE_QUALITY_OFF)
+        memcpy (baseline, stats, sizeof stats);
+      else
+        g_assert_cmpmem (stats, sizeof stats, baseline, sizeof baseline);
     }
   quality_override = G_MININT;
 }
@@ -1919,20 +2842,38 @@ test_engine_payload_bounds (gconstpointer data)
     {
       Egis0575EFeatureSet *sets = NULL;
       guint n_sets = 99;
+      Egis0575EngineInput input;
       g_autoptr(GBytes) invalid = g_bytes_new (payload, len);
       GBytes *frames[] = { packed, invalid };
-      g_autoptr(GVariant) variant = g_variant_ref_sink (pack_engine_frames (frames, 2));
+      g_autoptr(GVariant) variant = g_variant_ref_sink (pack_engine_frames (frames, 2, EGIS0575_ENGINE_INPUT_CENTERED));
 
       g_assert_false (engine_set_parse (payload, len, &parsed));
       g_assert_null (parsed.features);
       g_assert_cmpint (parsed.count, ==, 0);
       /* A bad second frame must also dispose of the first parsed frame. */
-      g_assert_false (unpack_engine_frames (variant, &sets, &n_sets));
+      g_assert_false (unpack_engine_frames (variant, &sets, &n_sets, &input));
       g_assert_null (sets);
       g_assert_cmpuint (n_sets, ==, 0);
     }
   engine_set_clear (&parsed);
   engine_set_clear (&original);
+
+  /* Finalized model-5 groups may contain five to ten oriented records;
+   * stored-gallery parsing accepts them, while live probes remain >=11. */
+  for (guint count = 5; count < EGIS0575_M_MIN_FEATURES; count++)
+    {
+      Egis0575EFeatureSet small = { 0 }, roundtrip = { 0 };
+      g_autoptr(GBytes) small_payload = NULL;
+
+      synthetic_engine_set (&small, count);
+      small_payload = engine_set_pack (&small);
+      g_assert_nonnull (small_payload);
+      g_assert_true (engine_set_parse (g_bytes_get_data (small_payload, NULL),
+                                       g_bytes_get_size (small_payload), &roundtrip));
+      g_assert_cmpint (roundtrip.count, ==, count);
+      engine_set_clear (&roundtrip);
+      engine_set_clear (&small);
+    }
 }
 
 static void
@@ -2133,13 +3074,146 @@ test_agc_walk (gconstpointer data)
   g_assert_cmpuint (self->agc_write_seq[6], ==, mode == AGC_RAISE ? 0x11 : mode == AGC_LOWER ? 0x0e : 2);
 }
 
+typedef enum
+{
+  VERIFY_MISS,
+  VERIFY_LIFT,
+  VERIFY_TIMEOUT,
+  VERIFY_IDLE,
+  VERIFY_HIT,
+  VERIFY_QUICK_LIFT,
+  VERIFY_ZERO_FRAME,
+  VERIFY_MISS_TIMEOUT,
+  VERIFY_MISS_LIFT,
+  VERIFY_LEGACY = 1 << 8,
+  VERIFY_ADAPTIVE = 1 << 9,
+  VERIFY_EARLY_REJECT = 1 << 10,
+  VERIFY_MOVING = 1 << 11,
+} VerifyTurn;
+
+/* Drive the capture callback through early success or a full turn of misses.
+ * Only the native quality decision is forced. Extraction and matching are real. */
+static void
+mock_engine_frames (FpDevice *dev)
+{
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  guint mode = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (self), "verify-turn-mode"));
+  VerifyTurn kind = mode & 0xff;
+  gboolean hit = kind == VERIFY_HIT;
+  gboolean early = (mode & VERIFY_ADAPTIVE) && !(mode & VERIFY_MOVING);
+  gboolean reject = (mode & VERIFY_EARLY_REJECT) != 0;
+  g_autoptr(FpiSsm) ssm = new_test_ssm (self, SM_RESP);
+  guint8 raw[EGIS0575_IMGSIZE];
+  FpiUsbTransfer transfer = { .buffer = raw, .actual_length = sizeof raw, .ssm = ssm };
+  guint probes = hit ? 1 : EGIS0575_VERIFY_PROBE_FRAMES;
+  const guint galleries = 3;
+
+  reset_action_state (self);
+  self->finger_settle_ms = EGIS0575_FINGER_SETTLE_MS_DEFAULT;
+  self->engine_mode = TRUE;
+  self->engine_verify_input = EGIS0575_ENGINE_INPUT_RAW;
+  self->engine_quality = EGIS0575_ENGINE_QUALITY_NATIVE;
+  self->engine_rescue = hit;
+  self->engine_gallery = g_new0 (Egis0575EFeatureSet, galleries);
+  self->engine_gallery_n = galleries;
+
+  /* Land on the very first frame after warmup, without an extra idle poll. */
+  for (guint i = 0; i < sizeof raw; i++)
+    raw[i] = 99 + i % 3;
+  for (guint i = 0; i < EGIS0575_BACKGROUND_WARMUP_FRAMES; i++)
+    {
+      g_assert_false (self->capture_armed);
+      g_assert_cmpuint (fp_device_get_finger_status (dev), ==, FP_FINGER_STATUS_NONE);
+      save_img (&transfer, dev);
+    }
+  g_assert_cmpuint (self->background_warmup_remaining, ==, 0);
+  g_assert_true (self->capture_armed);
+  g_assert_cmpuint (fp_device_get_finger_status (dev), ==, FP_FINGER_STATUS_NEEDED);
+  for (guint i = 0; i < sizeof raw; i++)
+    raw[i] = (i * 17 + i / 103 * 29 + (i % 31) * 3) & 0xff;
+  for (guint g = 0; g < galleries; g++)
+    if (hit && g == 0)
+      g_assert_cmpint (egis0575_e_extract (raw, &self->engine_gallery[g]), ==, 0);
+    else
+      {
+        synthetic_engine_set (&self->engine_gallery[g], EGIS0575_M_MIN_FEATURES);
+        synthetic_engine_descriptors (&self->engine_gallery[g], g + 1);
+      }
+
+  self->adaptive_settle = (mode & VERIFY_ADAPTIVE) != 0;
+  quality_override = reject ? 2 : EGIS0575_Q_WINDOWS_ACCEPT_CLASS;
+  match_calls = quality_calls = 0;
+  frame_time = g_get_monotonic_time ();
+  save_img (&transfer, dev);
+  g_assert_true (self->turn_open);
+  g_assert_cmpuint (fp_device_get_finger_status (dev), ==, FP_FINGER_STATUS_PRESENT);
+  frame_time += 80000;
+  raw[0] ^= 1;
+  save_img (&transfer, dev);
+  raw[0] ^= 1;
+  frame_time += 69999;
+  save_img (&transfer, dev);
+  g_assert_cmpuint (quality_calls, ==, 0);
+  if (mode & VERIFY_MOVING)
+    for (guint i = 0; i < 160; i++)
+      raw[i] ^= 32;
+  frame_time++;
+  save_img (&transfer, dev);
+  g_assert_cmpuint (quality_calls, ==, early);
+  g_assert_cmpuint (match_calls, ==, early && !reject ? galleries : 0);
+  if (kind == VERIFY_LIFT || kind == VERIFY_MISS_LIFT)
+    {
+      /* Lift after the early check but before the fixed settle deadline. */
+      g_assert_true (self->early_evaluated);
+      g_assert_cmpuint (self->engine_summary.valid_probes, ==, kind == VERIFY_MISS_LIFT);
+      for (guint i = 0; i < sizeof raw; i++)
+        raw[i] = 99 + i % 3;
+      frame_time += 50000;
+      save_img (&transfer, dev);
+      frame_time = 0;
+      quality_override = G_MININT;
+      g_assert_true (self->stop);
+      g_assert_cmpint (fpi_ssm_get_cur_state (ssm), ==, SM_DONE);
+      g_assert_cmpuint (quality_calls, ==, 1);
+      g_assert_cmpuint (match_calls, ==, reject ? 0 : galleries);
+      g_assert_null (self->engine_pairs);
+      return;
+    }
+  if (mode & VERIFY_MOVING)
+    for (guint i = 0; i < 160; i++)
+      raw[i] ^= 32;
+  quality_override = EGIS0575_Q_WINDOWS_ACCEPT_CLASS;
+  if (!self->stop)
+    {
+      frame_time += 99999;
+      save_img (&transfer, dev);
+      g_assert_cmpuint (quality_calls, ==, early);
+      frame_time++;
+    }
+  for (guint p = early && !reject ? 1 : 0; p < probes; p++)
+    {
+      g_assert_false (self->stop);
+      save_img (&transfer, dev);
+      g_assert_cmpuint (quality_calls, ==, p + 1 + reject);
+      g_assert_null (self->engine_raw);
+      g_assert_cmpuint (match_calls, ==, (p + 1) * galleries);
+    }
+  frame_time = 0;
+  quality_override = G_MININT;
+  g_assert_true (self->stop);
+  g_assert_null (self->engine_pairs);
+  g_assert_cmpuint (self->engine_summary.valid_probes, ==, 0);
+  g_assert_cmpint (fpi_ssm_get_cur_state (ssm), ==, SM_DONE);
+  g_assert_cmpuint (match_calls, ==, probes * galleries);
+}
+
 static void
 mock_verify_turn (FpDevice *dev)
 {
   FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
   guint mode = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (self), "verify-turn-mode"));
-  gboolean legacy = mode >= 5;
-  guint kind = legacy ? mode - 5 : mode;
+  gboolean legacy = (mode & VERIFY_LEGACY) != 0;
+  VerifyTurn kind = mode & 0xff;
   g_autoptr(FpiSsm) ssm = new_test_ssm (self, SM_RESP);
   guint8 raw[EGIS0575_IMGSIZE];
   FpiUsbTransfer transfer = { .buffer = raw, .actual_length = sizeof raw, .ssm = ssm };
@@ -2161,39 +3235,48 @@ mock_verify_turn (FpDevice *dev)
     }
   else
     {
-      self->engine_probes = g_ptr_array_new_with_free_func (engine_set_free);
       self->engine_gallery = g_new0 (Egis0575EFeatureSet, 1);
       self->engine_gallery_n = 1;
       synthetic_engine_set (&self->engine_gallery[0], EGIS0575_M_MIN_FEATURES);
       synthetic_engine_descriptors (&self->engine_gallery[0], 1);
-      if (kind == 0 || kind == 4)
+      if (kind == VERIFY_MISS || kind == VERIFY_MISS_TIMEOUT || kind == VERIFY_HIT)
         {
-          Egis0575EFeatureSet *probe = g_new0 (Egis0575EFeatureSet, 1);
-          Egis0575EngineMatchSummary summary;
+          Egis0575EFeatureSet probe = { 0 };
 
-          synthetic_engine_set (probe, EGIS0575_M_MIN_FEATURES);
-          synthetic_engine_descriptors (probe, kind == 4 ? 1 : 1234);
-          g_ptr_array_add (self->engine_probes, probe);
-          summary = engine_match_summary (self->engine_probes, self->engine_gallery, 1);
-          g_assert_cmpuint (summary.valid_probes, ==, 1);
-          if (kind == 0)
-            g_assert_cmpint (summary.max_votes, ==, 0);
+          synthetic_engine_set (&probe, EGIS0575_M_MIN_FEATURES);
+          synthetic_engine_descriptors (&probe, kind == VERIFY_HIT ? 1 : 1234);
+          g_assert_true (engine_collect_probe (self, &probe));
+          engine_set_clear (&probe);
+          g_assert_cmpuint (self->engine_summary.valid_probes, ==, 1);
+          if (kind != VERIFY_HIT)
+            g_assert_cmpint (self->engine_summary.max_votes, ==, 0);
         }
     }
-  self->turn_open = kind != 3;
+  self->finger_settle_ms = EGIS0575_FINGER_SETTLE_MS_DEFAULT;
   self->capture_armed = TRUE;
-  if (kind == 2)
+  if (kind != VERIFY_IDLE)
     {
       for (guint i = 0; i < sizeof raw; i++)
         raw[i] = 50 + i % 5 * 40;
-      g_assert_true (finger_detected (self, &transfer));
-      self->finger_first_detected_time = g_get_monotonic_time () - (EGIS0575_TURN_TIMEOUT_MS + 1) * 1000;
+      save_img (&transfer, dev);
+      g_assert_true (self->turn_open);
+      g_assert_cmpuint (fp_device_get_finger_status (dev), ==, FP_FINGER_STATUS_PRESENT);
+    }
+  if (kind == VERIFY_TIMEOUT || kind == VERIFY_MISS_TIMEOUT)
+    self->finger_first_detected_time -= (EGIS0575_TURN_TIMEOUT_MS + 1) * 1000;
+  else
+    {
+      for (guint i = 0; i < sizeof raw; i++)
+        raw[i] = kind == VERIFY_ZERO_FRAME ? 0 : 99 + i % 3;
+      if (kind == VERIFY_LIFT)
+        self->finger_first_detected_time -= self->finger_settle_ms * 1000;
     }
   save_img (&transfer, dev);
-  if (kind == 3)
+  if (kind == VERIFY_IDLE)
     {
       /* Truly idle: no report or completion until a touch or caller cancel. */
       g_assert_false (self->stop);
+      g_assert_cmpuint (fp_device_get_finger_status (dev), ==, FP_FINGER_STATUS_NEEDED);
       g_assert_cmpint (fpi_device_get_current_action (dev), ==, FPI_DEVICE_ACTION_VERIFY);
       fpi_ssm_cancel_delayed_state_change (ssm);
       fpi_device_verify_complete (dev, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
@@ -2209,7 +3292,7 @@ mock_verify_turn (FpDevice *dev)
 typedef struct
 {
   guint reports;
-  gboolean retry;
+  int retry_code;
 } VerifyReports;
 
 static void
@@ -2223,16 +3306,15 @@ count_verify_report (FpDevice *dev, FpPrint *match, FpPrint *print, gpointer dat
   reports->reports++;
   if (error)
     {
-      g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_GENERAL);
-      reports->retry = TRUE;
+      g_assert_cmpuint (error->domain, ==, FP_DEVICE_RETRY);
+      reports->retry_code = error->code;
     }
 }
 
 static void
-test_verify_turn (gconstpointer data)
+run_verify_turn (guint mode, void (*verify) (FpDevice *dev))
 {
-  guint mode = GPOINTER_TO_UINT (data);
-  guint kind = mode >= 5 ? mode - 5 : mode;
+  VerifyTurn kind = mode & 0xff;
   FpDeviceClass *klass = g_type_class_ref (fpi_device_egis0575_get_type ());
   FpDeviceClass saved = *klass;
   g_autoptr(FpDeviceEgis0575) self = NULL;
@@ -2241,13 +3323,21 @@ test_verify_turn (gconstpointer data)
   g_autoptr(GVariant) packed = NULL;
   Egis0575MFeatureSet frames[2];
   gboolean matched = TRUE;
-  VerifyReports reports = { 0 };
+  VerifyReports reports = { .retry_code = -1 };
+  int expected_retry = -1;
   gboolean success;
+
+  if (kind == VERIFY_LIFT || kind == VERIFY_ZERO_FRAME)
+    expected_retry = FP_DEVICE_RETRY_GENERAL;
+  else if (kind == VERIFY_QUICK_LIFT)
+    expected_retry = FP_DEVICE_RETRY_TOO_FAST;
+  else if (kind == VERIFY_TIMEOUT)
+    expected_retry = FP_DEVICE_RETRY_REMOVE_FINGER;
 
   klass->type = FP_DEVICE_TYPE_VIRTUAL;
   klass->open = mock_open;
   klass->close = mock_close;
-  klass->verify = mock_verify_turn;
+  klass->verify = verify;
   self = g_object_new (fpi_device_egis0575_get_type (), NULL);
   g_object_set_data (G_OBJECT (self), "verify-turn-mode", GUINT_TO_POINTER (mode));
   g_assert_true (fp_device_open_sync (FP_DEVICE (self), NULL, &error));
@@ -2259,21 +3349,21 @@ test_verify_turn (gconstpointer data)
   g_object_set (print, "fpi-data", packed, NULL);
   success = fp_device_verify_sync (FP_DEVICE (self), print, NULL, count_verify_report, &reports,
                                    &matched, NULL, &error);
-  g_assert_cmpuint (reports.reports, ==, kind == 3 ? 0 : 1);
-  if (kind == 3)
+  g_assert_cmpuint (fp_device_get_finger_status (FP_DEVICE (self)), ==, FP_FINGER_STATUS_NONE);
+  g_assert_cmpuint (reports.reports, ==, kind == VERIFY_IDLE ? 0 : 1);
+  g_assert_cmpint (reports.retry_code, ==, expected_retry);
+  if (kind == VERIFY_IDLE)
     g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
-  else if (kind == 1 || kind == 2)
+  else if (expected_retry != -1)
     {
       g_assert_false (success);
-      g_assert_true (reports.retry);
-      g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_GENERAL);
+      g_assert_error (error, FP_DEVICE_RETRY, expected_retry);
     }
   else
     {
       g_assert_true (success);
-      g_assert_false (reports.retry);
       g_assert_no_error (error);
-      g_assert_cmpint (matched, ==, kind == 4);
+      g_assert_cmpint (matched, ==, kind == VERIFY_HIT);
     }
   g_clear_error (&error);
   g_assert_true (fp_device_close_sync (FP_DEVICE (self), NULL, &error));
@@ -2281,6 +3371,64 @@ test_verify_turn (gconstpointer data)
   g_clear_object (&self);
   *klass = saved;
   g_type_class_unref (klass);
+}
+
+static void
+mock_settle_reset (FpDevice *dev)
+{
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  guint8 raw[EGIS0575_IMGSIZE];
+  FpiUsbTransfer transfer = { .buffer = raw, .actual_length = sizeof raw };
+
+  self->adaptive_settle = TRUE;
+  self->finger_settle_ms = 250;
+  for (guint i = 0; i < sizeof raw; i++)
+    raw[i] = 40 + i % 5 * 30;
+  g_assert_false (press_settled (self, &transfer, 0));
+  g_assert_null (self->settle_reference); /* legacy */
+  self->engine_mode = TRUE;
+  g_assert_false (press_settled (self, &transfer, 0));
+  g_assert_false (press_settled (self, &transfer, 150000)); /* just two frames */
+  for (guint i = 0; i < sizeof raw; i++)
+    raw[i] += 5;
+  g_assert_false (press_settled (self, &transfer, 151000)); /* drift */
+  g_assert_false (press_settled (self, &transfer, 152000));
+  g_assert_false (press_settled (self, &transfer, 230999));
+  g_assert_true (press_settled (self, &transfer, 231000));
+  g_assert_null (self->settle_reference);
+  g_assert_false (press_settled (self, &transfer, 249999));
+  g_assert_true (press_settled (self, &transfer, 250000));
+  reset_action_state (self);
+  g_assert_false (self->early_evaluated);
+  g_assert_false (press_settled (self, &transfer, 0));
+  transfer.actual_length--;
+  g_assert_false (press_settled (self, &transfer, 100000));
+  g_assert_null (self->settle_reference);
+  transfer.actual_length++;
+  g_assert_false (press_settled (self, &transfer, 150000));
+  g_assert_nonnull (self->settle_reference);
+  dev_cancel (dev);
+  g_assert_null (self->settle_reference);
+  fpi_device_verify_complete (dev, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                        "Cancelled during settling"));
+}
+
+static void
+test_settle_reset (void)
+{
+  run_verify_turn (VERIFY_IDLE, mock_settle_reset);
+}
+
+static void
+test_verify_turn (gconstpointer data)
+{
+  run_verify_turn (GPOINTER_TO_UINT (data), mock_verify_turn);
+}
+
+static void
+test_engine_match_once (gconstpointer data)
+{
+  run_verify_turn (GPOINTER_TO_UINT (data), mock_engine_frames);
 }
 
 typedef struct
@@ -2410,6 +3558,7 @@ test_close_lifecycle (gconstpointer data)
   g_object_set_data (G_OBJECT (self), "inject-old-error", GUINT_TO_POINTER (1));
   fp_device_close (FP_DEVICE (self), NULL, collect_action_result, &close);
   g_assert_true (self->close_pending);
+  g_assert_cmpint (g_source_get_ready_time (self->close_poll_source), >, 0);
   g_assert_cmpuint (usb.releases, ==, 0);
   g_assert_false (g_cancellable_is_cancelled (shutdown));
   if (deadline)
@@ -2437,7 +3586,7 @@ test_close_lifecycle (gconstpointer data)
   g_assert_cmpuint (usb.releases, ==, 0);
   g_assert_null (close.result);
   g_assert_cmpint (fpi_device_get_current_action (FP_DEVICE (self)), ==, FPI_DEVICE_ACTION_CLOSE);
-  fire_close_poll (self);
+  g_assert_cmpint (g_source_get_ready_time (self->close_poll_source), ==, 0);
   await_action_result (&close);
   g_assert_true (fp_device_close_finish (FP_DEVICE (self), close.result, &error));
   g_assert_no_error (error);
@@ -2495,6 +3644,7 @@ test_old_loop_new_action (gconstpointer data)
   g_object_set (print, "fpi-data", g_variant_new_byte (1), NULL);
   fp_device_verify (FP_DEVICE (self), print, cancel, NULL, NULL, NULL, collect_action_result, &verify);
   g_assert_nonnull (self->action_start_source);
+  g_assert_cmpint (g_source_get_ready_time (self->action_start_source), >, 0);
   g_assert_true (self->capture_ssm == old);
   g_assert_true (usb.cancellable == shutdown);
   if (cancel_wait)
@@ -2516,7 +3666,7 @@ test_old_loop_new_action (gconstpointer data)
       g_assert_null (verify.result);
       g_assert_cmpint (fpi_device_get_current_action (FP_DEVICE (self)), ==, FPI_DEVICE_ACTION_VERIFY);
       g_assert_nonnull (self->action_start_source);
-      g_source_set_ready_time (self->action_start_source, 0);
+      g_assert_cmpint (g_source_get_ready_time (self->action_start_source), ==, 0);
       while (!usb.pending)
         g_main_context_iteration (NULL, FALSE);
       g_assert_true (self->running);
@@ -2612,10 +3762,16 @@ main (int argc, char **argv)
   g_test_add_func ("/egis0575/capture/empty", test_empty_signal);
   g_test_add_func ("/egis0575/capture/padding", test_snapshot_padding);
   g_test_add_func ("/egis0575/capture/signed", test_snapshot_signed);
+  g_test_add_func ("/egis0575/capture/median-windows", test_median_windows);
+  g_test_add_func ("/egis0575/capture/stage2-pixels", test_stage2_pixels);
+  if (g_test_perf ())
+    g_test_add_func ("/egis0575/perf/stage2-pixels", benchmark_stage2_pixels);
   g_test_add_func ("/egis0575/calibration/new-action", test_new_action_rereads_calibration);
   g_test_add_func ("/egis0575/calibration/cached-full-chain", test_cached_calibration_full_chain);
   g_test_add_func ("/egis0575/calibration/cancel-broken", test_cancel_broken_calibration);
   g_test_add_func ("/egis0575/capture/mixed", test_mixed_signal);
+  g_test_add_data_func ("/egis0575/capture/engine-input-raw", GUINT_TO_POINTER (EGIS0575_ENGINE_INPUT_RAW), test_engine_input_background);
+  g_test_add_data_func ("/egis0575/capture/engine-input-centered", GUINT_TO_POINTER (EGIS0575_ENGINE_INPUT_CENTERED), test_engine_input_background);
   g_test_add_func ("/egis0575/capture/saturation-invalid", test_snapshot_saturation);
   g_test_add_func ("/egis0575/capture/broken-not-present", test_broken_frames_not_present);
   g_test_add_func ("/egis0575/calibration/partial-not-cached", test_partial_calibration_not_cached);
@@ -2645,14 +3801,17 @@ main (int argc, char **argv)
   g_test_add_func ("/egis0575/security/background-refresh", test_background_refresh_guards);
   g_test_add_func ("/egis0575/security/warmup-consecutive-idle", test_warmup_requires_consecutive_idle);
   g_test_add_func ("/egis0575/security/warmup-timeout", test_warmup_timeout);
+  g_test_add_data_func ("/egis0575/capture/ready-after-recovery", GINT_TO_POINTER (FALSE), test_ready_after_recovery);
+  g_test_add_data_func ("/egis0575/capture/ready-after-recovery-skip-cal", GINT_TO_POINTER (TRUE), test_ready_after_recovery);
   g_test_add_func ("/egis0575/security/enroll-frame-guards", test_enroll_frame_guards);
+  g_test_add_func ("/egis0575/engine/template-input", test_engine_template_input);
   g_test_add_func ("/egis0575/engine/quality-paths", test_quality_and_engine_paths);
   g_test_add_func ("/egis0575/engine/verdict-boundaries", test_engine_verdict_boundaries);
   g_test_add_func ("/egis0575/engine/state-reset", test_engine_state_reset);
-  g_test_add_func ("/egis0575/enroll/stage-count", test_enroll_stage_count);
+  g_test_add_data_func ("/egis0575/enroll/stage-count", NULL, test_engine_sample_targets);
   g_test_add_func ("/egis0575/enroll/candidate-names", test_enroll_candidate_names);
   g_test_add_func ("/egis0575/enroll/stage2-observation", test_enroll_stage2_observation);
-  g_test_add_func ("/egis0575/enroll/engine-descriptor-bounds", test_engine_enroll_descriptor_bounds);
+  g_test_add_func ("/egis0575/enroll/engine-invalid-gallery", test_engine_enroll_invalid_gallery);
   g_test_add_func ("/egis0575/enroll/engine-overlap", test_engine_enroll_overlap);
   g_test_add_func ("/egis0575/enroll/engine-threshold", test_engine_enroll_threshold);
   g_test_add_func ("/egis0575/enroll/engine-results", test_engine_enroll_results);
@@ -2661,6 +3820,21 @@ main (int argc, char **argv)
   g_test_add_data_func ("/egis0575/enroll/v5-mixed-reject-cap", GUINT_TO_POINTER (1), test_enroll_candidate_sequence);
   g_test_add_data_func ("/egis0575/enroll/v3-accept-resets-budget", GUINT_TO_POINTER (2), test_enroll_candidate_sequence);
   g_test_add_data_func ("/egis0575/enroll/v5-accept-resets-budget", GUINT_TO_POINTER (3), test_enroll_candidate_sequence);
+  g_test_add_data_func ("/egis0575/selection/default", GUINT_TO_POINTER (SELECT_DEFAULT), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/complete", GUINT_TO_POINTER (SELECT_COMPLETE), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/spread", GUINT_TO_POINTER (SELECT_SPREAD), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/clipping", GUINT_TO_POINTER (SELECT_CLIPPING), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/tie", GUINT_TO_POINTER (SELECT_TIE), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/lift", GUINT_TO_POINTER (SELECT_LIFT), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/turn-timeout", GUINT_TO_POINTER (SELECT_TIMEOUT), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/deadline", GUINT_TO_POINTER (SELECT_DEADLINE), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/bad-frames", GUINT_TO_POINTER (SELECT_BAD_FRAMES), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/recover", GUINT_TO_POINTER (SELECT_RECOVER), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/empty", GUINT_TO_POINTER (SELECT_EMPTY), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/usb-timeout", GUINT_TO_POINTER (SELECT_USB_TIMEOUT), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/claim-limit", GUINT_TO_POINTER (SELECT_CLAIM_LIMIT), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/cancel", GUINT_TO_POINTER (SELECT_CANCEL), test_enroll_selection);
+  g_test_add_data_func ("/egis0575/selection/blank", GUINT_TO_POINTER (SELECT_BLANK), test_enroll_selection);
   g_test_add_data_func ("/egis0575/security/enroll-retry-cap", GUINT_TO_POINTER (0), test_mocked_actions);
   g_test_add_data_func ("/egis0575/security/enroll-experimental-width", GUINT_TO_POINTER (1), test_mocked_actions);
   g_test_add_data_func ("/egis0575/security/verify-experimental-width", GUINT_TO_POINTER (2), test_mocked_actions);
@@ -2687,19 +3861,40 @@ main (int argc, char **argv)
   g_test_add_data_func ("/egis0575/agc/raise-walk", GUINT_TO_POINTER (AGC_RAISE), test_agc_walk);
   g_test_add_data_func ("/egis0575/agc/lower-walk", GUINT_TO_POINTER (AGC_LOWER), test_agc_walk);
   g_test_add_data_func ("/egis0575/agc/row-walk", GUINT_TO_POINTER (AGC_DECR_ROW), test_agc_walk);
-  g_test_add_data_func ("/egis0575/verify/v5-low-votes-no-match", GUINT_TO_POINTER (0), test_verify_turn);
-  g_test_add_data_func ("/egis0575/verify/v5-empty-lift-retry", GUINT_TO_POINTER (1), test_verify_turn);
-  g_test_add_data_func ("/egis0575/verify/v5-empty-timeout-retry", GUINT_TO_POINTER (2), test_verify_turn);
-  g_test_add_data_func ("/egis0575/verify/v5-idle-pending", GUINT_TO_POINTER (3), test_verify_turn);
-  g_test_add_data_func ("/egis0575/verify/v5-match", GUINT_TO_POINTER (4), test_verify_turn);
-  g_test_add_data_func ("/egis0575/verify/v3-empty-lift-retry", GUINT_TO_POINTER (6), test_verify_turn);
-  g_test_add_data_func ("/egis0575/verify/v3-empty-timeout-retry", GUINT_TO_POINTER (7), test_verify_turn);
-  g_test_add_data_func ("/egis0575/verify/v3-idle-pending", GUINT_TO_POINTER (8), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v5-match-once-miss", GUINT_TO_POINTER (VERIFY_MISS), test_engine_match_once);
+  g_test_add_data_func ("/egis0575/verify/v5-match-once-hit", GUINT_TO_POINTER (VERIFY_HIT), test_engine_match_once);
+  g_test_add_func ("/egis0575/verify/adaptive-reset", test_settle_reset);
+  g_test_add_data_func ("/egis0575/verify/adaptive-hit", GUINT_TO_POINTER (VERIFY_ADAPTIVE | VERIFY_HIT), test_engine_match_once);
+  g_test_add_data_func ("/egis0575/verify/adaptive-miss", GUINT_TO_POINTER (VERIFY_ADAPTIVE | VERIFY_MISS), test_engine_match_once);
+  g_test_add_data_func ("/egis0575/verify/adaptive-reject", GUINT_TO_POINTER (VERIFY_ADAPTIVE | VERIFY_EARLY_REJECT | VERIFY_HIT), test_engine_match_once);
+  g_test_add_data_func ("/egis0575/verify/adaptive-motion", GUINT_TO_POINTER (VERIFY_ADAPTIVE | VERIFY_MOVING | VERIFY_HIT), test_engine_match_once);
+  g_test_add_data_func ("/egis0575/verify/adaptive-reject-lift", GUINT_TO_POINTER (VERIFY_ADAPTIVE | VERIFY_EARLY_REJECT | VERIFY_LIFT), test_engine_match_once);
+  g_test_add_data_func ("/egis0575/verify/adaptive-miss-lift", GUINT_TO_POINTER (VERIFY_ADAPTIVE | VERIFY_MISS_LIFT), test_engine_match_once);
+  g_test_add_data_func ("/egis0575/verify/v5-low-votes-no-match", GUINT_TO_POINTER (VERIFY_MISS), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v5-timeout-no-match", GUINT_TO_POINTER (VERIFY_MISS_TIMEOUT), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v5-match", GUINT_TO_POINTER (VERIFY_HIT), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v5-empty-lift-retry", GUINT_TO_POINTER (VERIFY_LIFT), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v5-empty-timeout-retry", GUINT_TO_POINTER (VERIFY_TIMEOUT), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v5-quick-lift", GUINT_TO_POINTER (VERIFY_QUICK_LIFT), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v5-zero-frame", GUINT_TO_POINTER (VERIFY_ZERO_FRAME), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v5-idle-pending", GUINT_TO_POINTER (VERIFY_IDLE), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v3-empty-lift-retry", GUINT_TO_POINTER (VERIFY_LEGACY | VERIFY_LIFT), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v3-empty-timeout-retry", GUINT_TO_POINTER (VERIFY_LEGACY | VERIFY_TIMEOUT), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v3-quick-lift", GUINT_TO_POINTER (VERIFY_LEGACY | VERIFY_QUICK_LIFT), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v3-zero-frame", GUINT_TO_POINTER (VERIFY_LEGACY | VERIFY_ZERO_FRAME), test_verify_turn);
+  g_test_add_data_func ("/egis0575/verify/v3-idle-pending", GUINT_TO_POINTER (VERIFY_LEGACY | VERIFY_IDLE), test_verify_turn);
   g_test_add_data_func ("/egis0575/lifecycle/close-drains-once", GINT_TO_POINTER (FALSE), test_close_lifecycle);
   g_test_add_data_func ("/egis0575/lifecycle/close-deadline-cancels-drains", GINT_TO_POINTER (TRUE), test_close_lifecycle);
   g_test_add_data_func ("/egis0575/lifecycle/old-loop-new-action", GINT_TO_POINTER (FALSE), test_old_loop_new_action);
   g_test_add_data_func ("/egis0575/lifecycle/cancel-waiting-action", GINT_TO_POINTER (TRUE), test_old_loop_new_action);
   g_test_add_func ("/egis0575/lifecycle/cancel-with-delayed-state", test_cancel_delayed_lifecycle);
+  for (guint target = EGIS0575_E_ENROLL_MIN_SAMPLES;
+       target <= EGIS0575_E_ENROLL_MAX_SAMPLES;
+       target += target == EGIS0575_E_ENROLL_MIN_SAMPLES ? 2 : EGIS0575_E_ENROLL_MAX_SAMPLES - 10)
+    {
+      g_autofree gchar *path = g_strdup_printf ("/egis0575/engine/sample-target-%u", target);
+      g_test_add_data_func (path, GUINT_TO_POINTER (target), test_engine_sample_targets);
+    }
   const char *engine_values[] = { "unset", "empty", "legacy", "v5", "true", "false", "whitespace" };
   for (guint i = 0; i < G_N_ELEMENTS (engine_values); i++)
     {
@@ -2712,6 +3907,7 @@ main (int argc, char **argv)
       g_test_add_data_func (path, GUINT_TO_POINTER (i), test_engine_optin_flags);
     }
   g_test_add_func ("/egis0575/engine/quality-optin-routing", test_engine_quality_routing);
+  g_test_add_func ("/egis0575/engine/stage2-input", test_engine_stage2_input);
   g_test_add_func ("/egis0575/engine/rescue-optin-routing", test_engine_rescue_routing);
   return g_test_run ();
 }

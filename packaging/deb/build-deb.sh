@@ -38,8 +38,8 @@ meson setup "$SRC/build" "$SRC/libfprint" --prefix=/usr -D introspection=false -
   -D installed-tests=false -D gtk-examples=false \
   -D udev_rules_dir=/usr/lib/udev/rules.d \
   -D udev_hwdb=enabled -D udev_hwdb_dir=/usr/lib/udev/hwdb.d
-# udev_hwdb=enabled: meson's auto mode drops the autosuspend hwdb when
-# systemd >= 248 ships one, but systemd's list lacks the out-of-tree EH575.
+# Install libfprint's hwdb alongside the distribution's fingerprint hwdb.
+# EH575 is not marked autosuspend-capable in our list; system rules may differ.
 meson compile -C "$SRC/build"
 DESTDIR="$PWD/stage" meson install -C "$SRC/build"
 

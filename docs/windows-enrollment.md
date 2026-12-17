@@ -5,6 +5,12 @@
 > 素材：acerdrv v3.7.1.1（EgisTouchFPEngine0575.dll 静态分析）交叉
 > refs/EgisTec-EH575 的 2021 版 Ghidra 反编译与真机 EngineAdapter/SensorAdapter
 > trace。所有结论标注证据来源；标注"推断"处为反编译语义解读，未逐指令验证。
+>
+> Linux 对照版本为**本次发布的 `0.2.5-1`（tag `egis0575-v0.2.5`）**；尚无此版
+> 系统安装后的独立硬件/安全验收。当前用户已安装 `0.2.4-2`，反馈体验不错，但成功/未命中日志
+> 没有逐次身份标签，仅属本机有限体验检查，不是 FAR/FRR 或安全验收。
+> 下文 Windows 证据仍限于已记录的 v3.7.1.1/2021 素材，不声称完整 parity，
+> 也不包含新的 Windows 驱动调查。
 
 ## 1. 架构位置：WBF 引擎适配器
 
@@ -25,8 +31,10 @@ Engine（特征提取与匹配）、Storage（模板库）。EgisTouchFPEngine05
 真机 trace（EngineAdapter.txt，2021 版 DLL）验证了验证路径的调用序：
 `PushDataToEngine → AcceptSampleData（Purpose=2，Extract Finish, iResult=0,
 quality）→ IdentifyFeatureSet → Verify: result=0,930 → GetEnrollmentFeature →
-Update(commit, size=169959→169959)`——最后一步即文档已记录的**验证期模板
-回馈**（加密注册表 blob 'AE'，169959 字节）。
+Update(commit, size=169959→169959)`——最后一步是验证期的模板更新/回写。
+该长度来自合并模板 payload；不能据此把它标成 AE 自适应状态 blob。AE
+状态块是另一条配置/状态序列化路径（头部 `0x4541`，固定状态字段），两者的
+完整持久化交接仍未在 Linux 端到端复现。
 
 ## 2. 目标帧数：三层覆盖
 
@@ -59,15 +67,15 @@ CreateEnrollment 里采样数不是常量，而是三层配置的叠加：
    缺口及有限观测见 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)。
 3. **UpdateEnrollment 判定**（引擎核心，返回码决定帧命运）：
    - `1 = IMAGE_OK`：特征入池，CurrentEnrollNum+1；
-   - `3 = HIGHLY_SIMILARITY`：与池内已有帧过于相似（受
-     `SIMILARITY_THRESHOLD` 控制）——**不入池但计数+1**，等效提示
-     "换个位置再按"；
-   - `4 = REDUNDANT_ACCEPT`：冗余帧策略（`REDUNDANT_*` 参数族）；
+   - `3 = HIGHLY_SIMILARITY`：与池内已有帧相似。pinned DLL 的十帧 deterministic pool
+     实跑显示该返回码仍继续入池、池计数增加；不能把返回码 3 单独解释成拒绝。
+   - `4 = REDUNDANT_ACCEPT`：冗余帧策略（`REDUNDANT_*` 参数族）；完整参数语义和
+     总尝试状态仍未完整复现；
    - `2`：特殊路径，走合并/定稿（thunk 产生合并结果并记录尺寸）。
 4. 调试模式下每帧可落 `Enroll_Skeleton_%02d` / `Enroll_Orininal_%02d`
    （骨架/原始特征转储，`EnrollmentCount=[%d], FSize=[%d]`）——
    支持**模板保存逐帧特征池化序列**的解读，而非只保留融合单模板；
-   与本驱动 12 帧模板库仅作结构层面的类比，不表示格式或录入策略相同。
+   与本驱动 v5 finalize 后的 merged feature groups 仅作结构层面的类比，不表示格式或录入策略相同；legacy/v3 仍是本地 12 阶段路径。
 
 ## 4. 完成与提交
 
@@ -104,41 +112,74 @@ CreateEnrollment 里采样数不是常量，而是三层配置的叠加：
 
 ## 6. 与本驱动的对照与可移植项
 
+0.2.5 新 engine 模板使用 v6 `(yyaay)`，记录 `raw`/默认 `centered` 输入 tag；
+验证按已存类型和策略分派，仍兼容历史 v5（raw）与 legacy/v3。**降回 `0.2.3`
+可能无法读取新 v6 模板**；升级不要求自动迁移、删除或重录已有可读模板，也不在
+engine 与 legacy 之间自动回退。这是 Linux 本地模板边界，不是 Windows 存储兼容性。
+
 | Windows 做法 | 本驱动现状 | 评估 |
 |---|---|---|
-| 目标帧数 10/16（型号默认+注册表覆盖） | 固定 12（`EGIS0575_ENROLL_FRAMES`） | 保留 12 是本地策略选择，不是 Windows 配置移植 |
+| 目标帧数 10/16（型号默认+注册表覆盖） | v5 默认 10 个样本；`EGIS0575_ENGINE_SAMPLES` 接受 8..20；legacy/v3 保持 12 阶段 | 型号 5 默认值和有界覆盖已实现；完整 WinBio 注册表和总尝试策略尚未复刻 |
 | 逐帧提取质量门（iResult + RejectDetail） | 默认是 Stage-2 NBIS 门（grain/ridge/minutiae、stretch），v5 通过后才运行 engine；显式 `EGIS0575_ENGINE_QUALITY=shadow/native` 时另有原生 model-5 观测/试验替代 | 都有逐帧门，但 synthetic DLL 对拍不等于真机质量或活体验收 |
-| **HIGHLY_SIMILARITY：不入池但 CurrentEnrollNum+1**（§3 所观察路径） | legacy 用本地 `egis0575_m_score` 门及精确去重；v5 用本地描述子重叠门；拒绝均不入池、也不推进阶段 | 仅为本地同位置近似；计数语义与 Windows 不同，未复刻完整 HIGHLY_SIMILARITY / REDUNDANT 策略 |
-| 变长录入（MIN/MAX_ENROLL_COUNT + MAX_ENROLL_TRY） | 固定 12 阶段；连续拒绝候选上限 4，达到即失败 | libfprint 有 `fpi_device_set_nr_enroll_stages()`；动态阶段数的 fprintd/前端行为仍需验证，不能称为框架静态限制或 Windows 总尝试上限的等价物 |
-| 模板保存逐帧特征池 | 12 帧特征模板库 | 仅结构类比，不表示模板格式或策略相同 |
+| **HIGHLY_SIMILARITY：pinned DLL 实跑显示仍入池并推进池计数** | v5 保留通过提取/序列化的相似候选并记录 `highly-similar-pooled`；真正提取、比较或序列化失败才拒绝 | directed pool/finalize 已有 DLL/C 合成夹具；完整 REDUNDANT 策略和总尝试状态仍未移植 |
+| 变长录入（MIN/MAX_ENROLL_COUNT + MAX_ENROLL_TRY） | v5 目标可配 8..20；legacy/v3 固定 12；连续拒绝候选上限 4，达到即失败 | libfprint 动态阶段 API 用于当前 v5 目标；这不等价于 Windows 完整总尝试策略 |
+| 模板保存逐帧特征池 | v6 保存 v5 pool finalize 后的一个或多个 merged feature group，组内仍是 feature records；历史 v5 保存逐帧 payload | pinned DLL 合成 group 已对拍；不代表 Windows 加密存储或完整策略相同 |
 | Commit 前存储容量检查 | fprintd 侧管理 | 不适用 |
-| 验证期模板回馈（169959B 'AE' blob） | legacy/v3 有进程内内存近似（默认关，仅 `EGIS0575_VERIFY_FEEDBACK=1` 开启）；v5 未接入该回授，加密磁盘持久化 blob 未移植 | 不是完整 Windows 回馈移植，不建议为未验收回授配置常驻 fprintd；见 comparison §6 |
+| 验证期模板回馈/更新 | legacy/v3 有进程内内存近似（默认关，仅 `EGIS0575_VERIFY_FEEDBACK=1` 开启）；v5 未接入该回授，Windows 的持久化模板与 AE 状态交接均未移植 | 不是完整 Windows 回馈移植；169959B 是 trace 中的合并模板长度，不是 AE 状态大小，不建议为未验收回授配置常驻 fprintd；见 comparison §6 |
 | 注册表 20 参数可调面 | 仅部分驱动 env vars | 没有完整复刻 Windows 的配置和录入策略面 |
 
 ### 6.1 当前候选接纳与失败边界
 
-默认路径都先过 Stage-2 NBIS 门，保持 **12 阶段，每阶段保留首个通过本路径
-质量、去重及必要序列化检查的候选**。显式 `EGIS0575_ENGINE_QUALITY=native` 时
-仅 v5 使用原生 model-5 class 3 替代 Stage-2；`shadow` 只观测、不改变接纳。
-当前没有启用复合质量排名（composite quality rank）、多候选择优或替换已接纳帧；
-新增诊断不改变默认规则或门限。
+默认路径都先过 Stage-2 NBIS 门。legacy/v3 保持 **12 阶段，每阶段保留首个通过本路径
+质量、去重及必要序列化检查的候选**；v5 默认目标为 **10 个样本**，可用
+`EGIS0575_ENGINE_SAMPLES` 在 8..20 内覆盖。v5 通过 engine 提取和序列化的候选即使被
+DLL 派生的同位置 helper 标为高相似，也继续入池；达到目标后运行 directed pool/merge/finalize
+并保存 merged feature groups。显式 `EGIS0575_ENGINE_QUALITY=native` 时仅 v5 使用原生
+model-5 class 3 替代 Stage-2。`shadow` 只观测，不改变接纳；两者默认关闭。
+
+实时 engine 候选/probe 的特征质量下限仍为 **11**。已存 v5/v6 合法 gallery group
+解析下限为 **5** 条 feature records，允许读取合法的合并 group；尺寸、通道、长度、
+坐标与取向校验保留。该边界不是降低实时质量门，验证仍要求同一 pair
+`votes >= 5 && score >= 660`。
+
+`EGIS0575_ENROLL_SELECT=1` 启用 Linux 端的 v5 录入选帧实验，已包含但默认关闭，
+**只影响后续新录入，不修改已有模板**。第一帧通过质量检查后开始计时。同一次按压最多评估 3 帧，后续质量不合格的帧也占用帧数。
+只在通过质量检查、提取成功且有足够有效特征的帧中，依次比较下列指标。
+
+1. 有方向的特征在 4×2 网格中占据的格数越多越好，衡量的是单帧内的覆盖。
+2. engine 输入中取值为 0 或 255 的像素越少越好。
+3. Stage-2 的 `grain` 越低越好。`native` 不计算此项，各帧在此项上同分。
+4. 有方向的特征越多越好。全部同分时保留较早的帧。
+
+正常抬指、处理帧时发现 180 ms 窗口或按压回合到期、需要重新申请 USB 接口时，
+驱动用已有结果收尾。每次选帧只提交一个候选给现有比较和序列化流程。窗口内没有
+可用特征时只计一次拒绝。全零帧、无法确认抬指的异常读数、USB 超时和取消会丢弃
+暂存结果。该策略不改变模板格式和判定门限，尚未测量真机识别率。
+
+独立的 `EGIS0575_ADAPTIVE_SETTLE=1` 实验也默认关闭，**仅用于 v5 verify**，不改变
+录入选帧；固定非空 `EGIS0575_FINGER_SETTLE_MS` 优先。两项实验均不降低实时质量
+或 660/5 验证门，不把 0.2.4-2 的有限体验当作实验收益。
 
 - **legacy / v3**：对已录帧使用 `egis0575_m_score`，默认相似门为 650；
   `EGIS0575_ENROLL_SIM_THRESHOLD` 可调，0 仅关闭该分数门。另有与特征排列
   顺序无关的精确重复检查（位置、方向、描述子一致），即使分数门关闭也拒绝
   精确重复；特征数量不在允许范围内同样拒绝。
-- **engine / v5**：使用本地平移桶描述子重叠分：Hamming 预算内的最近邻按位移
-  投票，桶内累加 `128 - Hamming distance`，固定门 650。它不是 legacy 分数，
-  两者即使数值同为 650，也没有相同尺度的标定依据；legacy 环境变量不控制
-  v5 门。v5 没有单独的精确重复检查；提取失败、特征过少或候选 payload
-  序列化失败也拒绝。
+- **engine / v5**：逐个已接纳 frame 调用已对拍的 Windows model-5
+  same-placement predicate（`FUN_18000d110` → `FUN_18000ab80`）。当前移植保留
+  matcher 的 score/votes/rotation/translation，并使用已确认的门：`score >= 240`、
+  `votes >= 2`、`abs(dx) < 20`、`abs(dy) < 20`，以及旋转严格落在 0° 附近
+  （`rotation < 20` 或 `rotation > 340`）。这不是 v5 验证的 `660/5` 门，也不再
+  使用旧的本地平移桶/650 近似；该 helper 现在用于诊断高相似入池和保护真正失败路径。
+  通过 engine 提取和序列化的候选会进入 v5 pool，比较或序列化失败 fail-closed；
+  提取失败、特征过少和候选 payload 序列化失败会拒绝。达到样本目标后再运行
+  directed pool/merge/finalize。
 - **连续拒绝预算**：legacy 的 `EGIS0575_ENROLL_SIM_MAX_REJECTS` 和 v5 的
-  `EGIS0575_ENGINE_MAX_REJECTS` 均为本地上限 4。Stage-2 通过后的候选被拒时
+  `EGIS0575_ENGINE_MAX_REJECTS` 均为本地上限 4。Stage-2 通过后的真正拒绝候选
   不入池、不推进阶段；前三次通过 `fpi_device_enroll_progress` 报
   `FP_DEVICE_RETRY_GENERAL`，**第四次以 `FP_DEVICE_ERROR_GENERAL` 结束录入**，
-  不会放宽门限或强制接纳。接纳候选会清零该路径的连续拒绝计数。
-  Stage-2 失败帧继续轮询，不消耗该预算；因此该预算既不是 Stage-2 评估次数，
-  也不是整次录入的总按压次数上限。
+  不会放宽门限或强制接纳。v5 的 `highly-similar-pooled` 候选会入池并推进，
+  不消耗该预算。接纳候选会清零该路径的连续拒绝计数。Stage-2 失败帧继续轮询，
+  不消耗该预算；因此该预算既不是 Stage-2 评估次数，也不是整次录入的总按压次数上限。
 
 **历史标定的适用域**：`enroll-sim-calibration.txt` 保存旧 legacy 数据集的
 23 次按压 / 130 帧结果：同按压 312 对的 p10=1889，同指跨按压 39 对的最大值
@@ -147,23 +188,27 @@ FAR/FRR，不证明当前 matcher 的安全性或覆盖提升，也不是 v5 重
 
 ### 6.2 新增主实现诊断（仅观测）
 
-统一的 debug 行以 `Enroll candidate:` 开头，使用以下字段关联候选与决策：
+启用选帧后，`Enroll selection:` 中的 `selected=i/n` 表示从同一窗口的 n 帧中选中第 i 帧，
+0 表示没有可用帧。`cells`、`clipped`、`features` 分别记录占用格数、饱和像素数和有效特征数。
+`Enroll candidate:` 记录阶段累计的评估次数及候选决策。
 
 | 字段 | 含义与边界 |
 |---|---|
-| `action=enroll`、`path=v3/v5`、`stage` | 路径与当前阶段（1 起，总数 12） |
-| `candidate` | 当前阶段的 Stage-2 评估计数，含被轮询重试的 Stage-2 失败帧；不是独立按压数或连续拒绝预算 |
-| `reason` | `stage2-reject`、`features-low`、`features-high`、`exact-duplicate`、`same-spot`、`engine-extract-failed`、`serialize-failed` 或 `accept`；按实际路径适用，不表示每条路径都有全部拒绝分支 |
+| `action=enroll`、`path=v3/v5`、`stage` | 路径与当前阶段（1 起；legacy/v3 总数 12，v5 默认总数 10，可由样本配置覆盖） |
+| `candidate` | 当前阶段累计评估的帧数，包括质量检查失败的帧和同一窗口内参与选帧的各帧 |
+| `reason` | `stage2-reject`、`features-low`、`features-high`、`exact-duplicate`、`same-spot`、`highly-similar-pooled`、`engine-extract-failed`、`engine-match-failed`、`serialize-failed` 或 `accept`；按实际路径适用，不表示每条路径都有全部分支 |
 | `stage2`、`grain`、`ridge`、`minutiae`、`stretch` | Stage-2 结果（`accept/retry`）、grain 百分比、ridge 像素数、NBIS minutiae 数、p5..p99 stretch 端点；不是 DLL 原生质量判定 |
 | `features`、`binarize` | 候选特征数，以及适用时的 engine binarize status；尚未提取或不适用的值用 -1，不代表零特征或 binarize 失败 |
-| `similarity`、`threshold`、`pairs`、`matched_stage` | 本路径重叠分、门限、对应配对数与已记录的重叠/重复阶段（1 起，0 表示未记录匹配）；未评估时的零值不证明候选独立，v3/v5 分数不可直接比较 |
-| `rejects` | 当前路径连续拒绝计数 / 上限 4；接纳时清零，`stage2-reject` 不增加 |
+| `match_score`、`threshold`、`pairs`、`matched_stage` | 本路径重叠分、门限、对应配对数与已记录的重叠或重复阶段（1 起，0 表示未记录匹配）。未评估时的零值不证明候选独立，v3/v5 分数不可直接比较 |
+| `rejects` | 当前路径连续拒绝计数 / 本地上限 4；接纳时清零，`stage2-reject` 和 `highly-similar-pooled` 不增加 |
+| `attempts`、`pooled` | v5 累计提交给候选检查的次数，以及本次提交入池前已保存的样本数。一个选帧窗口只提交一次。这两个计数仅供 Linux 诊断。 |
 
 其中 `features-high`、`exact-duplicate` 是 legacy 分支原因；
-`engine-extract-failed`、`serialize-failed` 是 engine 分支原因。
-v5 的分数与 pairs 来自同一最高分平移桶，再取已录帧中的最高分；
+`highly-similar-pooled`、`engine-extract-failed`、`engine-match-failed`、`serialize-failed` 是
+engine 分支原因。v5 的分数与 pairs 来自 DLL 对拍的 matcher/same-placement 路径；
 `binarize` status 仅供观测，不是新增质量门。
-`accept` 在清零拒绝预算后记录，表示候选通过当前接纳规则，而非所有候选中的质量最优。
+`highly-similar-pooled` 表示候选继续进入 v5 pool，不是拒绝；`accept` 在清零拒绝预算后记录，
+表示候选通过当前接纳规则，而非所有候选中的质量最优。
 该诊断不转储原始图像或描述子；**统计指标仍可能敏感，不是匿名性或隐私保证**，
 也不改变其他独立调试转储功能的边界。新增日志本身不构成真机互操作或安全验收。
 
@@ -181,8 +226,9 @@ v5 的分数与 pairs 来自同一最高分平移桶，再取已录帧中的最�
 - 20 参数名：v3.7.1.1 .rdata RVA 0x2e6f0–0x2e988 字符串簇。
 - 验证调用序与回馈：`logs/EngineAdapter.txt` / `SensorAdapter.txt` 真机 trace。
 - Linux 当前接纳、预算及诊断：`libfprint/libfprint/drivers/egis0575.c` 的
-  `enroll_frame_is_usable`、`engine_prepare_enroll_candidate`、`engine_similarity`、
-  `enroll_reject_candidate`、`enroll_observe_stage2`、`log_enroll_candidate`。
+  `enroll_frame_is_usable`、`engine_prepare_enroll_candidate`、
+  `engine_frame_too_similar`、`enroll_reject_candidate`、`enroll_observe_stage2`、
+  `log_enroll_candidate`；v5 helper 为 `egis0575_e_enroll_same_placement`。
 - 动态录入阶段 API：`libfprint/libfprint/fpi-device.c` 的
   `fpi_device_set_nr_enroll_stages()`；旧 legacy 数据范围见
   [enroll-sim-calibration.txt](enroll-sim-calibration.txt)。

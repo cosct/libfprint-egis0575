@@ -41,14 +41,21 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "::error::version '$INPUT_VERSION' must be X.Y.Z (digits only)"
-              exit 1
-            fi
-            echo "VER=$INPUT_VERSION" >> "$GITHUB_ENV"
+            VER=$INPUT_VERSION
           else
-            echo "VER=${GITHUB_REF_NAME#egis0575-v}" >> "$GITHUB_ENV"
+            VER=${GITHUB_REF_NAME#egis0575-v}
           fi
+          case "$VER" in
+            ''|*[!0123456789.]*)
+              echo "::error::version '$VER' must be X.Y.Z (digits only)"
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::version '$VER' must be X.Y.Z (digits only)"
+            exit 1
+          fi
+          printf 'VER=%s\n' "$VER" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - name: Install build dependencies
         run: |
@@ -79,14 +86,21 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "::error::version '$INPUT_VERSION' must be X.Y.Z (digits only)"
-              exit 1
-            fi
-            echo "VER=$INPUT_VERSION" >> "$GITHUB_ENV"
+            VER=$INPUT_VERSION
           else
-            echo "VER=${GITHUB_REF_NAME#egis0575-v}" >> "$GITHUB_ENV"
+            VER=${GITHUB_REF_NAME#egis0575-v}
           fi
+          case "$VER" in
+            ''|*[!0123456789.]*)
+              echo "::error::version '$VER' must be X.Y.Z (digits only)"
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::version '$VER' must be X.Y.Z (digits only)"
+            exit 1
+          fi
+          printf 'VER=%s\n' "$VER" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - name: Test Debian package metadata
         run: sh packaging/deb/test-metadata.sh
@@ -114,14 +128,21 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "::error::version '$INPUT_VERSION' must be X.Y.Z (digits only)"
-              exit 1
-            fi
-            echo "VER=$INPUT_VERSION" >> "$GITHUB_ENV"
+            VER=$INPUT_VERSION
           else
-            echo "VER=${GITHUB_REF_NAME#egis0575-v}" >> "$GITHUB_ENV"
+            VER=${GITHUB_REF_NAME#egis0575-v}
           fi
+          case "$VER" in
+            ''|*[!0123456789.]*)
+              echo "::error::version '$VER' must be X.Y.Z (digits only)"
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::version '$VER' must be X.Y.Z (digits only)"
+            exit 1
+          fi
+          printf 'VER=%s\n' "$VER" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - name: Install build dependencies
         run: |
@@ -171,29 +192,47 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            echo "TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
-            echo "VER=${GITHUB_REF_NAME#egis0575-v}" >> "$GITHUB_ENV"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            VER=$INPUT_VERSION
           else
-            if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "::error::version '$INPUT_VERSION' must be X.Y.Z (digits only)"
-              exit 1
-            fi
-            echo "TAG=egis0575-v$INPUT_VERSION" >> "$GITHUB_ENV"
-            echo "VER=$INPUT_VERSION" >> "$GITHUB_ENV"
+            VER=${GITHUB_REF_NAME#egis0575-v}
           fi
+          case "$VER" in
+            ''|*[!0123456789.]*)
+              echo "::error::version '$VER' must be X.Y.Z (digits only)"
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::version '$VER' must be X.Y.Z (digits only)"
+            exit 1
+          fi
+          printf 'TAG=egis0575-v%s\nVER=%s\n' "$VER" "$VER" >> "$GITHUB_ENV"
       - name: Create release and upload packages
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: |
+            ## EH575 defaults and compatibility
+
+            - New enrollment uses the v5 engine, centered input and 10 samples by default, with candidate pooling and merged feature groups.
+            - Capture/readiness fixes, image preprocessing optimizations and per-pair match reuse apply without enabling experimental switches.
+            - Adaptive settling and enrollment frame selection are included but remain opt-in. Rescue, native/shadow quality, AGC, feedback and second chance also remain off by default.
+            - Verification thresholds are unchanged. Existing templates retain their own input policy; newer version-6 templates may not be readable after downgrading to 0.2.3. No automatic template migration or deletion is performed.
+
+            ## Validation and security boundary
+
+            This remains an experimental driver. Synthetic regression tests and positive single-host feedback do not establish FAR/FRR, liveness, full Windows-driver parity or completed security acceptance. See the bilingual README and technical documentation for the evidence and limitations.
         run: |
           # create only when missing so re-runs stay idempotent, but let a
           # genuine create failure fail the job instead of surfacing later
           # at upload time
           if ! gh release view -R "$GITHUB_REPOSITORY" "$TAG" > /dev/null 2>&1; then
-            gh release create -R "$GITHUB_REPOSITORY" "$TAG" --verify-tag --generate-notes \
-              --title "egis0575 driver $VER"
+            # Upload assets before publishing, also when releases are immutable.
+            gh release create -R "$GITHUB_REPOSITORY" "$TAG" ./*.pkg.tar.zst ./*.deb ./*.rpm \
+              --verify-tag --generate-notes --notes "$RELEASE_NOTES" --title "egis0575 driver $VER"
+          else
+            gh release upload -R "$GITHUB_REPOSITORY" "$TAG" ./*.pkg.tar.zst ./*.deb ./*.rpm --clobber
           fi
-          gh release upload -R "$GITHUB_REPOSITORY" "$TAG" ./*.pkg.tar.zst ./*.deb ./*.rpm --clobber
       - name: Sync committed version files
         run: |
           # CI builds are version-correct via env injection; this step keeps
@@ -236,14 +275,21 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "::error::version '$INPUT_VERSION' must be X.Y.Z (digits only)"
-              exit 1
-            fi
-            echo "VER=$INPUT_VERSION" >> "$GITHUB_ENV"
+            VER=$INPUT_VERSION
           else
-            echo "VER=${GITHUB_REF_NAME#egis0575-v}" >> "$GITHUB_ENV"
+            VER=${GITHUB_REF_NAME#egis0575-v}
           fi
+          case "$VER" in
+            ''|*[!0123456789.]*)
+              echo "::error::version '$VER' must be X.Y.Z (digits only)"
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::version '$VER' must be X.Y.Z (digits only)"
+            exit 1
+          fi
+          printf 'VER=%s\n' "$VER" >> "$GITHUB_ENV"
       - name: Check AUR secret
         run: |
           if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then

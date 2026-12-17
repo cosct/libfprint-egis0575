@@ -1,7 +1,7 @@
 # libfprint + the experimental EgisTec EH575 (1c7a:0575) driver.
 # Research project: https://github.com/cosct/libfprint-egis0575
 # Release CI builds this spec with --define "version <driver-version>".
-%define drvver %{?version}%{!?version:0.2.3}
+%define drvver %{?version}%{!?version:0.2.5}
 %define debug_package %{nil}
 # libfprint base bundled with the driver (root meson.build version:)
 %define lfver 1.94.100
@@ -38,8 +38,8 @@ Replaces the distribution libfprint for devices that need this driver.
 
 %build
 cd libfprint
-# udev_hwdb=enabled: meson's auto mode drops the autosuspend hwdb when
-# systemd >= 248 ships one, but systemd's list lacks the out-of-tree EH575.
+# Install libfprint's hwdb alongside the distribution's fingerprint hwdb.
+# EH575 is not marked autosuspend-capable in our list; system rules may differ.
 %meson -D introspection=false -D doc=false -D installed-tests=false \
   -D gtk-examples=false \
   -D udev_rules_dir=/usr/lib/udev/rules.d \
@@ -71,6 +71,12 @@ udevadm hwdb --update || :
 %{_datadir}/metainfo/org.freedesktop.libfprint.metainfo.xml
 
 %changelog
+* Fri Dec 18 2026 cosct <cosct@outlook.com> - 0.2.5-1
+- Add centered v5 enrollment, input-tagged templates and merged feature groups.
+- Optimize image preprocessing and reuse per-pair verification results.
+- Fix first-touch readiness, retry feedback and valid merged-template parsing.
+- Keep adaptive settling and enrollment frame selection opt-in.
+
 * Mon Dec 07 2026 cosct <cosct@outlook.com> - 0.2.3-1
 - Default new enrollments to v5; retain explicit legacy selection.
 - Harden capture/calibration and keep experimental acceptance features opt-in.

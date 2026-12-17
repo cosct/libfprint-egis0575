@@ -29,14 +29,15 @@ jobs:
 
       - name: Unit and EH575 regression tests
         run: |
-          meson test -C build --suite=unit-tests --print-errorlogs
-          meson test -C build egis0575 egis0575-matcher egis0575-engine egis0575-quality --print-errorlogs
+          # Check suite membership explicitly, then execute each test once.
+          meson test -C build --no-rebuild --suite=unit-tests --list \
+            egis0575 egis0575-matcher egis0575-engine egis0575-quality
+          meson test -C build --no-rebuild --suite=unit-tests --print-errorlogs
 
       - name: Offline tool and Python policy self-tests
         run: |
           # synthetic inputs only; neither step touches datasets or templates
-          make -C tools egis0575-feedback-eval
-          tools/egis0575-feedback-eval --self-test
+          make -C tools check
           python3 scripts/egis_matcher.py --self-test
 
       - name: Smoke-test driver registration
@@ -56,10 +57,8 @@ jobs:
             -D gtk-examples=false -D b_sanitize=address,undefined \
             -D b_lundef=false
           meson compile -C build-asan
+          meson test -C build-asan --no-rebuild --suite=unit-tests --list \
+            egis0575 egis0575-matcher egis0575-engine egis0575-quality
           ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
           UBSAN_OPTIONS=halt_on_error=1 \
-            meson test -C build-asan --suite=unit-tests --print-errorlogs
-          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
-          UBSAN_OPTIONS=halt_on_error=1 \
-            meson test -C build-asan egis0575 egis0575-matcher egis0575-engine egis0575-quality \
-              --print-errorlogs
+            meson test -C build-asan --no-rebuild --suite=unit-tests --print-errorlogs

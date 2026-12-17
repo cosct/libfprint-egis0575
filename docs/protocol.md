@@ -3,12 +3,14 @@
 > **安全 / SECURITY：历史版本已报告实际误接受。** 用户曾在本地 `0.2.2-1.1`
 > 上用不同/未录入手指也得到 `fprintd verify-match`。确切根因尚未证实，该历史
 > 版本不安全，不应依赖其认证。此警告取代旧 KDE 级/安全已验证的全局结论。
-> 本轮检查时测试主机安装的 `0.2.2-10` 仅是该主机的版本快照，不代表读者的
-> 安装版本，也不是上述报告版本。`0.2.3` 变更尚未在测试主机
-> 系统安装；系统库与 PAM 未改动。独立 `build-check` + 新 v5 模板已有有限
-> 本机正负检查，但安全验收未完成，见
-> [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)。历史统计
-> 不适用于新预处理/匹配器，既不是 FAR 保证，重录本身也不是安全证明。
+> **当前用户已安装 `0.2.4-2`，反馈体验不错**；成功/未命中日志缺少逐次身份
+> 标签，仅是本机有限体验检查，不是 FAR/FRR 或安全验收。
+> **本次发布版本为 `0.2.5-1`（tag `egis0575-v0.2.5`）；尚无此版系统安装后的
+> 独立硬件/安全验收。**
+> 此前独立 `build-check` + 新 v5 模板检查时主机安装 `0.2.2-10`、`0.2.3` 尚未
+> 系统安装，且系统库/PAM 未改动；这些是历史快照，不是当前状态或上述报告版本。
+> 详见 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)。
+> 安全验收未完成；历史统计不适用于新预处理/匹配器，重录本身也不是安全证明。
 >
 > **协议证据与修复状态分开**：下文四源比对及标注日期的 USB 真机观测保留为
 > 协议基准；本轮背景/录入门、v3 legacy 路径和 v5 engine 路径均有代码与合成测试。
@@ -182,7 +184,7 @@ watchdog 恢复，避免中途重初始化绕过 adopted 块自检。
     只观测；两个试验模式默认关闭
   - python：np.std > 31.0
 
-### 本轮背景/录入与本地模板边界（已实现，合成回归通过，真机待验收；非 USB 线格式）
+### 0.2.5 背景/录入与本地模板边界（有合成覆盖，安装后硬件验收未完成；非 USB 线格式）
 
 - 图像用 `CLAMP(128+val-bg,0,255)`，无背景保持原值，padding 复制行末。
   warmup 要求**连续 3 个完整、非均匀且 `std<10` 的空闲帧**；复用既有
@@ -205,19 +207,37 @@ watchdog 恢复，避免中途重初始化绕过 adopted 块自检。
   `EGIS0575_ACTIVE_WIDTH` 仅供采集实验，enroll/verify 返回 `NOT_SUPPORTED`。
   旧 v1/v2 无预处理标记且不兼容，报 `DATA_INVALID`；
   绝不自动删除/迁移，也不读取用户原始数据。用户决定后才手动删除旧录入并
-  重录；本轮未系统安装，独立 v5 的有限正负本机检查不覆盖 legacy/v3 验收，
-  重录不代表安全。
-- **v5 是默认新录入路径，模板仍为独立的主机本地 engine 格式**：`0.2.3` 变更中，
+  重录；当前 `0.2.4-2` 的有限体验及此前独立 v5 检查均不覆盖 legacy/v3 安全验收。
+  `0.2.5-1` 尚未系统安装，升级不要求重录已有可读模板，重录也不代表安全。
+- **v5 是默认新录入路径，模板仍为独立的主机本地 engine 格式**：0.2.5 版本中，
   `EGIS0575_ENGINE` 未设置或为空时选择 v5；精确 `=0` 才选择 legacy/v3，精确
-  `=1` 显式选择 v5，其他非空值告警后仍用 v5。`(y aay)` 保存 model-5 feature
-  payload；验证始终按已存模板类型分派，不由该变量切换。不自动转换、迁移或删除
-  现有模板，也不在 v5 与 legacy/v3 之间自动回退。任一有效 probe 与
-  gallery 帧同时达到 `votes >= 5 && score >= 660` 即成功早退，否则最多收集
-  6 个 probe。已开始的按压回合在抬指或帧回调检查到 1400ms 回合超时时收尾：有
-  有效 probe 但无通过 pair（含零票/低票）为 `NO_MATCH`，没有有效 probe 才为
-  `RETRY`；未接触的 idle verify 继续等待。1400ms 不是整个 action 的总期限。
-  rescue 仅以显式开关保留实时 probe 图像上下文，从不序列化，与既有 v5 payload
-  兼容。录入仍为本地固定 12 阶段和重叠拒绝策略，不是完整 Windows 录入移植。
+  `=1` 显式选择 v5，其他非空值告警后仍用 v5。新模板为 version 6 `(yyaay)`，第二字节
+  记录 `raw`/`centered` 输入策略；历史 version 5 `(yaay)` 按 raw 兼容，legacy/v3
+  也继续按自身类型验证。**降回 `0.2.3` 可能不能读取新 v6 模板**，升级不要求
+  迁移、删除或重录已有可读模板。新 v5 默认使用 centered 输入和 10 个样本，
+  可由 `EGIS0575_ENGINE_INPUT=raw|centered` 与
+  `EGIS0575_ENGINE_SAMPLES=8..20` 覆盖。达到目标后运行已 pinned DLL 对拍的 directed
+  pool/priority/merge/finalize，并保存合并 feature groups；通过 engine 提取与序列化的
+  高相似候选继续入池并推进阶段。验证始终按已存模板类型分派，不由该变量切换。不自动
+  转换、迁移或删除现有模板，也不在 v5 与 legacy/v3 之间自动回退。任一有效 probe 与
+  gallery 帧同时达到 `votes >= 5 && score >= 660` 即成功早退，否则最多收集 6 个 probe。
+  已开始的按压回合在抬指或帧回调检查到 1400ms 回合超时时收尾：有有效 probe 但无通过
+  pair（含零票/低票）为 `NO_MATCH`，没有有效 probe 才为 `RETRY`；未接触的 idle verify
+  继续等待。1400ms 不是整个 action 的总期限。rescue 仅以显式开关保留实时 probe 图像
+  上下文，从不序列化，与既有 v5 payload 兼容。完整 WinBio `REDUNDANT_*`、总尝试状态
+  和 AE/反馈持久化仍未完整移植；v5 `attempts`/`pooled` 仅是 Linux 诊断计数，不声称
+  等价于 `MAX_ENROLL_TRY`/`CurrentEnrollNum`。
+- 合法已存 v5/v6 gallery group 的解析下限为 **5** 条 feature records；实时 engine
+  候选/probe 质量下限仍为 **11**，同一 pair 的 **660/5** 验证门不变，尺寸、通道、
+  长度、坐标及取向校验仍保留。v6 合并 group 内仍是特征记录，不是实时图像。
+- 0.2.5 每个 probe/gallery pair 只匹配一次，早退、最终判定和日志复用结果。
+  首按就绪在背景预热完成后报告 `finger-needed`，检测到接触再报告 `finger-present`；
+  retry、抬指收尾、cancel/close 的 shutdown 与接口释放有合成生命周期覆盖，
+  不等于硬件传输故障已全部验收。
+- 已包含的两项 Linux 实验默认关闭：`EGIS0575_ENROLL_SELECT=1` 只影响后续 v5
+  新录入，不修改已有模板；`EGIS0575_ADAPTIVE_SETTLE=1` 仅用于 v5 verify，固定
+  非空 `EGIS0575_FINGER_SETTLE_MS` 优先。rescue、native/shadow、AGC、feedback、
+  second chance 仍默认关闭，不声称完整 Windows parity。
 
 ## 7. Windows 在线行为实证（2026-09-13，vmware-0.pcap 57 秒会话分析）
 
@@ -252,7 +272,7 @@ watchdog 恢复，避免中途重初始化绕过 adopted 块自检。
    实测新形态：会话后读取返回**全零块** = 固件校准 RAM 失效，固件在后台
    以秒~分钟级重建（链内 97 软复位不能加速；驱动内 USB 端口复位反而使
    后续轮询数分钟不收敛，plain 等待是可靠愈合方式））——以上保留为历史
-   观测。当前恢复策略（扩展单测/真机回归待确认）：首次破损立即重读；第 2 次
+   观测。当前恢复策略（已有合成边界覆盖，独立真机恢复验收未完成）：首次破损立即重读；第 2 次
    优先有效 v3 template-embedded，否则 previous-session（`last_session_cal`）副本，
    重跑复位/轮询与寄存器相，再以副本替代 `72` 读，随后复位并上传。
    adopted 块首次 warmup 若全 0 或全 FF，拒绝该块，清除 current 与 last
@@ -289,10 +309,11 @@ watchdog 恢复，避免中途重初始化绕过 adopted 块自检。
 windows-engine-tables §7），coverage 51%，早退约 2s。此记录仅说明当时
 早退、多 probe 收集与双帧一致路径走通，不验证新预处理/匹配器或 FAR。
 历史本地版本 `0.2.2-1.1` 已有异指 `verify-match` 报告且不安全，确切根因未定案；
-本轮检查时测试主机安装的 `0.2.2-10` 仅是该主机的历史快照；`0.2.3` 变更
-尚未在该主机系统安装，系统库与 PAM 未改动。独立 `build-check` + 新 v5
-模板已有有限正负本机检查，但不构成安全、FAR/FRR、Windows parity 或 legacy/v3 验收，见
-[Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)。
+此前独立检查时测试主机安装 `0.2.2-10`、`0.2.3` 尚未系统安装，系统库与 PAM
+未改动；这些是历史快照。独立 `build-check` + 新 v5 模板的有限正负检查也仅适用于
+当时构建。当前用户安装的是 `0.2.4-2`，反馈体验不错，但日志没有逐次身份标签；
+本次 0.2.5-1 尚无系统安装后的独立硬件/安全验收。以上均不构成 FAR/FRR、Windows
+parity 或 legacy/v3 验收，见 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)。
 
 ## 10. 尚未逆向的部分
 

@@ -298,6 +298,203 @@ oracle_set_init (Egis0575EFeatureSet *set, int count)
 }
 
 static void
+test_enroll_same_placement (void)
+{
+  Egis0575EFeatureSet gallery, probe;
+  Egis0575EMatchResult match;
+  g_autofree Egis0575EFeature *original_gallery = NULL, *original_probe = NULL;
+  int rotations[] = { 19, 20, -20, -19 };
+  int expected_same[] = { 1, 0, 0, 1 };
+
+  oracle_set_init (&gallery, 12);
+  oracle_set_init (&probe, 12);
+  original_gallery = g_memdup2 (gallery.features, gallery.count * sizeof *gallery.features);
+  original_probe = g_memdup2 (probe.features, probe.count * sizeof *probe.features);
+
+  g_assert_cmpint (egis0575_e_enroll_same_placement (&gallery, &probe, &match), ==, 1);
+  g_assert_cmpint (match.score, ==, 1536);
+  g_assert_cmpint (match.votes, ==, 12);
+  g_assert_cmpint (match.dx, ==, 0);
+  g_assert_cmpint (match.dy, ==, 0);
+  g_assert_cmpmem (gallery.features, gallery.count * sizeof *gallery.features,
+                   original_gallery, gallery.count * sizeof *gallery.features);
+  g_assert_cmpmem (probe.features, probe.count * sizeof *probe.features,
+                   original_probe, probe.count * sizeof *probe.features);
+
+  for (int axis = 0; axis < 2; axis++)
+    for (int delta = 19; delta <= 20; delta++)
+      {
+        memcpy (probe.features, original_probe, probe.count * sizeof *probe.features);
+        for (int j = 0; j < probe.count; j++)
+          if (axis == 0)
+            probe.features[j].x += delta;
+          else
+            probe.features[j].y -= delta;
+        g_assert_cmpint (egis0575_e_enroll_same_placement (&gallery, &probe, &match), ==,
+                         delta == 19);
+      }
+
+  for (guint i = 0; i < G_N_ELEMENTS (rotations); i++)
+    {
+      Egis0575EMatchResult initial;
+
+      memcpy (gallery.features, original_gallery, gallery.count * sizeof *gallery.features);
+      memcpy (probe.features, original_probe, probe.count * sizeof *probe.features);
+      for (int j = 0; j < probe.count; j++)
+        {
+          gallery.features[j].x = probe.features[j].x = 100;
+          gallery.features[j].y = probe.features[j].y = 80;
+          probe.features[j].angle = (probe.features[j].angle + rotations[i] + 360) % 360;
+        }
+      g_assert_cmpint (egis0575_e_match_full (&gallery, &probe, &initial), >, 0);
+      g_assert_cmpint (initial.rotation, ==, (rotations[i] + 360) % 360);
+      for (int j = 0; j < gallery.count; j++)
+        {
+          gallery.features[j].x += initial.dx;
+          gallery.features[j].y += initial.dy;
+        }
+      g_assert_cmpint (egis0575_e_enroll_same_placement (&gallery, &probe, &match), ==,
+                       expected_same[i]);
+      g_assert_cmpint (match.dx, ==, 0);
+      g_assert_cmpint (match.dy, ==, 0);
+      memcpy (gallery.features, original_gallery, gallery.count * sizeof *gallery.features);
+    }
+
+  match_set_clear (&gallery);
+  match_set_clear (&probe);
+
+  oracle_set_init (&gallery, 2);
+  oracle_set_init (&probe, 2);
+  for (int i = 0; i < 2; i++)
+    set_descriptor_distance (&probe.features[i], &gallery.features[i], 8);
+  g_assert_cmpint (egis0575_e_enroll_same_placement (&gallery, &probe, &match), ==, 1);
+  g_assert_cmpint (match.score, ==, 240);
+  g_assert_cmpint (match.votes, ==, 2);
+
+  set_descriptor_distance (&probe.features[0], &gallery.features[0], 9);
+  g_assert_cmpint (egis0575_e_enroll_same_placement (&gallery, &probe, &match), ==, 0);
+  g_assert_cmpint (match.score, ==, 239);
+  g_assert_cmpint (match.votes, ==, 2);
+
+  set_descriptor_distance (&probe.features[0], &gallery.features[0], 8);
+  probe.features[1].flag = 2;
+  g_assert_cmpint (egis0575_e_enroll_same_placement (&gallery, &probe, &match), ==, 0);
+  g_assert_cmpint (match.score, ==, 120);
+  g_assert_cmpint (match.votes, ==, 1);
+
+  match_set_clear (&gallery);
+  match_set_clear (&probe);
+}
+
+static void
+test_enroll_finalize (void)
+{
+  Egis0575EFeatureSet frames[EGIS0575_E_ENROLL_SAMPLES] = { 0 };
+  Egis0575EFeature originals[EGIS0575_E_ENROLL_SAMPLES][12];
+  Egis0575EFeatureSet *groups = NULL;
+  int n_groups = 0;
+  guint8 serialized[65536];
+  int serialized_size;
+
+  for (int i = 0; i < EGIS0575_E_ENROLL_SAMPLES; i++)
+    {
+      oracle_set_init (&frames[i], 12);
+      memcpy (originals[i], frames[i].features, sizeof originals[i]);
+    }
+  g_assert_cmpint (egis0575_e_enroll_finalize (frames, EGIS0575_E_ENROLL_SAMPLES,
+                                               &groups, &n_groups), ==, 0);
+  g_assert_cmpint (n_groups, ==, 1);
+  g_assert_nonnull (groups);
+  g_assert_cmpint (groups[0].count, ==, 12);
+  g_assert_cmpint (groups[0].width, ==, 308);
+  g_assert_cmpint (groups[0].height, ==, 154);
+  serialized_size = egis0575_e_serialize (&groups[0], serialized, sizeof serialized);
+  g_assert_cmpint (serialized_size, ==, 5 + 11 + 12 * 69);
+  {
+    g_autofree gchar *digest = g_compute_checksum_for_data (G_CHECKSUM_SHA256,
+                                                              serialized + 5,
+                                                              serialized_size - 5);
+    g_test_message ("identical finalize payload=%d digest=%s", serialized_size - 5, digest);
+  }
+  for (int i = 0; i < EGIS0575_E_ENROLL_SAMPLES; i++)
+    {
+      g_assert_cmpmem (frames[i].features, sizeof originals[i], originals[i], sizeof originals[i]);
+      match_set_clear (&frames[i]);
+    }
+  g_free (groups[0].features);
+  g_free (groups);
+
+  memset (frames, 0, sizeof frames);
+  for (int i = 0; i < EGIS0575_E_ENROLL_SAMPLES; i++)
+    {
+      oracle_set_init (&frames[i], 12);
+      for (int p = 0; p < frames[i].count; p++)
+        {
+          frames[i].features[p].x += 30 * i;
+          frames[i].features[p].y += 17 * i;
+        }
+      memcpy (originals[i], frames[i].features, sizeof originals[i]);
+    }
+  g_assert_cmpint (egis0575_e_enroll_finalize (frames, EGIS0575_E_ENROLL_SAMPLES,
+                                               &groups, &n_groups), ==, 0);
+  g_assert_cmpint (n_groups, ==, 1);
+  g_assert_nonnull (groups);
+  g_assert_cmpint (groups[0].count, ==, 12);
+  serialized_size = egis0575_e_serialize (&groups[0], serialized, sizeof serialized);
+  g_assert_cmpint (serialized_size, ==, 5 + 11 + 12 * 69);
+  {
+    g_autofree gchar *digest = g_compute_checksum_for_data (G_CHECKSUM_SHA256,
+                                                              serialized + 5,
+                                                              serialized_size - 5);
+    g_test_message ("separated finalize payload=%d digest=%s", serialized_size - 5, digest);
+  }
+  for (int i = 0; i < EGIS0575_E_ENROLL_SAMPLES; i++)
+    {
+      g_assert_cmpmem (frames[i].features, sizeof originals[i], originals[i], sizeof originals[i]);
+      match_set_clear (&frames[i]);
+    }
+  g_free (groups[0].features);
+  g_free (groups);
+
+  g_assert_cmpint (egis0575_e_enroll_finalize (NULL, 0, &groups, &n_groups), ==, -1);
+  g_assert_null (groups);
+  g_assert_cmpint (n_groups, ==, 0);
+}
+
+static void
+test_enroll_decide (void)
+{
+  Egis0575EFeatureSet gallery, candidate;
+  Egis0575EMatchResult result;
+
+  oracle_set_init (&gallery, 12);
+  oracle_set_init (&candidate, 12);
+  g_assert_cmpint (egis0575_e_enroll_decide (&gallery, 1, &candidate, &result), ==,
+                   EGIS0575_E_ENROLL_HIGHLY_SIMILAR_POOLED);
+  g_assert_cmpint (result.score, ==, 1536);
+  g_assert_cmpint (result.votes, ==, 12);
+
+  for (int i = 0; i < candidate.count; i++)
+    candidate.features[i].x += 25;
+  g_assert_cmpint (egis0575_e_enroll_decide (&gallery, 1, &candidate, &result), ==,
+                   EGIS0575_E_ENROLL_ACCEPT);
+  g_assert_cmpint (result.score, ==, 1536);
+  g_assert_cmpint (result.votes, ==, 12);
+
+  g_assert_cmpint (egis0575_e_enroll_decide (NULL, 0, &candidate, &result), ==,
+                   EGIS0575_E_ENROLL_ACCEPT);
+  g_assert_cmpint (egis0575_e_enroll_decide (NULL, 1, &candidate, &result), ==,
+                   EGIS0575_E_ENROLL_MATCH_FAILED);
+  g_assert_cmpint (egis0575_e_enroll_decide (&gallery, -1, &candidate, &result), ==,
+                   EGIS0575_E_ENROLL_MATCH_FAILED);
+  g_assert_cmpint (egis0575_e_enroll_decide (&gallery, 1, NULL, &result), ==,
+                   EGIS0575_E_ENROLL_MATCH_FAILED);
+
+  match_set_clear (&gallery);
+  match_set_clear (&candidate);
+}
+
+static void
 assert_full_match (const Egis0575EFeatureSet *gallery, const Egis0575EFeatureSet *probe,
                    int score, int votes, int rotation, int dx, int dy, int rescued)
 {
@@ -668,7 +865,7 @@ test_match_allocation_failure (gconstpointer data)
 {
   gboolean live = GPOINTER_TO_INT (data);
   Egis0575EFeatureSet gallery, probe;
-  Egis0575EMatchResult result;
+  Egis0575EMatchResult result, enrollment_result;
   g_autofree Egis0575EFeature *original_gallery = NULL, *original_probe = NULL;
   g_autofree guint8 *original_image = NULL;
   gsize records_size;
@@ -698,6 +895,8 @@ test_match_allocation_failure (gconstpointer data)
   g_assert_cmpint (result.votes, ==, 6);
   g_assert_cmpint (result.dx, ==, 3);
   g_assert_cmpint (result.dy, ==, -2);
+  g_assert_cmpint (egis0575_e_enroll_same_placement (&gallery, &probe, &enrollment_result), ==, 1);
+  g_assert_cmpint (enrollment_result.score, ==, result.score);
 
   /* Allocations 3/4 are the x/y translation histograms. Live matching also
    * exercises failure of each rescue-context plane allocation. */
@@ -719,6 +918,20 @@ test_match_allocation_failure (gconstpointer data)
       g_assert_cmpint (result.dx, ==, 0);
       g_assert_cmpint (result.dy, ==, 0);
       g_assert_cmpint (result.rescued, ==, 0);
+
+      memset (&enrollment_result, 0xa5, sizeof enrollment_result);
+      allocation_count = 0;
+      allocation_fail_at = fail_at;
+      status = egis0575_e_enroll_same_placement (&gallery, &probe, &enrollment_result);
+      allocation_fail_at = 0;
+      g_assert_cmpuint (allocation_count, >=, fail_at);
+      g_assert_cmpint (status, ==, -1);
+      g_assert_cmpint (enrollment_result.score, ==, 0);
+      g_assert_cmpint (enrollment_result.votes, ==, 0);
+      g_assert_cmpint (enrollment_result.rotation, ==, 0);
+      g_assert_cmpint (enrollment_result.dx, ==, 0);
+      g_assert_cmpint (enrollment_result.dy, ==, 0);
+      g_assert_cmpint (enrollment_result.rescued, ==, 0);
 
       allocation_count = 0;
       allocation_fail_at = fail_at;
@@ -749,6 +962,9 @@ main (int argc, char **argv)
   g_test_add_func ("/egis0575/engine/deterministic", test_deterministic);
   g_test_add_func ("/egis0575/engine/matcher-filter-boundaries", test_matcher_filter_boundaries);
   g_test_add_func ("/egis0575/engine/matcher-boundaries", test_matcher_boundaries);
+  g_test_add_func ("/egis0575/engine/enroll-same-placement", test_enroll_same_placement);
+  g_test_add_func ("/egis0575/engine/enroll-decide", test_enroll_decide);
+  g_test_add_func ("/egis0575/engine/enroll-finalize", test_enroll_finalize);
   g_test_add_func ("/egis0575/engine/collision-replacement", test_collision_replacement);
   g_test_add_func ("/egis0575/engine/transform-golden", test_transform_golden);
   g_test_add_func ("/egis0575/engine/noimage-used-and-repeated", test_noimage_used_and_repeated);

@@ -4,15 +4,18 @@
 > A user reported `fprintd verify-match` with a different/un-enrolled finger on
 > local `0.2.2-1.1`. The exact cause is unproven; treat that build as unsafe and
 > do not rely on it for authentication. This supersedes “research concluded”,
-> KDE-grade, or “security verified” global claims. The `0.2.2-10` installation
-> recorded during these checks is a test-host snapshot, not a statement about
-> readers' installed versions. The `0.2.3` changes
-> are not system-installed on that host; its system library and PAM are
-> untouched. Limited local build-check v5 checks have completed, but security
-> acceptance is incomplete;
-> see [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
-> Neither these checks nor re-enrollment establish safety or FAR/FRR. Historical
-> statistics do not apply to the new preprocessing/matcher.
+> KDE-grade, or “security verified” global claims. **The user currently has
+> `0.2.4-2` installed and reports a good experience.** Success/no-match logs lack
+> per-attempt identity labels: this is a limited local experience check, not
+> FAR/FRR or security acceptance. **This release targets `0.2.5-1` (tag
+> `egis0575-v0.2.5`); independent hardware/security acceptance after system
+> installation of this version is not available.** Earlier independent v5 `build-check` checks
+> recorded host `0.2.2-10`, with `0.2.3` not system-installed and the system
+> library/PAM untouched. Those are historical snapshots, not the current state
+> or the version of the false-accept report; see
+> [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
+> Acceptance remains incomplete. Historical statistics do not apply to the new
+> preprocessing/matcher, and re-enrollment is not proof of safety.
 >
 > **Current boundary**: the matcher, enrollment/background gates, legacy/v3 policy,
 > and v5 engine payload are implemented. Driver, legacy-matcher, engine extraction/
@@ -21,9 +24,11 @@
 > regressions and limited local v5 checks are not Windows parity, SF314-43/-59
 > acceptance, or legacy/v3 validation. Legacy/v3 retains 335/150/650 without
 > recalibration; v5 keeps 5/660. Image-resampling rescue uses only live verify-time
-> probe images without changing v5 templates; it and shadow/native quality require
-> explicit experimental settings and default off. The default NBIS gate, 250 ms,
-> and default-off AGC, feedback, and second chance stay unchanged.
+> probe images without changing templates. Rescue, shadow/native, AGC, feedback
+> and second chance default off. The two included Linux experiments (selection
+> for new enrollment only and adaptive settling for v5 verify only) also default
+> off; any nonempty fixed settle setting takes precedence. Default NBIS and
+> 250 ms settling remain unchanged.
 > This preserves the historical decision chain of
 > [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575)
 > (`libfprint/` subtree), not acceptance of the new repair.
@@ -84,21 +89,30 @@ engine matcher (§6).
   historical result, not hardware revalidation of this change (protocol.en.md §6)
 
 ### Per-touch (turn) state machine
-- Default 250 ms settle (formerly 400 ms; evaluate only after the finger
-  settles); 1400 ms turn timeout (a single press never polls forever)
-- Frames passing the quality gate are submitted immediately (fast exit);
-  failing frames are simply discarded and retried within the turn window
-  until it times out
+- Default fixed settling remains 250 ms (formerly 400 ms), with a 1400 ms turn
+  timeout checked on lift or in frame callbacks. The included
+  `EGIS0575_ADAPTIVE_SETTLE=1` experiment defaults off and applies only to v5
+  verify; any nonempty fixed `EGIS0575_FINGER_SETTLE_MS` takes precedence
+- **On the default path (selection off)**, frames passing the quality gate are
+  immediately passed to candidate processing (fast exit); failing frames are
+  discarded and retried within the turn window. Explicit
+  `EGIS0575_ENROLL_SELECT=1` instead chooses one candidate within a same-press
+  window for new v5 enrollment, not immediate submission of every frame. Existing
+  templates are unchanged; this included experiment defaults off
 - After each accepted enrollment frame the waiting_for_lift state bit is
   set; re-arming happens only on a detected genuine lift (event-driven
   lockout, not a timer)
 - The 4-second stuck-presence watchdog does not authorize unconditional
   background replacement; recovery must obey the gate above
-- Repair policy: rejected low-feature/duplicate enrollment candidates do not
-  advance a stage; the first three consecutive rejections request a retry and
-  the fourth fails enrollment, never forces acceptance. Legacy/v3 matcher sets
-  require 11..120 features; v5 has separate engine feature/serialization checks
-  and a local overlap gate (windows-enrollment §6.1)
+- Repair policy: legacy/v3 rejected low-feature/duplicate enrollment candidates
+  do not advance a stage; the first three consecutive rejections request a retry
+  and the fourth fails enrollment, never forces acceptance. V5 targets 10 samples
+  by default (override 8..20 with `EGIS0575_ENGINE_SAMPLES`); candidates that pass
+  engine extraction/serialization remain pooled and advance progress even when the
+  placement helper reports high similarity, then the target pool is finalized through
+  the directed merge path. Only real extraction, comparison, or serialization failures
+  reject a v5 candidate. Legacy/v3 matcher sets require 11..120 features; see
+  windows-enrollment §6.1 for v5 boundaries.
 - v5 verify completes successfully as soon as any valid probe/gallery pair meets
   `votes >= 5 && score >= 660`; otherwise it collects at most 6 probes. An opened
   press turn finalizes on lift or when a frame callback detects the 1400 ms turn
@@ -137,7 +151,7 @@ engine matcher (§6).
 | Active width | **full 103, no dead zone** | settled by 600-frame column-activity analysis; EH577's 33 dead columns don't exist on EH575 |
 | swipe/press | press | §2 |
 | Claim budget/recycle | ported, budget relaxed to 200 | deadlock prevention; pushing harder hangs the firmware (§7) |
-| settle/turn timing | current defaults 250/1400 ms (formerly 400/1400 ms) | existing defaults retained; no timing changes in this repair |
+| settle/turn timing | defaults 250/1400 ms (formerly 400/1400 ms) | Default timing is retained; adaptive settling is a default-off v5 verify experiment, overridden by a nonempty fixed settle setting |
 | Stage-2 gate | ported + retuned on EH575 data | old-pipeline 86% pass rate; new pipeline awaits evaluation |
 | Matcher | v5 function-level DLL port; legacy/v3 coefficient-based scheme with reciprocal-unique hardening | Separate paths; §6's old small sample is not security acceptance, and new policy awaits validation |
 
@@ -281,6 +295,16 @@ six-probe/first-success replay (`--all-probes` explicitly evaluates all). Manual
 deletion and re-enrollment require the user's decision and still need new
 positive/negative tests; re-enrollment is not proof of safety.
 
+**0.2.5 engine template boundary**: new v6 `(yyaay)` stores the `raw`/default
+`centered` input tag and finalized merged groups, still containing feature records.
+Historical v5 is read as raw; legacy/v3 verifies by its own policy. **Downgrading to
+`0.2.3` may make new v6 unreadable.** Upgrading requires no migration, deletion or
+re-enrollment of readable templates. Valid stored v5/v6 gallery groups parse with
+at least 5 records; live engine candidates/probes still need 11, and the same-pair
+660 score/5 votes gate is unchanged. Each probe/gallery pair is computed once and
+reused for early exit, final verdict and logs. Synthetic coverage and the current
+limited 0.2.4-2 experience do not establish 0.2.5 hardware acceptance.
+
 ## 7. Stability engineering (historical hardware observations, new fixes pending validation)
 
 1. The calibration chain (read → reset → upload → POST_CAL polling)
@@ -331,10 +355,13 @@ positive/negative tests; re-enrollment is not proof of safety.
 
 ## 9. Open items
 
-1. First complete this repair's code/test checks; the user then decides whether
-   to install, manually re-enroll, and test genuine versus different/un-enrolled
-   fingers. None is completed yet; no full root-cause or safety claim follows.
-   Identify (1:N) safety and gallery-size limits also remain untested.
+1. `0.2.4-2` is now system-installed and the user reports a good experience, but
+   success/no-match logs lack per-attempt identity labels and are not FAR/FRR or
+   security acceptance. `0.2.5-1` lacks independent hardware/security acceptance
+   after system installation; earlier v5 build-check results do not replace new-version or legacy/v3
+   acceptance. Upgrading requires no re-enrollment of readable templates; wider
+   checks require separate user authorization. No full root-cause or safety claim
+   follows. Identify (1:N) safety and gallery-size limits remain untested.
 2. **Historical calibration to replace**: preserve the old 47-point margin
    (288 vs 335) and ambiguous runs verify-run-154913-1(299), 194308-4(307),
    195936-2(321), 195936-4(316), 20260916-112953-2(311) for traceability;
@@ -351,8 +378,9 @@ positive/negative tests; re-enrollment is not proof of safety.
    by a recovery path (first immediate re-read → on the second corrupt read,
    prefer template-embedded, otherwise previous-session calibration → bounded
    1 Hz re-reads; the cap remains 7 recoveries). An adopted block's first
-   all-0/all-FF warmup clears current+last caches and resumes re-reads. This
-   repair's related tests are being expanded; final pass status awaits checks
+   all-0/all-FF warmup clears current+last caches and resumes re-reads. Synthetic
+   cases cover short/zero reads, fallback selection, failed adoption and
+   cancel/dispose; independent hardware recovery validation remains open
    (protocol §8 item 3). The hard frame-read hang still needs the manual
    scripts/reset-sensor.sh
 4. Long-run adaptive thresholds (Windows has them): the 2026-10-04 decision

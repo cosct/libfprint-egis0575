@@ -4,14 +4,17 @@
 > `fprintd verify-match` with a different/un-enrolled finger on local `0.2.2-1.1`.
 > The exact cause is unproven; treat that build as unsafe and do not rely on it
 > for authentication. This supersedes earlier KDE-grade or “security verified”
-> global claims. The `0.2.2-10` installation recorded during these checks is a
-> test-host snapshot, not a statement about readers' installed versions. The
-> `0.2.3` changes are not system-installed on
-> that host; its system library and PAM are untouched. Limited local build-check
-> tests with a newly enrolled independent v5 template have completed; see
-> [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
-> Acceptance remains incomplete. Historical statistics, re-enrollment, and these
-> small checks do not establish safety or FAR/FRR.
+> global claims. **The user currently has `0.2.4-2` installed and reports a good
+> experience.** Success/no-match logs lack per-attempt identity labels: this is a
+> limited local experience check, not FAR/FRR or security acceptance.
+> **This release targets `0.2.5-1` (tag `egis0575-v0.2.5`); independent hardware/
+> security acceptance after system installation of this version is not available.**
+> Earlier independent v5 `build-check` checks recorded host `0.2.2-10`, with
+> `0.2.3` not system-installed and the system library/PAM untouched. Those are
+> historical snapshots, not the current state or the version of the false-accept
+> report; see [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
+> Acceptance remains incomplete. Historical statistics and re-enrollment do not
+> establish safety or FAR/FRR.
 >
 > **Protocol evidence is separate from repair status**: four-source comparisons
 > and dated USB observations remain the protocol baseline. Matcher/background/
@@ -233,7 +236,7 @@ checks are not bypassed after reinitialization.
     guards; `shadow` observes only and both experiments default off.
   - python: np.std > 31.0
 
-### Background/enrollment and local template boundary (implemented, synthetic regressions pass, hardware validation pending; not USB wire format)
+### 0.2.5 background/enrollment and local template boundary (synthetic coverage, post-install hardware acceptance incomplete; not USB wire format)
 
 - Images use `CLAMP(128+val-bg,0,255)`, retaining raw values without a background
   and copying row-end pixels for padding. Warmup requires **three consecutive
@@ -265,25 +268,51 @@ checks are not bypassed after reinitialization.
   `EGIS0575_ACTIVE_WIDTH` is capture-only; enroll/verify return `NOT_SUPPORTED`.
   Old v1/v2 lack a preprocessing tag and are incompatible: `DATA_INVALID`, never
   auto-delete/migrate or read users' raw data. Only after the user decides may
-  they manually delete old enrollment and re-enroll. No new system install has
-  occurred; legacy/v3 hardware validation remains pending. The separate limited
+  they manually replace an unreadable old enrollment. The current limited
+  `0.2.4-2` experience and earlier
   [local v5 checks](windows-engine-pipeline.md#8-local-hardware-checks) do not
-  validate legacy/v3, and re-enrollment alone proves no safety.
+  validate legacy/v3 security. `0.2.5-1` is not system-installed; upgrading requires
+  no re-enrollment of readable templates, and re-enrollment alone proves no safety.
 - **v5 is the default for new enrollment, still using a separate local host engine
-  template**: in the `0.2.3` changes, unset or empty `EGIS0575_ENGINE` selects v5;
+  template**: in 0.2.5, unset or empty `EGIS0575_ENGINE` selects v5;
   only exact `=0` selects legacy/v3, exact `=1` explicitly selects v5, and other
-  nonempty values warn and use v5. Model-5 feature payloads are stored in `(y aay)`.
-  Verification always dispatches by stored template type, not this variable.
-  Existing templates are never automatically converted, migrated, or deleted;
-  there is no automatic fallback between v5 and legacy/v3. Any valid probe/gallery pair meeting
-  `votes >= 5 && score >= 660` succeeds immediately; otherwise at most 6 probes
-  are collected. An opened press turn finalizes on lift or when a frame callback
-  detects the 1400 ms turn timeout: a valid probe without a passing pair (including
-  zero/low votes) means `NO_MATCH`; no valid probe means `RETRY`. Untouched idle
-  verify keeps waiting. The 1400 ms turn limit is not a whole-action deadline.
-  Rescue explicitly retains only live probe image context, never serializes it,
-  and remains compatible with existing v5 payloads. Enrollment still uses local
-  fixed 12-stage/overlap-rejection rules, not a full Windows enrollment port.
+  nonempty values warn and use v5. New templates use version 6 `(yyaay)`; the second
+  byte records `raw`/`centered` input policy. Historical version 5 `(yaay)` templates
+  are read as raw, and legacy/v3 still verifies by its own type. **Downgrading to
+  `0.2.3` may make new v6 templates unreadable.** Upgrading requires no migration,
+  deletion or re-enrollment of readable templates. New v5 enrollment defaults to
+  centered input and 10 samples;
+  `EGIS0575_ENGINE_INPUT=raw|centered` and `EGIS0575_ENGINE_SAMPLES=8..20` provide
+  controlled overrides. Once the target is reached, the driver runs the pinned-DLL-tested
+  directed pool, priority/merge, and finalize path and stores the resulting feature
+  groups. A candidate that passes engine extraction and serialization but is highly
+  similar remains pooled and advances progress. Verification always dispatches by
+  stored template type, not this variable. Existing templates are never automatically
+  converted, migrated, or deleted; there is no automatic fallback between v5 and
+  legacy/v3. Any valid probe/gallery pair meeting `votes >= 5 && score >= 660`
+  succeeds immediately; otherwise at most 6 probes are collected. An opened press
+  turn finalizes on lift or when a frame callback detects the 1400 ms turn timeout:
+  a valid probe without a passing pair (including zero/low votes) means `NO_MATCH`;
+  no valid probe means `RETRY`. Untouched idle verify keeps waiting. The 1400 ms turn
+  limit is not a whole-action deadline. Rescue explicitly retains only live probe image
+  context, never serializes it, and remains compatible with existing v5 payloads. The
+  complete WinBio `REDUNDANT_*`, total-attempt, and AE/feedback persistence behavior
+  is still not fully ported. The v5 `attempts`/`pooled` fields are Linux diagnostics,
+  not claimed equivalents of `MAX_ENROLL_TRY`/`CurrentEnrollNum`.
+- Valid stored v5/v6 gallery groups parse with at least **5** feature records;
+  live engine candidate/probe quality still requires **11**, and the same-pair
+  **660/5** gate is unchanged. Size, channel, length, coordinate and orientation
+  checks remain. V6 merged groups still contain feature records, not live images.
+- 0.2.5 computes each probe/gallery pair once and reuses results for early exit,
+  final verdict and logs. First-touch readiness reports `finger-needed` only after
+  background warmup, then `finger-present` on contact. Retry, lift finalization,
+  cancel/close shutdown and interface release have synthetic lifecycle coverage,
+  not acceptance of every hardware transfer-failure case.
+- Two included Linux experiments default off: `EGIS0575_ENROLL_SELECT=1` affects
+  future v5 enrollment only, leaving existing templates unchanged;
+  `EGIS0575_ADAPTIVE_SETTLE=1` applies only to v5 verify, with any nonempty fixed
+  `EGIS0575_FINGER_SETTLE_MS` taking precedence. Rescue, native/shadow, AGC,
+  feedback and second chance remain off by default; this is not complete Windows parity.
 
 ## 7. Windows online behavior, observed (2026-09-13, vmware-0.pcap, 57 s session)
 
@@ -328,7 +357,7 @@ manual `scripts/reset-sensor.sh`.
    (in-chain 97 soft resets do not speed it up; an in-driver USB port reset
    actually wedges the chain's polls for minutes, so plain waiting is the
    reliable heal)) — these observations are retained as history. Current
-   recovery (expanded tests/hardware regression still awaiting confirmation):
+   recovery (synthetic boundary coverage exists; independent hardware recovery acceptance remains open):
    immediately re-read after the first corrupt block; on the second, prefer
    valid v3 template-embedded calibration,
    otherwise the previous-session (`last_session_cal`) copy. Re-run reset/poll
@@ -381,14 +410,14 @@ windows-engine-tables §7), coverage 51%, early exit ~2 s. It shows the old
 early-exit/multi-probe/dual-frame paths ran, not validation of the new
 preprocessing/matcher or FAR. Historical local `0.2.2-1.1` received a live
 cross-finger `verify-match` report and must be treated as unsafe; its exact
-root cause is unproven. The `0.2.2-10` installation recorded during the local
-checks is a historical test-host snapshot. The `0.2.3` changes
-are not system-installed on that host; its system library and
-PAM are untouched. Separate build-check tests with a newly enrolled independent
-v5 template provide
+root cause is unproven. Earlier independent checks recorded host `0.2.2-10`,
+with `0.2.3` not system-installed and the system library/PAM untouched; these
+are historical snapshots. Independent v5 build-check outcomes apply only to
+those builds. The user now has `0.2.4-2` installed and reports a good experience,
+but logs lack per-attempt identity labels. This release's 0.2.5-1 has no independent
+hardware/security acceptance after system installation. See
 [limited local hardware results](windows-engine-pipeline.md#8-local-hardware-checks),
-not completed acceptance, FAR/FRR, Windows parity, SF314-43/-59 acceptance, or
-legacy/v3 validation.
+not FAR/FRR, Windows parity, SF314-43/-59 acceptance, or legacy/v3 validation.
 
 ## 10. Not yet reverse-engineered
 

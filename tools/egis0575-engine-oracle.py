@@ -59,7 +59,7 @@ CRT = {0x1ED60: "malloc", 0x1EE18: "calloc", 0x23AE4: "realloc",
        0x1D45C: "free", 0x1D560: "memcpy/memmove", 0x1DBC0: "memset"}
 HELPERS = {0x130C0: "config", 0xAB80: "ordinary", 0xB7B0: "match_wrapper",
            0xA3C0: "rescue_planes", 0xA6C0: "rescue", 0x15B70: "descriptor",
-           0x16260: "extract", 0x4540: "area_resample"}
+           0x16260: "extract", 0x4540: "area_resample", 0xD110: "enroll_same_placement"}
 DESC_BYTES = 61
 # Recorded from this pinned DLL on these exact synthetic generators, not from
 # the C port. They prevent a broken caller/stub from turning all-zero agreement
@@ -119,6 +119,25 @@ EXPECTED = {
     "rescue-negative-priority": (768, 6, 0, 0, 0, 0),
     "rescue-outside-margin": (768, 6, 0, 0, 0, 0),
 }
+EXPECTED_ENROLLMENT = {
+    # Tuple: same-placement flag, score, votes, rotation, dx, dy.
+    "enroll-same": (1, 1536, 12, 0, 0, 0),
+    "enroll-shift-x-19": (1, 1536, 12, 0, -19, 0),
+    "enroll-shift-x-20": (0, 1536, 12, 0, -20, 0),
+    "enroll-shift-x19": (1, 1536, 12, 0, 19, 0),
+    "enroll-shift-x20": (0, 1536, 12, 0, 20, 0),
+    "enroll-shift-y-19": (1, 1536, 12, 0, 0, -19),
+    "enroll-shift-y-20": (0, 1536, 12, 0, 0, -20),
+    "enroll-shift-y19": (1, 1536, 12, 0, 0, 19),
+    "enroll-shift-y20": (0, 1536, 12, 0, 0, 20),
+    "enroll-score240": (1, 240, 2, 0, 0, 0),
+    "enroll-score239": (0, 239, 2, 0, 0, 0),
+    "enroll-one-vote": (0, 128, 1, 0, 0, 0),
+    "enroll-rotation19": (1, 1536, 12, 19, 0, 0),
+    "enroll-rotation20": (0, 1536, 12, 20, 0, 0),
+    "enroll-rotation340": (0, 1536, 12, 340, 0, 0),
+    "enroll-rotation341": (1, 1536, 12, 341, 0, 0),
+}
 
 
 def validate_fixture(name, result):
@@ -148,6 +167,13 @@ def validate_fixture(name, result):
     expected_rescue = int(name.startswith("rescue-") and name != "rescue-no-image")
     if result["rescue_called"] != expected_rescue:
         raise OracleError(f"DLL {name} did not exercise the expected ordinary/rescue path")
+
+
+def validate_enrollment_fixture(name, match, same_placement):
+    keys = ("score", "votes", "rotation", "dx", "dy")
+    actual = (same_placement, *(match[key] for key in keys))
+    if actual != EXPECTED_ENROLLMENT[name]:
+        raise OracleError(f"DLL enrollment regression {name}: {actual} != {EXPECTED_ENROLLMENT[name]}")
 
 
 def digest(data):
@@ -374,6 +400,21 @@ class EngineDLL:
                     rescue_called=helpers.get("rescue@0xa6c0", 0),
                     descriptors_recomputed=helpers.get("descriptor@0x15b70", 0))
 
+    def same_placement(self, fixture):
+        gallery = self.feature_set(fixture["gallery"])
+        probe = self.feature_set(fixture["probe"])
+        originals = (self.features(gallery), self.features(probe))
+        before = self.helper_counts.copy()
+        same = self.call(0xD110, gallery, probe, self.cfg)
+        if same not in (0, 1):
+            raise OracleError(f"Unexpected DLL same-placement result: {same}")
+        if (self.features(gallery), self.features(probe)) != originals:
+            raise OracleError("DLL same-placement did not restore input features")
+        helpers = self.helper_counts - before
+        if helpers["enroll_same_placement@0xd110"] != 1 or helpers["ordinary@0xab80"] != 1:
+            raise OracleError("DLL same-placement did not exercise d110/ab80")
+        return same
+
     def extract(self, raw, retain_image=False):
         if len(raw) != 103 * 52:
             raise OracleError("Expected built-in 103x52 synthetic image")
@@ -408,6 +449,54 @@ class EngineDLL:
             summary["image_sha256"] = digest(bytes(self.uc.mem_read(image, meta[0] * meta[1])))
         return features, summary
 
+    def enroll_finalize(self, frames, sample_target=None):
+        """Run the bounded model-5 pool/finalize path on synthetic frames."""
+        old_samples, = self.read(self.cfg + 0x70, "i")
+        self.write(self.cfg + 0x70, "i", sample_target if sample_target is not None else 10)
+        context = self.call(0xBFC0)
+        steps = []
+        try:
+            for records in frames:
+                feature_set = self.feature_set(records)
+                before = self.features(feature_set)
+                code = self.call(0xD500, feature_set, context)
+                if code not in (0, 3, 4) or self.features(feature_set) != before:
+                    raise OracleError(f"DLL pool failed or modified its input: {code}")
+                state = dict(code=code)
+                for offset in (0, 4, 8, 0xc, 0x10, 0x14, 0x18, 0x1c):
+                    state[f"i32_{offset:x}"] = self.read(context + offset, "i")[0]
+                state["pooled"] = self.read(context + 4, "i")[0]
+                steps.append(state)
+            template = self.call(0xC570, context)
+            context = 0
+            if not template:
+                raise OracleError("DLL enrollment finalization failed")
+            try:
+                count, = self.read(template, "i")
+                pointers, = self.read(template + 8, "Q")
+                groups = []
+                for i in range(count):
+                    group, = self.read(pointers + i * 8, "Q")
+                    records, meta, image = self.features(group)
+                    valid = sum(f["angle"] >= 0 for f in records)
+                    if valid < self.config[0x16]:
+                        continue
+                    output = self.alloc(11 + len(records) * 69)
+                    size = self.call(0xEC70, group, output)
+                    if size < 0:
+                        raise OracleError(f"DLL merged-group serialization failed: {size}")
+                    groups.append(dict(count=valid, width=meta[0], height=meta[1],
+                                       payload_size=size,
+                                       payload_sha256=digest(bytes(self.uc.mem_read(output, size)))))
+                return dict(steps=steps, groups=groups,
+                            payload_size=32 + sum(g["payload_size"] for g in groups))
+            finally:
+                self.call(0xEA30, template)
+        finally:
+            if context:
+                self.call(0xC500, context)
+            self.write(self.cfg + 0x70, "i", old_samples)
+
     def report(self):
         return dict(versions=self.versions, crt_shims=dict(self.stub_counts),
                     helper_calls=dict(self.helper_counts),
@@ -434,6 +523,44 @@ def synthetic_features(n=12):
     return [dict(x=36 + (i % 6) * 42, y=34 + (i // 6) * 58, value=4000 + i,
                  angle=24, flag=i % 2, priority=0,
                  desc=lcg_bytes(0x05750000 + i * 0x12345, DESC_BYTES)) for i in range(n)]
+
+
+def enrollment_fixtures(dll):
+    """Synthetic boundaries for the DLL's FUN_18000d110 enrollment gate."""
+    base = synthetic_features()
+    cases = [dict(name="enroll-same", gallery=base, probe=[dict(f) for f in base])]
+    for axis, delta in (("x", -19), ("x", -20), ("x", 19), ("x", 20),
+                        ("y", -19), ("y", -20), ("y", 19), ("y", 20)):
+        probe = [dict(f, **{axis: f[axis] + delta}) for f in base]
+        cases.append(dict(name=f"enroll-shift-{axis}{delta}", gallery=base, probe=probe))
+
+    for bits, name in ((8, "enroll-score240"), (9, "enroll-score239")):
+        gallery = synthetic_features(2)
+        probe = [dict(f) for f in gallery]
+        for i, distance in enumerate((bits, 8)):
+            descriptor = bytearray(gallery[i]["desc"])
+            for bit in range(distance):
+                descriptor[bit // 8] ^= 1 << (bit % 8)
+            probe[i]["desc"] = bytes(descriptor)
+        cases.append(dict(name=name, gallery=gallery, probe=probe))
+
+    gallery = synthetic_features(2)
+    probe = [dict(f) for f in gallery]
+    probe[1]["flag"] = 2
+    cases.append(dict(name="enroll-one-vote", gallery=gallery, probe=probe))
+
+    for delta, expected_rotation in ((19, 19), (20, 20), (-20, 340), (-19, 341)):
+        gallery = [dict(f, x=100, y=80) for f in synthetic_features()]
+        probe = [dict(f, x=100, y=80, angle=(f["angle"] + delta) % 360)
+                 for f in synthetic_features()]
+        initial = dll.match(dict(gallery=gallery, probe=probe))
+        if initial["rotation"] != expected_rotation:
+            raise OracleError(f"Rotation fixture setup changed: {initial}")
+        gallery = [dict(f, x=f["x"] + initial["dx"], y=f["y"] + initial["dy"])
+                   for f in gallery]
+        cases.append(dict(name=f"enroll-rotation{expected_rotation}",
+                          gallery=gallery, probe=probe))
+    return cases
 
 
 def synthetic_boundary_features():
@@ -652,6 +779,20 @@ def native_match(library, fixture):
     return dict(score=score, votes=votes.value)
 
 
+def native_enroll_same_placement(library, fixture):
+    gallery, gr = native_set(fixture["gallery"])
+    probe, pr = native_set(fixture["probe"])
+    fn = library.egis0575_e_enroll_same_placement
+    fn.argtypes = [C.POINTER(NativeSet), C.POINTER(NativeSet), C.POINTER(NativeResult)]
+    fn.restype = C.c_int
+    result = NativeResult()
+    same = fn(C.byref(gallery), C.byref(probe), C.byref(result))
+    if same not in (0, 1):
+        raise OracleError(f"Native same-placement helper failed: {same}")
+    return dict(same_placement=same,
+                **{key: getattr(result, key) for key, _ in NativeResult._fields_})
+
+
 def native_extract(library, raw, retain_image=False):
     pixels = (C.c_uint8 * len(raw)).from_buffer_copy(raw)
     features = NativeSet()
@@ -791,6 +932,7 @@ def main():
     parser.add_argument("--extract", action="store_true", help="Also run full raw extraction on two built-in synthetic frames")
     parser.add_argument("--extract-live", action="store_true", help="Run extraction with explicit non-default DLL cfg[2]=1 and compare retained-image digests")
     parser.add_argument("--verify-repeat", action="store_true", help="Run each DLL match twice from fresh synthetic inputs and require identical state")
+    parser.add_argument("--enroll-finalize", action="store_true", help="Run default model-5 pool and final merge on deterministic multi-frame fixtures")
     parser.add_argument("--self-test", action="store_true", help="Also verify import traps and the negative-control regression assertion")
     parser.add_argument("--fixture", action="append", help="Run named fixture only (repeatable)")
     parser.add_argument("--instruction-limit", type=int, default=200_000_000)
@@ -857,6 +999,7 @@ def main():
             native_build = dict(library_sha256=digest(target.read_bytes()))
             library = C.CDLL(str(target))
         tests = fixtures()
+        tests.extend(dict(f, kind="enrollment") for f in enrollment_fixtures(dll))
         if not args.fixture or any(name.startswith("rescue-") for name in args.fixture):
             tests.extend(prepare_rescue(dll))
         available = {f["name"] for f in tests}
@@ -868,25 +1011,60 @@ def main():
             if args.fixture and fixture["name"] not in args.fixture:
                 continue
             result = dict(name=fixture["name"], dll=dll.match(fixture))
-            validate_fixture(fixture["name"], result["dll"])
+            is_enrollment = fixture.get("kind") == "enrollment"
+            if is_enrollment:
+                result["dll_same_placement"] = dll.same_placement(fixture)
+                validate_enrollment_fixture(fixture["name"], result["dll"],
+                                            result["dll_same_placement"])
+            else:
+                validate_fixture(fixture["name"], result["dll"])
             if args.verify_repeat:
                 if dll.match(fixture) != result["dll"]:
                     raise OracleError(f"Non-reproducible DLL match: {fixture['name']}")
+                if is_enrollment and dll.same_placement(fixture) != result["dll_same_placement"]:
+                    raise OracleError(f"Non-reproducible DLL enrollment decision: {fixture['name']}")
                 result["repeat_equal"] = True
             identity = dict(gallery=[dict(f, desc=f["desc"].hex()) for f in fixture["gallery"]],
                             probe=[dict(f, desc=f["desc"].hex()) for f in fixture["probe"]],
                             image_sha256=digest(fixture["image"]) if fixture.get("image") else None)
             result["fixture_sha256"] = canonical_digest(identity)
             if library:
-                result["native"] = native_match(library, fixture)
+                if is_enrollment:
+                    result["native"] = native_enroll_same_placement(library, fixture)
+                    expected = dict(same_placement=result["dll_same_placement"],
+                                    **{key: result["dll"][key] for key in
+                                       ("score", "votes", "rotation", "dx", "dy", "rescued")})
+                else:
+                    result["native"] = native_match(library, fixture)
+                    expected = result["dll"]
                 keys = list(result["native"])
-                result["equal"] = all(result["native"][k] == result["dll"][k] for k in keys)
+                result["equal"] = all(result["native"][k] == expected[k] for k in keys)
                 if not result["equal"]:
                     differences.append(fixture["name"])
             results.append(result)
         quality = run_quality(dll, library) if args.quality_source else []
         differences.extend(case["name"] for case in quality if not case["equal"])
         extraction = []
+        enrollment = []
+        if args.enroll_finalize:
+            def frame_identity(frames):
+                return [[dict(f, desc=f["desc"].hex()) for f in frame] for frame in frames]
+
+            for target in (8, 10, 20):
+                frames = [synthetic_features() for _ in range(target)]
+                enrollment.append(dict(name=f"identical-{target}",
+                                       raw_sha256=canonical_digest(frame_identity(frames)),
+                                       dll=dll.enroll_finalize(frames, target)))
+            shifted = [synthetic_features()]
+            shifted.extend([[dict(f, x=f["x"] + 30 * i, y=f["y"] + 17 * i)
+                             for f in synthetic_features()] for i in range(1, 10)])
+            enrollment.append(dict(name="separated-10", raw_sha256=canonical_digest(frame_identity(shifted)),
+                                   dll=dll.enroll_finalize(shifted, 10)))
+            if library and hasattr(library, "egis0575_e_enroll_finalize"):
+                # The native finalize ABI is intentionally not exposed through
+                # ctypes until its ownership contract has a dedicated harness.
+                for item in enrollment:
+                    item["native"] = "covered by C regression harness"
         if args.extract or args.extract_live:
             for kind in ("noise", "structured"):
                 raw = synthetic_image(kind)
@@ -899,10 +1077,10 @@ def main():
                     if not result["equal"]:
                         differences.append("extract-" + kind)
                 extraction.append(result)
-        report = dict(schema=1, dll_sha256=EXPECTED_SHA256, model=5, config=dll.config,
-                      results=results, extraction=extraction, quality=quality, runtime=dll.report(), differences=differences,
+        report = dict(schema=2, dll_sha256=EXPECTED_SHA256, model=5, config=dll.config,
+                      results=results, enrollment=enrollment, extraction=extraction, quality=quality, runtime=dll.report(), differences=differences,
                       self_tests=self_tests, native_build=native_build)
-        report["results_sha256"] = canonical_digest(dict(results=results, extraction=extraction, quality=quality))
+        report["results_sha256"] = canonical_digest(dict(results=results, enrollment=enrollment, extraction=extraction, quality=quality))
         print(json.dumps(report, indent=2, sort_keys=True))
         return 1 if differences else 0
 

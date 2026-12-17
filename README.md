@@ -60,6 +60,50 @@
   `DATA_INVALID` 拒绝。只有用户决定替换不可读旧录入后才手动删除（如
   `fprintd-delete`）并重录；这不代表误接受已修好。
 
+### Ubuntu 26.04：依赖与容器安装检查
+
+**按发行版选择 `.deb`，不要混用二进制产物：**
+
+- **Debian**：下载并安装不带 `ubuntu26.04` 后缀的 generic 包，依赖 `libgusb2`。
+- **Ubuntu 26.04**：只下载并安装 Ubuntu 26.04 原生构建的后缀包，依赖 `libgusb2a`，
+  不使用 generic Debian 包。目标文件为
+  `libfprint-egis0575_1.94.100+egis0575.0.2.5-1ubuntu26.04_amd64.deb`，
+  包内版本为 `1:1.94.100+egis0575.0.2.5-1ubuntu26.04`；原生包已在
+  [CI 50134618452](https://github.com/cosct/libfprint-egis0575/actions/runs/50134618452)
+  通过软件安装和动态链接门禁。
+
+真实 [CI 50127761253](https://github.com/cosct/libfprint-egis0575/actions/runs/50127761253)
+中，bookworm 构建的 generic 包在 Ubuntu 26.04 上通过了安装、系统库替换及
+`fprintd`/PAM 保留检查，但 `ldd -r` 报告缺少 **7 个 `LIBGUSB_0.1.0` 版本符号**。
+这证实该 generic 二进制与 Ubuntu `libgusb2a` ABI 失配；两者虽提供相同
+`libgusb.so.2` SONAME，**不能将 `libgusb2 | libgusb2a` 当作可互换依赖**。
+原生 Ubuntu 包的兼容性必须另行验证，不能因修改依赖或版本后缀就宣称成功。
+**不要添加 Debian 源或混装 Debian 的旧 `libgusb2`。** 本包保留
+`Conflicts: libfprint-2-2`，替换系统库包而不是删除 `fprintd` 或 `libpam-fprintd`；
+若 apt 模拟计划删除这两个包，应停止安装。
+
+[容器安装门禁](packaging/deb/test-ubuntu-install.sh) 仅用于可丢弃的 `ubuntu:26.04`
+容器，要求 Ubuntu `VERSION_ID=26.04`、存在 `/.dockerenv` 且 uid 为 0；任何 apt
+操作前还要求包内 Version 以 `ubuntu26.04` 结尾、Depends 明确依赖 `libgusb2a`，
+不能含 `libgusb2` 或 libgusb 二选一依赖，否则失败退出，防止错用或仅重命名 generic 包。
+只读挂载脚本和单个 `.deb`，不要映射 USB、D-Bus 或指纹存储。在该容器中运行
+（**不是在宿主机上运行**）：
+
+```sh
+sh packaging/deb/test-ubuntu-install.sh \
+  /absolute/path/to/libfprint-egis0575_1.94.100+egis0575.0.2.5-1ubuntu26.04_amd64.deb
+```
+
+检查覆盖原生 Ubuntu 源的依赖模拟与实际安装、`apt-get check`、驱动版本、系统库替换、
+`libgusb2a` 安装来源、`fprintd`/PAM 包及版本保留、PAM 配置摘要不变，以及
+`ldd -r`、`RTLD_NOW` 基本装载和 `LD_BIND_NOW=1 fprintd --help`；失败保留诊断输出，
+不会启动验证或采集。上述原生包检查已通过安装、fprintd/PAM 保留和动态链接。
+该轮原生单测 6 组通过，`fpi-assembling` 因缺少可选 Cairo 开发依赖跳过；四组 EH575
+测试均执行。以上结果仍不是完整 ABI、实机 USB 或安全验收。
+[Issue #4](https://github.com/cosct/libfprint-egis0575/issues/4) 中混装旧库后能采集但
+随后 USB 消失，仍是独立的、尚未归因或修复的问题；不能把该故障归因于上述 ABI
+失配，也不能宣称原生构建或依赖修正已解决 USB 故障。
+
 ## 解锁时怎样按指纹
 
 启动和传感器自动恢复时先移开手指。驱动收到连续 3 帧合格的空闲图像后，

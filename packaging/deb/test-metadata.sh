@@ -27,13 +27,23 @@ check_metadata() {
   DEBARCH=$2
   expected_version=$3
   expected_file=$4
+  DEB_TARGET=${5:-debian}
+  unset DEB_RUNTIME_DEPENDS
+  if [ "$#" -ge 6 ]; then
+    DEB_RUNTIME_DEPENDS=$6
+    expected_depends=$6
+  elif [ "$DEB_TARGET" = ubuntu26.04 ]; then
+    expected_depends='libc6, libglib2.0-0, libgusb2a, libpixman-1-0, libusb-1.0-0, libgudev-1.0-0, libssl3 | libssl3t64'
+  else
+    expected_depends='libc6, libglib2.0-0, libgusb2, libpixman-1-0, libusb-1.0-0, libgudev-1.0-0, libssl3 | libssl3t64'
+  fi
   . "$METADATA_SCRIPT"
 
   mkdir -p "$TMPDIR_TEST/stage/DEBIAN"
   write_deb_control > "$TMPDIR_TEST/stage/DEBIAN/control"
   assert_field Version "$expected_version"
   assert_field Provides 'libfprint-2-2 (= 1:1.94.100)'
-  assert_field Depends 'libc6, libglib2.0-0, libgusb2 | libgusb2a, libpixman-1-0, libusb-1.0-0, libgudev-1.0-0, libssl3 | libssl3t64'
+  assert_field Depends "$expected_depends"
   assert_field Conflicts 'libfprint-2-2, libfprint-2-dev'
   assert_field Replaces 'libfprint-2-2, libfprint-2-dev'
   assert_field Architecture "$DEBARCH"
@@ -67,6 +77,19 @@ check_metadata 0.2.1 arm64 \
 check_metadata 0.2.5 amd64 \
   '1:1.94.100+egis0575.0.2.5-1' \
   'libfprint-egis0575_1.94.100+egis0575.0.2.5-1_amd64.deb'
+check_metadata 0.2.5 amd64 \
+  '1:1.94.100+egis0575.0.2.5-1ubuntu26.04' \
+  'libfprint-egis0575_1.94.100+egis0575.0.2.5-1ubuntu26.04_amd64.deb' \
+  ubuntu26.04
+check_metadata 0.2.5 arm64 \
+  '1:1.94.100+egis0575.0.2.5-1ubuntu26.04' \
+  'libfprint-egis0575_1.94.100+egis0575.0.2.5-1ubuntu26.04_arm64.deb' \
+  ubuntu26.04 'libc6 (>= 2.41), libgusb2a (>= 0.4.9), libglib2.0-0t64 (>= 2.82)'
+
+if (VER=0.2.5; DEBARCH=amd64; DEB_TARGET=invalid; . "$METADATA_SCRIPT") >/dev/null 2>&1; then
+  printf 'FAIL: unsupported package target was accepted\n' >&2
+  failures=$((failures + 1))
+fi
 
 if ! command -v dpkg >/dev/null 2>&1; then
   printf 'SKIP: dpkg version validation/comparison (not installed)\n'
@@ -75,4 +98,4 @@ if ! command -v dpkg-deb >/dev/null 2>&1; then
   printf 'SKIP: dpkg-deb build/field validation (not installed)\n'
 fi
 [ "$failures" -eq 0 ] || exit 1
-printf 'PASS: generated control fields and epoch-free .deb filenames (3 cases)\n'
+printf 'PASS: generated dependencies, target versions and epoch-free filenames (5 cases; invalid target rejected)\n'

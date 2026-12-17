@@ -174,21 +174,58 @@ jobs:
           name: rpm-package
           path: '*.rpm'
 
+  build-ubuntu:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Derive version from tag
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            VER=$INPUT_VERSION
+          else
+            VER=${GITHUB_REF_NAME#egis0575-v}
+          fi
+          case "$VER" in
+            ''|*[!0123456789.]*)
+              echo "::error::version '$VER' must be X.Y.Z (digits only)"
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::version '$VER' must be X.Y.Z (digits only)"
+            exit 1
+          fi
+          printf 'VER=%s\n' "$VER" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+      - name: Build the native Ubuntu package
+        run: |
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates
+          SHA=$(curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/egis0575-v$VER.tar.gz" | sha256sum | cut -d' ' -f1)
+          test -n "$SHA"
+          EGIS0575_DEB_TARGET=ubuntu26.04 sh packaging/deb/build-deb.sh "$VER" "$SHA"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ubuntu-native-package
+          path: '*ubuntu26.04*.deb'
+          if-no-files-found: error
+
   ubuntu-install:
-    needs: [build-deb]
+    needs: [build-ubuntu]
     runs-on: ubuntu-latest
     container: ubuntu:26.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: deb-package
+          name: ubuntu-native-package
           path: ubuntu-package
       - name: Check Ubuntu replacement and runtime linkage
         run: sh packaging/deb/test-ubuntu-install.sh "$PWD"/ubuntu-package/*.deb
 
   release:
-    needs: [build-arch, build-deb, build-rpm, ubuntu-install]
+    needs: [build-arch, build-deb, build-rpm, build-ubuntu, ubuntu-install]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -231,7 +268,7 @@ jobs:
             - Capture/readiness fixes, image preprocessing optimizations and per-pair match reuse apply without enabling experimental switches.
             - Adaptive settling and enrollment frame selection are included but remain opt-in. Rescue, native/shadow quality, AGC, feedback and second chance also remain off by default.
             - Verification thresholds are unchanged. Existing templates retain their own input policy; newer version-6 templates may not be readable after downgrading to 0.2.3. No automatic template migration or deletion is performed.
-            - Debian packaging accepts libgusb2 or libgusb2a. An Ubuntu 26.04 installation gate checks replacement of the distribution libfprint, retention of fprintd/PAM packages and basic runtime linkage; this is not full ABI or USB hardware validation.
+            - Debian and Ubuntu 26.04 packages are built separately, with dependencies resolved from their actual linked libraries. Ubuntu users must select the native .deb carrying the ubuntu26.04 version suffix; libgusb2 and libgusb2a must not be treated as interchangeable. The Ubuntu installation gate checks libfprint replacement, fprintd/PAM retention and basic runtime linkage, not full ABI or USB hardware behavior.
 
             ## Validation and security boundary
 

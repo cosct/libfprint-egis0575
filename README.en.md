@@ -83,35 +83,53 @@ implementation changes, not new-version acceptance based on that limited feedbac
 
 ### Ubuntu 26.04: dependencies and container installation checks
 
-The `.deb` runtime dependency alternative is **`libgusb2 | libgusb2a`**. Ubuntu 26.04
-uses the native package `libgusb2a` (known version `0.4.9-7`), whose official file
-list includes `libgusb.so.2`. A shared SONAME does not prove full ABI compatibility.
-**Do not add Debian repositories or mix in Debian's old `libgusb2` as a supported
-solution.** The package retains `Conflicts: libfprint-2-2` to replace the system
-library package, not to remove `fprintd` or `libpam-fprintd`. Stop if APT simulation
-plans to remove either of those packages.
+**Choose the `.deb` for the distribution; do not mix binary artifacts:**
+
+- **Debian**: download and install the generic package without the `ubuntu26.04`
+  suffix; it depends on `libgusb2`.
+- **Ubuntu 26.04**: download and install only the Ubuntu 26.04 native-built suffix
+  package, depending on `libgusb2a`, not the generic Debian package. The target file is
+  `libfprint-egis0575_1.94.100+egis0575.0.2.5-1ubuntu26.04_amd64.deb`, with package
+  version `1:1.94.100+egis0575.0.2.5-1ubuntu26.04`. Native build/install gate results
+  are still pending.
+
+In real [CI 50127761253](https://github.com/cosct/libfprint-egis0575/actions/runs/50127761253),
+the bookworm-built generic package passed Ubuntu 26.04 installation, system-library
+replacement and fprintd/PAM preservation, but `ldd -r` reported **7 missing
+`LIBGUSB_0.1.0` versioned symbols**. This establishes an ABI mismatch between that
+generic binary and Ubuntu's `libgusb2a`. Sharing the `libgusb.so.2` SONAME does
+**not make `libgusb2 | libgusb2a` interchangeable dependencies**. Native Ubuntu
+compatibility needs separate verification; changing dependencies or a version
+suffix does not establish success. **Do not add Debian repositories or mix in
+Debian's old `libgusb2`.** The package retains `Conflicts: libfprint-2-2` to replace
+the system library, not to remove `fprintd` or `libpam-fprintd`. Stop if APT
+simulation plans to remove either package.
 
 The [container installation gate](packaging/deb/test-ubuntu-install.sh) is only for
 a disposable `ubuntu:26.04` container. It requires Ubuntu `VERSION_ID=26.04`,
-`/.dockerenv` and uid 0, failing before any APT operation if a guard is unmet.
-Mount the script and one `.deb` read-only; do not expose USB, D-Bus or fingerprint
-storage. Run inside that container, **not on the host**:
+`/.dockerenv` and uid 0. Before any APT operation it also requires a package Version
+ending in `ubuntu26.04` and Depends explicitly requiring `libgusb2a`, with no
+`libgusb2` or a libgusb alternative. A wrong or merely renamed generic package
+fails immediately. Mount the script and one `.deb` read-only; do not expose USB,
+D-Bus or fingerprint storage. Run inside that container, **not on the host**:
 
 ```sh
-sh packaging/deb/test-ubuntu-install.sh /absolute/path/to/one.deb
+sh packaging/deb/test-ubuntu-install.sh \
+  /absolute/path/to/libfprint-egis0575_1.94.100+egis0575.0.2.5-1ubuntu26.04_amd64.deb
 ```
 
 Checks cover native Ubuntu dependency simulation and installation, `apt-get check`,
 the driver version, system-library replacement, native `libgusb2a` availability,
 preservation of fprintd/PAM packages and versions, unchanged PAM configuration
 hashes, `ldd -r`, basic `RTLD_NOW` loading and `LD_BIND_NOW=1 fprintd --help`.
-They do not start verification or capture. These are software installation and
-dynamic-symbol checks, not full ABI, physical USB or security acceptance. They
-are limited to that container setup and do not establish complete Ubuntu 26.04 support.
+Failures retain diagnostic output; the checks do not start verification or capture.
+Native-package results remain pending, not a claim of new CI success or completed
+support. Even a pass would not establish full ABI, physical USB or security acceptance.
 [Issue #4](https://github.com/cosct/libfprint-egis0575/issues/4) reported capture
 working after mixing in the old library, followed by the USB sensor disappearing.
-That is a separate, unattributed and unresolved issue; a dependency correction
-does not demonstrate that the USB failure is fixed.
+That remains a separate, unattributed and unresolved issue: neither attribution
+to the above ABI mismatch nor a USB fix through native rebuilding or dependency
+changes has been established.
 
 ## Using the sensor to unlock
 

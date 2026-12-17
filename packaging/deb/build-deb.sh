@@ -21,6 +21,19 @@ TAG="egis0575-v$VER"
 SRC="libfprint-egis0575-$TAG"
 OUTPUT_DIR=$PWD
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
+BUILD_OS=
+if [ -r /etc/os-release ]; then
+  BUILD_OS=$(. /etc/os-release; printf '%s:%s' "${ID:-}" "${VERSION_ID:-}")
+fi
+DEB_TARGET=${EGIS0575_DEB_TARGET:-debian}
+if [ -z "${EGIS0575_DEB_TARGET:-}" ] && [ "$BUILD_OS" = ubuntu:26.04 ]; then
+  DEB_TARGET=ubuntu26.04
+fi
+case "$DEB_TARGET" in
+  debian) ;;
+  ubuntu26.04) [ "$BUILD_OS" = ubuntu:26.04 ] || { printf 'Ubuntu target requires native Ubuntu 26.04\n' >&2; exit 1; } ;;
+  *) printf 'unsupported Debian package target\n' >&2; exit 1 ;;
+esac
 SOURCE_LIBFPRINT=
 if [ -n "${EGIS0575_DEB_SOURCE_DIR:-}" ]; then
   [ "$#" -eq 1 ] || { printf 'checkout mode does not accept a tarball checksum\n' >&2; exit 1; }
@@ -66,12 +79,39 @@ meson setup "$BUILD" "$SOURCE_LIBFPRINT" --prefix=/usr -D introspection=false -D
 # Install libfprint's hwdb alongside the distribution's fingerprint hwdb.
 # EH575 is not marked autosuspend-capable in our list; system rules may differ.
 meson compile -C "$BUILD"
+if [ -n "${EGIS0575_DEB_SOURCE_DIR:-}" ]; then
+  meson test -C "$BUILD" --no-rebuild --suite=unit-tests --print-errorlogs
+fi
 DESTDIR="$STAGE" meson install -C "$BUILD"
 
 # strip ELF binaries and libraries (matching what makepkg does for the AUR
 # package); non-ELF files in the tree are left untouched
 find "$STAGE" -type f -exec sh -c 'file -b "$1" | grep -q "^ELF" && strip --strip-unneeded "$1"' _ {} \; || true
 
+# Resolve dependencies from the built ELF, including the actual libgusb ABI.
+mkdir -p "$WORKDIR/debian"
+cat > "$WORKDIR/debian/control" <<EOF
+Source: libfprint-egis0575
+Section: libs
+Priority: optional
+Maintainer: cosct <cosct@outlook.com>
+
+Package: libfprint-egis0575
+Architecture: $DEBARCH
+Description: experimental EH575 driver
+EOF
+LIBRARY=$(find "$STAGE" -type f -name 'libfprint-2.so.*')
+[ -n "$LIBRARY" ] && [ -f "$LIBRARY" ] || exit 1
+DEB_RUNTIME_DEPENDS=$(CDPATH= cd "$WORKDIR" && dpkg-shlibdeps -O -e"$LIBRARY")
+case "$DEB_RUNTIME_DEPENDS" in
+  shlibs:Depends=*) DEB_RUNTIME_DEPENDS=${DEB_RUNTIME_DEPENDS#shlibs:Depends=} ;;
+  *) printf 'cannot resolve ELF dependencies\n' >&2; exit 1 ;;
+esac
+[ -n "$DEB_RUNTIME_DEPENDS" ] || exit 1
+if [ "$DEB_TARGET" = ubuntu26.04 ]; then
+  printf '%s\n' "$DEB_RUNTIME_DEPENDS" | grep -Eq '(^|, *)libgusb2a([ (]|,|$)' || exit 1
+fi
+printf 'Resolved runtime dependencies: %s\n' "$DEB_RUNTIME_DEPENDS"
 mkdir -p "$STAGE"/DEBIAN
 write_deb_control > "$STAGE"/DEBIAN/control
 # refresh the dynamic-linker cache after install/upgrade/removal

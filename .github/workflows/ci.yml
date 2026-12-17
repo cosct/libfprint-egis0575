@@ -81,14 +81,21 @@ jobs:
           if-no-files-found: error
 
   ubuntu-install:
-    needs: [deb-package]
     runs-on: ubuntu-latest
     container: ubuntu:26.04
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - name: Test Debian and Ubuntu package metadata
+        run: sh packaging/deb/test-metadata.sh
+      - name: Build against the native Ubuntu libgusb ABI
+        run: |
+          VER=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
+          EGIS0575_DEB_SOURCE_DIR="$GITHUB_WORKSPACE" EGIS0575_DEB_TARGET=ubuntu26.04 \
+            sh packaging/deb/build-deb.sh "$VER"
+      - uses: actions/upload-artifact@v7
         with:
-          name: deb-install-check
-          path: ubuntu-package
+          name: ubuntu-native-package
+          path: '*ubuntu26.04*.deb'
+          if-no-files-found: error
       - name: Check Ubuntu replacement and runtime linkage
-        run: sh packaging/deb/test-ubuntu-install.sh "$PWD"/ubuntu-package/*.deb
+        run: sh packaging/deb/test-ubuntu-install.sh "$PWD"/*ubuntu26.04*.deb

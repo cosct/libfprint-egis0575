@@ -41,13 +41,28 @@ case "$deb" in
     *) fail 'the .deb path must be absolute' ;;
 esac
 [ -f "$deb" ] && [ -r "$deb" ] || fail 'the .deb must be a readable file'
-for tool in apt-get apt-cache dpkg-deb dpkg-query mktemp; do
+for tool in apt-get apt-cache dpkg-deb dpkg-query mktemp grep; do
     command -v "$tool" >/dev/null 2>&1 || fail "missing container tool: $tool"
 done
 package=$(dpkg-deb -f "$deb" Package) || fail 'cannot read .deb package metadata'
 [ "$package" = libfprint-egis0575 ] || fail 'expected package libfprint-egis0575'
 expected_version=$(dpkg-deb -f "$deb" Version) || fail 'cannot read .deb version'
 [ -n "$expected_version" ] || fail 'the .deb has no Version'
+# CI 50127761253 found a LIBGUSB_0.1.0 ABI mismatch in the bookworm/generic artifact.
+# Reject the wrong artifact before any APT operation, even if it was renamed.
+case "$expected_version" in
+    *ubuntu26.04) ;;
+    *) fail 'requires a native .deb Version ending in ubuntu26.04, not the generic Debian package' ;;
+esac
+depends=$(dpkg-deb -f "$deb" Depends) || fail 'cannot read .deb dependencies'
+if printf '%s\n' "$depends" | grep -Eq '(^|[,|])[[:space:]]*libgusb2([[:space:](,:]|$)'; then
+    fail 'native .deb Depends must not contain libgusb2'
+else
+    dependency_status=$?
+    [ "$dependency_status" -eq 1 ] || fail 'cannot inspect .deb dependencies'
+fi
+printf '%s\n' "$depends" | grep -Eq '(^|,)[[:space:]]*libgusb2a([[:space:]]*\([^)]*\))?[[:space:]]*(,|$)' ||
+    fail 'native .deb Depends must require libgusb2a directly'
 
 workdir=$(mktemp -d /tmp/egis0575-ubuntu-install.XXXXXX) || fail 'cannot create temporary directory'
 readonly workdir

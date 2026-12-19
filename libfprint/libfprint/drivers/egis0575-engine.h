@@ -39,6 +39,14 @@
 #define EGIS0575_E_INPUT_HEIGHT 88
 #define EGIS0575_E_SCALE 1792                    /* cfg[5]: x/1024 */
 
+/* Algorithm geometry only, not a Windows preprocessing or template policy.
+ * The driver continues to use LOCAL; SENSOR is for offline native comparisons. */
+typedef enum
+{
+  EGIS0575_E_GEOMETRY_LOCAL,
+  EGIS0575_E_GEOMETRY_SENSOR,
+} Egis0575EGeometry;
+
 /* Byte image: row-major, stride = width. */
 typedef struct
 {
@@ -60,6 +68,9 @@ int  egis0575_e_image_alloc (Egis0575EImage *image, int width, int height);
 void egis0575_e_image_free (Egis0575EImage *image);
 int  egis0575_e_plane_alloc (Egis0575EPlane *plane, int width, int height);
 void egis0575_e_plane_free (Egis0575EPlane *plane);
+/* In-place image stages; neither function implies a complete Windows pipeline. */
+int egis0575_e_image_invert (Egis0575EImage *image);
+int egis0575_e_image_flip_vertical (Egis0575EImage *image);
 
 /* Resampling and conversion. Allocating stages return 0 on success, -1 on
  * allocation failure. */
@@ -129,6 +140,10 @@ void egis0575_e_describe (Egis0575EFeatureSet *set, Egis0575EContext *context);
  * -1 on allocation failure, leaving set empty on failure. */
 int  egis0575_e_extract (const uint8_t *raw, Egis0575EFeatureSet *set);
 int  egis0575_e_extract_live (const uint8_t *raw, Egis0575EFeatureSet *set);
+/* LOCAL preserves 176x88 -> 308x154; SENSOR skips the first resample and
+ * extracts 103x52 -> 180x91. No Windows host preprocessing is applied here. */
+int  egis0575_e_extract_geometry (const uint8_t *raw, Egis0575EFeatureSet *set,
+                                  Egis0575EGeometry geometry, int keep_image);
 
 /* Serialised feature set (the DLL's layout with its obfuscation cipher left
  * out): 0x44, 24-bit length, 0x45, header, records. Returns the size. */
@@ -192,6 +207,10 @@ Egis0575EEnrollDecision egis0575_e_enroll_decide (
 #define EGIS0575_E_ENROLL_MAX_BYTES 170000
 int egis0575_e_enroll_finalize (const Egis0575EFeatureSet *frames, int n_frames,
                                Egis0575EFeatureSet **groups_out, int *n_groups_out);
+/* The caller must supply one geometry; mixed-size enrollment is rejected. */
+int egis0575_e_enroll_finalize_geometry (const Egis0575EFeatureSet *frames, int n_frames,
+                                        Egis0575EGeometry geometry,
+                                        Egis0575EFeatureSet **groups_out, int *n_groups_out);
 
 /* Match one gallery against one probe. Only the live probe needs an image for
  * the DLL's rescue branch; persisted v5 gallery records remain sufficient.

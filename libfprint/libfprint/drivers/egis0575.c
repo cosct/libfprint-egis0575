@@ -143,6 +143,39 @@ typedef struct
   guint               stretch_p5, stretch_p99;
 } Egis0575EnrollSelection;
 
+typedef enum
+{
+  EGIS0575_CAL_SOURCE_NONE,
+  EGIS0575_CAL_SOURCE_SENSOR,
+  EGIS0575_CAL_SOURCE_PREVIOUS_SESSION,
+  EGIS0575_CAL_SOURCE_TEMPLATE,
+} Egis0575CalibrationSource;
+
+typedef enum
+{
+  EGIS0575_CAL_VALID_NONE,
+  EGIS0575_CAL_VALID_VDM_ONLY,
+} Egis0575CalibrationValidity;
+
+/* Local VDM provenance, not a full Windows calibration cache: neither its
+ * scalar parameters nor bad-pixel mask are available. Generations identify
+ * host-side blocks and successful uploads, not firmware revisions. */
+typedef struct
+{
+  Egis0575CalibrationSource   source;
+  Egis0575CalibrationValidity validity;
+  guint64                     generation;
+} Egis0575CalibrationBlockState;
+
+typedef struct
+{
+  Egis0575CalibrationBlockState active;
+  Egis0575CalibrationBlockState last_good;
+  guint64                       data_generation;
+  guint64                       upload_generation;
+  guint64                       uploaded_data_generation; /* zero after release, before a valid 73 ACK */
+} Egis0575CalibrationState;
+
 /* Struct to share data across lifecycle */
 struct _FpDeviceEgis0575
 {
@@ -176,8 +209,9 @@ struct _FpDeviceEgis0575
   guint         frame_reads_this_claim;
   gboolean      has_pre_init_run;
 
-  guint8       *calibration;       /* active 5356-byte block; only a fallback across actions */
-  guint8       *last_session_cal;  /* previous validated block; never skips the fresh read */
+  guint8       *calibration;       /* active 5356-byte VDM block; only a fallback across actions */
+  guint8       *last_session_cal;  /* previous validated VDM block; never skips the fresh read */
+  Egis0575CalibrationState cal_state;
   guint         cal_read_recoveries; /* bounded reset+re-read attempts after a broken calibration read */
   gint64        last_finger_activity_ms; /* anchor for the deep-idle cadence */
   gboolean      cal_skip;          /* EGIS0575_SKIP_CALIBRATION=1: EH577-style, no cal */
@@ -197,7 +231,7 @@ struct _FpDeviceEgis0575
   GPtrArray    *verify_probes;     /* Egis0575MFeatureSet* per collected probe */
   Egis0575MFeatureSet *verify_gallery;  /* unpacked enrolled feature frames */
   guint         verify_gallery_n;
-  guint8       *embedded_cal;      /* current template's calibration block: fallback when the sensor read is broken */
+  guint8       *embedded_cal;      /* current template's VDM block: fallback when the sensor read is broken */
   gboolean      cal_recovery_adopted; /* fallback awaiting the first warmup frame's structure check */
 
   Egis0575MFeatureSet *enroll_feats;    /* heap: legacy sets exceed the GObject instance limit */
@@ -433,6 +467,7 @@ static void capture_transfer_submit (FpDeviceEgis0575 *self, FpiUsbTransfer *tra
 static void agc_parse_response (FpDeviceEgis0575 *self, const Packet *pkt,
                                 FpiUsbTransfer *transfer);
 static void agc_reset_state (FpDeviceEgis0575 *self);
+static void secure_wipe (void *p, gsize len);
 
 static gboolean
 calibration_block_is_broken (const guint8 *calibration)
@@ -446,21 +481,57 @@ calibration_block_is_broken (const guint8 *calibration)
   return TRUE;
 }
 
+static void
+calibration_block_clear (guint8 **block)
+{
+  if (*block)
+    secure_wipe (*block, EGIS0575_IMGSIZE);
+  g_clear_pointer (block, g_free);
+}
+
+static void
+calibration_clear_active (FpDeviceEgis0575 *self)
+{
+  calibration_block_clear (&self->calibration);
+  memset (&self->cal_state.active, 0, sizeof (self->cal_state.active));
+  self->cal_state.uploaded_data_generation = 0;
+  self->cal_recovery_adopted = FALSE;
+}
+
+static void
+calibration_clear_cached (FpDeviceEgis0575 *self)
+{
+  calibration_clear_active (self);
+  calibration_block_clear (&self->last_session_cal);
+  memset (&self->cal_state.last_good, 0, sizeof (self->cal_state.last_good));
+}
+
+/* Called after the existing read-tail or adopted idle-frame check. This
+ * validates VDM only; the caller records its source independently. */
+static void
+calibration_mark_vdm_valid (FpDeviceEgis0575 *self)
+{
+  if (!self->cal_state.active.generation)
+    self->cal_state.active.generation = ++self->cal_state.data_generation;
+  self->cal_state.active.validity = EGIS0575_CAL_VALID_VDM_ONLY;
+}
+
 /* Do not promote a partial read or a not-yet-checked adopted block into the
  * previous-session fallback. The active pointer must be empty for a new read. */
 static void
 stash_calibration (FpDeviceEgis0575 *self)
 {
-  if (!self->calibration)
-    return;
-
-  if (!self->cal_recovery_adopted && !calibration_block_is_broken (self->calibration))
+  if (self->calibration && !self->cal_recovery_adopted &&
+      !calibration_block_is_broken (self->calibration))
     {
-      g_clear_pointer (&self->last_session_cal, g_free);
+      /* Preserve the existing tail check even if cancellation stopped between
+       * the complete read callback and SM_CAL_CHECK. Upload is independent. */
+      calibration_mark_vdm_valid (self);
+      calibration_block_clear (&self->last_session_cal);
       self->last_session_cal = g_steal_pointer (&self->calibration);
+      self->cal_state.last_good = self->cal_state.active;
     }
-  else
-    g_clear_pointer (&self->calibration, g_free);
+  calibration_clear_active (self);
 }
 
 /* Watchdog check + full recovery path. Called from the idle (no-finger)
@@ -503,7 +574,6 @@ sensor_health_watchdog (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer, FpiSsm
 
   self->weak_press_events = 0;
   self->weak_press_window_start = 0;
-  self->last_full_init_time = now;
   self->capture_armed = FALSE;
   report_finger_status (self, FALSE, "sensor recovery");
 
@@ -518,9 +588,7 @@ sensor_health_watchdog (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer, FpiSsm
         fpi_ssm_mark_failed (ssm, g_steal_pointer (&error));
         return TRUE;
       }
-    g_clear_pointer (&self->calibration, g_free);
-    g_clear_pointer (&self->last_session_cal, g_free);
-    self->cal_recovery_adopted = FALSE;
+    calibration_clear_cached (self);
     fpi_ssm_jump_to_state_delayed (ssm, SM_CAL_START, EGIS0575_STARTUP_TIMEOUT_RECOVERY_DELAY_MS);
   }
   return TRUE;
@@ -562,8 +630,8 @@ sensor_health_watchdog (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer, FpiSsm
  * speed it up; a USB port reset wedges the chain's polls for minutes, so
  * waiting is the only reliable heal). Recovery therefore: one immediate
  * re-read for transient corruption, adoption of the verify template's
- * embedded calibration block (current v3 prints — the Windows host-side cache
- * carried through fprintd storage), then patient 1 Hz re-reads until the
+ * embedded VDM block (current v3 prints — a VDM-only fallback carried through
+ * fprintd storage), then patient 1 Hz re-reads until the
  * firmware rebuild finishes. Past the cap the action fails cleanly. */
 #define EGIS0575_CAL_READ_MAX_RECOVERIES           7
 #define EGIS0575_CAL_REREAD_DELAY_MS            1000
@@ -641,10 +709,9 @@ report_finger_status (FpDeviceEgis0575 *self,
  *              (x, y, orientation index, 64-byte descriptor);
  *   version 2: (y aa(qqyay) ay) — additionally embeds the 5356-byte
  *              calibration block captured at enroll time. The block is the
- *              Windows host-side cache carried through fprintd's print
- *              storage (Windows persists it in the registry and uploads it
- *              every session, protocol.md §4C): when the sensor-side
- *              calibration read is invalidated (post-session all-zero
+ *              VDM-only host fallback carried through fprintd's print
+ *              storage, not the full Windows calibration state: when the
+ *              sensor-side calibration read is invalidated (post-session all-zero
  *              block, §8 #3) the embedded copy is uploaded instead.
  *
  * The v0.2.0 driver wrote aa(qqay) and silently dropped the orientation
@@ -736,7 +803,7 @@ unpack_feature_frames (GVariant             *data,
   GVariant *frames;
   guint8 version;
   guint n_frames, fi;
-  g_autofree guint8 *cal_copy = NULL;
+  guint8 *cal_copy = NULL;
 
   *out_sets = NULL;
   *out_n = 0;
@@ -780,7 +847,7 @@ unpack_feature_frames (GVariant             *data,
       else if (cal_len == EGIS0575_IMGSIZE)
         {
           /* Copied to the caller only on success: every FALSE return must
-           * leave *out_cal NULL (the autofree frees this copy otherwise). */
+           * leave *out_cal NULL and wipe this copy before freeing. */
           cal_copy = g_memdup2 (cal_data, EGIS0575_IMGSIZE);
         }
       g_variant_unref (cal);
@@ -791,6 +858,7 @@ unpack_feature_frames (GVariant             *data,
   n_frames = (guint) g_variant_n_children (frames);
   if (n_frames == 0 || n_frames > 64)
     {
+      calibration_block_clear (&cal_copy);
       g_variant_unref (frames);
       return FALSE;
     }
@@ -848,12 +916,15 @@ unpack_feature_frames (GVariant             *data,
 
   if (out_cal)
     *out_cal = g_steal_pointer (&cal_copy);
+  else
+    calibration_block_clear (&cal_copy);
 
   *out_sets = sets;
   *out_n = n_frames;
   return TRUE;
 
 invalid_frames:
+  calibration_block_clear (&cal_copy);
   g_variant_unref (frames);
   secure_wipe (sets, (gsize) n_frames * sizeof (*sets));
   g_free (sets);
@@ -2469,6 +2540,7 @@ recycle_interface_claim (FpDevice *dev,
                                        error))
     return FALSE;
 
+  FPI_DEVICE_EGIS0575 (dev)->cal_state.uploaded_data_generation = 0;
   fp_dbg ("Re-claiming interface %d (%s)", EGIS0575_INTERFACE, reason);
   if (!g_usb_device_claim_interface (usb_dev,
                                      EGIS0575_INTERFACE,
@@ -3487,9 +3559,7 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
         {
           fp_warn ("Adopted calibration produced uniform frames; resuming calibration re-reads (%u/%d)",
                    self->cal_read_recoveries, EGIS0575_CAL_READ_MAX_RECOVERIES);
-          self->cal_recovery_adopted = FALSE;
-          g_clear_pointer (&self->calibration, g_free);
-          g_clear_pointer (&self->last_session_cal, g_free);
+          calibration_clear_cached (self);
           clear_background (self);
           self->background_warmup_remaining = EGIS0575_BACKGROUND_WARMUP_FRAMES;
           fpi_ssm_jump_to_state_delayed (ssm, SM_CAL_START,
@@ -3501,6 +3571,7 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
           if (self->cal_recovery_adopted)
             {
               fp_info ("Adopted calibration produces nonuniform idle frames; recovery complete");
+              calibration_mark_vdm_valid (self);
               self->cal_recovery_adopted = FALSE;
             }
           self->background_warmup_remaining--;
@@ -3855,6 +3926,58 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
  * ==================== IO ====================
  */
 
+/* Only confirmed ACK families use this predicate; byte 5 is data/progress,
+ * not success, and raw frames have no SIGE header. */
+static gboolean
+ack_response_is_valid (const guint8 *response, gssize length, gssize expected_length)
+{
+  return response && expected_length >= 7 && length == expected_length &&
+         memcmp (response, "SIGE", 4) == 0 && response[6] == 1;
+}
+
+static gboolean
+packet_response_is_valid (const Packet *pkt, const guint8 *response, gssize length)
+{
+  if (!pkt || !pkt->sequence || pkt->length < 5 || !response ||
+      pkt->response_length <= 0 || length != pkt->response_length)
+    return FALSE;
+
+  switch (pkt->sequence[4])
+    {
+    case 0x60:
+    case 0x61:
+    case 0x73:
+      return ack_response_is_valid (response, length, 7);
+
+    case 0x62:
+      if (pkt->length >= 7 && pkt->sequence[5] == 0x67 && pkt->sequence[6] == 0x03)
+        return ack_response_is_valid (response, length, 10);
+      break;
+
+    case 0x63:
+      return ack_response_is_valid (response, length, pkt->response_length);
+
+    case 0x64:
+    case 0x72:
+      return length == EGIS0575_IMGSIZE;
+
+    default:
+      break;
+    }
+
+  /* 97 has a revision field, and the 71 response fields remain unconfirmed.
+   * Do not apply the ACK success predicate to either. */
+  return TRUE;
+}
+
+static GError *
+packet_response_error (const Packet *pkt, gssize length)
+{
+  return fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                  "Invalid EH575 response to command %02x (%" G_GSSIZE_FORMAT " bytes, expected %d)",
+                                  pkt->sequence[4], length, pkt->response_length);
+}
+
 /* All capture-loop transfers funnel through this wrapper so the driver knows
  * whether a transfer is still in flight. The cancel watchdog must not free
  * the SSM while one is: fpi_ssm_mark_failed() frees synchronously, and the
@@ -3924,11 +4047,28 @@ static void
 resp_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *error)
 {
   FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  const Packet *pkt;
+
+  if (self->stop)
+    {
+      /* Preserve save_img's claim accounting without parsing a cancelled
+       * frame or turning its bytes into a protocol error. */
+      if (!error && self->pkt_array && self->current_index == self->pkt_array_len - 1 &&
+          self->pkt_array[self->current_index].response_length == EGIS0575_IMGSIZE)
+        {
+          self->frame_reads_this_claim++;
+          if (transfer->buffer && transfer->actual_length == EGIS0575_IMGSIZE)
+            self->timeout_recoveries = 0;
+          self->current_index = 0;
+        }
+      g_clear_error (&error);
+      fpi_ssm_jump_to_state (transfer->ssm, SM_DONE);
+      return;
+    }
 
   if (error)
     {
-      if (!self->stop &&
-          g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
+      if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
         {
           timeout_recover_or_fail (self, transfer->ssm, dev);
           g_error_free (error);
@@ -3939,6 +4079,13 @@ resp_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *er
               self->current_index,
               packet_array_name (self->pkt_array));
       fpi_ssm_mark_failed (transfer->ssm, error);
+      return;
+    }
+
+  pkt = &self->pkt_array[self->current_index];
+  if (!packet_response_is_valid (pkt, transfer->buffer, transfer->actual_length))
+    {
+      fpi_ssm_mark_failed (transfer->ssm, packet_response_error (pkt, transfer->actual_length));
       return;
     }
 
@@ -3956,7 +4103,7 @@ resp_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *er
 
   /* AGC telemetry rides the `62 67 03` / `60 0f` packets already in the
    * table; the parse is a no-op unless EGIS0575_AGC=1. */
-  agc_parse_response (self, &self->pkt_array[self->current_index], transfer);
+  agc_parse_response (self, pkt, transfer);
 
   if (self->current_index == self->pkt_array_len - 1)
     {
@@ -4121,6 +4268,34 @@ send_req (FpiSsm *ssm, FpDevice *dev, const Packet *pkt)
  */
 
 static void
+cal_packet_ssm_resp_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *error)
+{
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  const Packet *pkt = &self->cal_pkt_array[self->cal_pkt_index];
+
+  if (self->stop)
+    {
+      g_clear_error (&error);
+      /* Completing the child lets the parent's stop guard enter SM_DONE. */
+      fpi_ssm_mark_completed (transfer->ssm);
+      return;
+    }
+  if (error)
+    {
+      fpi_ssm_mark_failed (transfer->ssm, error);
+      return;
+    }
+  if (!packet_response_is_valid (pkt, transfer->buffer, transfer->actual_length))
+    {
+      fpi_ssm_mark_failed (transfer->ssm, packet_response_error (pkt, transfer->actual_length));
+      return;
+    }
+
+  self->cal_pkt_index++;
+  fpi_ssm_next_state (transfer->ssm);
+}
+
+static void
 cal_packet_ssm_run_state (FpiSsm *ssm, FpDevice *dev)
 {
   FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
@@ -4128,6 +4303,11 @@ cal_packet_ssm_run_state (FpiSsm *ssm, FpDevice *dev)
   const Packet *pkt;
 
   fpi_ssm_silence_debug (ssm);
+  if (self->stop)
+    {
+      fpi_ssm_mark_completed (ssm);
+      return;
+    }
 
   switch (fpi_ssm_get_cur_state (ssm))
     {
@@ -4152,8 +4332,7 @@ cal_packet_ssm_run_state (FpiSsm *ssm, FpDevice *dev)
       transfer->ssm = ssm;
       transfer->short_is_error = TRUE;
 
-      capture_transfer_submit (self, transfer, dev, fpi_ssm_usb_transfer_cb);
-      self->cal_pkt_index++;
+      capture_transfer_submit (self, transfer, dev, cal_packet_ssm_resp_cb);
       break;
 
     case PACKET_SSM_LOOP:
@@ -4193,6 +4372,14 @@ shutdown_ignoring_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_dat
 {
   FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
 
+  if (!error && !self->shutdown_aborted && transfer->endpoint == EGIS0575_EPIN)
+    {
+      const Packet *pkt = &self->cal_pkt_array[self->cal_pkt_index];
+
+      if (!packet_response_is_valid (pkt, transfer->buffer, transfer->actual_length))
+        fp_dbg ("Ignoring invalid shutdown response to %02x (%" G_GSSIZE_FORMAT " bytes)",
+                pkt->sequence[4], transfer->actual_length);
+    }
   g_clear_error (&error);
   /* The completion wrapper has drained the outstanding URB. At a close
    * deadline finish the child now, rather than submitting cancelled packets
@@ -4200,7 +4387,11 @@ shutdown_ignoring_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_dat
   if (self->shutdown_aborted)
     fpi_ssm_mark_completed (transfer->ssm);
   else
-    fpi_ssm_next_state (transfer->ssm);
+    {
+      if (transfer->endpoint == EGIS0575_EPIN)
+        self->cal_pkt_index++;
+      fpi_ssm_next_state (transfer->ssm);
+    }
 }
 
 static void
@@ -4228,7 +4419,6 @@ shutdown_packet_ssm_run_state (FpiSsm *ssm, FpDevice *dev)
                                   self->cal_pkt_array[self->cal_pkt_index].response_length);
       transfer->ssm = ssm;
       capture_transfer_submit (self, transfer, dev, shutdown_ignoring_cb);
-      self->cal_pkt_index++;
       break;
 
     case PACKET_SSM_LOOP:
@@ -4288,17 +4478,55 @@ cal_block_read_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, 
 {
   FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
 
-  if (!error && transfer->actual_length != EGIS0575_IMGSIZE)
-    error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-                                       "Calibration read returned %" G_GSSIZE_FORMAT " bytes instead of %d",
-                                       transfer->actual_length, EGIS0575_IMGSIZE);
+  if (self->stop)
+    {
+      if (error || !packet_response_is_valid (&EGIS0575_CAL_READ_REQ_PACKET,
+                                              transfer->buffer, transfer->actual_length))
+        calibration_clear_active (self);
+      g_clear_error (&error);
+      fpi_ssm_jump_to_state (transfer->ssm, SM_DONE);
+      return;
+    }
+  if (!error && !packet_response_is_valid (&EGIS0575_CAL_READ_REQ_PACKET,
+                                            transfer->buffer, transfer->actual_length))
+    error = packet_response_error (&EGIS0575_CAL_READ_REQ_PACKET, transfer->actual_length);
 
   /* The transfer does not own this buffer. A near-complete partial read can
    * pass the tail heuristic, but must never replace the previous fallback. */
   if (error)
-    g_clear_pointer (&self->calibration, g_free);
+    calibration_clear_active (self);
 
   fpi_ssm_usb_transfer_cb (transfer, dev, user_data, error);
+}
+
+static void
+cal_upload_ack_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *error)
+{
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+
+  if (self->stop)
+    {
+      g_clear_error (&error);
+      fpi_ssm_jump_to_state (transfer->ssm, SM_DONE);
+      return;
+    }
+  if (error)
+    {
+      fpi_ssm_mark_failed (transfer->ssm, error);
+      return;
+    }
+  if (!packet_response_is_valid (&EGIS0575_CAL_ENTER_PACKET,
+                                 transfer->buffer, transfer->actual_length))
+    {
+      fpi_ssm_mark_failed (transfer->ssm,
+                           packet_response_error (&EGIS0575_CAL_ENTER_PACKET, transfer->actual_length));
+      return;
+    }
+
+  self->cal_state.upload_generation++;
+  self->cal_state.uploaded_data_generation = self->cal_state.active.generation;
+  self->last_full_init_time = g_get_monotonic_time ();
+  fpi_ssm_next_state (transfer->ssm);
 }
 
 /* Status-poll responses: wait until resp[5] reaches the phase-specific value
@@ -4308,19 +4536,24 @@ cal_status_poll_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data,
 {
   FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
 
+  /* Once the outstanding transfer has drained, a stop must not submit another
+   * poll or delayed retry. Wind down through SM_DONE like save_img does. */
+  if (self->stop)
+    {
+      g_clear_error (&error);
+      fpi_ssm_jump_to_state (transfer->ssm, SM_DONE);
+      return;
+    }
   if (error)
     {
       fpi_ssm_mark_failed (transfer->ssm, error);
       return;
     }
-
-  /* A stop must not arm further delayed retries: the cancel watchdog would
-   * force-fail the SSM while a delayed jump is still pending, tripping the
-   * fpi-ssm pending-timeout BUG_ON. Wind down through the shutdown chain
-   * like save_img does. */
-  if (self->stop)
+  if (!ack_response_is_valid (transfer->buffer, transfer->actual_length, 7))
     {
-      fpi_ssm_jump_to_state (transfer->ssm, SM_DONE);
+      fpi_ssm_mark_failed (transfer->ssm,
+                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                     "Invalid EH575 calibration poll response"));
       return;
     }
 
@@ -4416,12 +4649,13 @@ agc_parse_response (FpDeviceEgis0575 *self, const Packet *pkt, FpiUsbTransfer *t
   if (!self->agc_enabled || pkt->length < 6)
     return;
 
-  if (pkt->sequence[4] == 0x62 && pkt->sequence[5] == 0x67)
+  if (pkt->sequence[4] == 0x62 && pkt->sequence[5] == 0x67 &&
+      pkt->length >= 7 && pkt->sequence[6] == 0x03)
     {
       /* Start a new snapshot: never decide using the previous cycle's level,
        * including after a short measurement or a recycled claim. */
       self->agc_pending = self->agc_meas_fresh = self->agc_level_valid = FALSE;
-      if (transfer->actual_length < 10)
+      if (!packet_response_is_valid (pkt, transfer->buffer, transfer->actual_length))
         return;
       self->agc_b0 = transfer->buffer[7];
       self->agc_b1 = transfer->buffer[8];
@@ -4432,7 +4666,8 @@ agc_parse_response (FpDeviceEgis0575 *self, const Packet *pkt, FpiUsbTransfer *t
     return;
 
   self->agc_meas_fresh = FALSE;   /* exactly one level read per measurement */
-  if (transfer->actual_length < 7 || transfer->buffer[5] > 0x40)
+  if (!packet_response_is_valid (pkt, transfer->buffer, transfer->actual_length) ||
+      transfer->buffer[5] > 0x40)
     return;
   self->agc_level = transfer->buffer[5];
   self->agc_level_valid = TRUE;
@@ -4467,6 +4702,14 @@ static const guint8 agc_row_read_seq[7] = {0x45, 0x47, 0x49, 0x53, 0x60, 0x12, 0
 static void
 agc_send_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *error)
 {
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+
+  if (self->stop)
+    {
+      g_clear_error (&error);
+      fpi_ssm_jump_to_state (transfer->ssm, SM_DONE);
+      return;
+    }
   if (error)
     {
       fp_dbg ("AGC: transfer failed (%s); skipping adjustment", error->message);
@@ -4491,6 +4734,12 @@ agc_12_read_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GEr
   guint k, level;
   guint32 x;
 
+  if (self->stop)
+    {
+      g_clear_error (&error);
+      fpi_ssm_jump_to_state (transfer->ssm, SM_DONE);
+      return;
+    }
   if (error)
     {
       fp_dbg ("AGC: row read failed (%s); continuing without adjustment", error->message);
@@ -4499,15 +4748,9 @@ agc_12_read_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GEr
       return;
     }
 
-  if (self->stop)
+  if (!ack_response_is_valid (transfer->buffer, transfer->actual_length, 7))
     {
-      fpi_ssm_jump_to_state (transfer->ssm, SM_DONE);
-      return;
-    }
-
-  if (transfer->actual_length < 7)
-    {
-      fp_dbg ("AGC: short row response; skipping adjustment");
+      fp_dbg ("AGC: invalid row response; skipping adjustment");
       fpi_ssm_jump_to_state (transfer->ssm, SM_INIT);
       return;
     }
@@ -4583,11 +4826,21 @@ agc_12_read_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GEr
 static void
 agc_ack_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *error)
 {
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+
+  if (self->stop)
+    {
+      g_clear_error (&error);
+      fpi_ssm_jump_to_state (transfer->ssm, SM_DONE);
+      return;
+    }
   if (error)
     {
       fp_dbg ("AGC: adjustment ack failed (%s); continuing", error->message);
       g_error_free (error);
     }
+  else if (!ack_response_is_valid (transfer->buffer, transfer->actual_length, 7))
+    fp_dbg ("AGC: invalid adjustment ack; continuing without adjustment");
   fpi_ssm_jump_to_state (transfer->ssm, SM_INIT);
 }
 
@@ -4720,7 +4973,9 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
       {
         FpiUsbTransfer *transfer = fpi_usb_transfer_new (dev);
 
+        calibration_clear_active (self);
         self->calibration = g_malloc0 (EGIS0575_IMGSIZE);
+        self->cal_state.active.source = EGIS0575_CAL_SOURCE_SENSOR;
         fpi_usb_transfer_fill_bulk_full (transfer, EGIS0575_EPIN, self->calibration,
                                          EGIS0575_IMGSIZE, NULL);
 
@@ -4754,7 +5009,7 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
                      last_byte,
                      self->calibration[0], self->calibration[1], self->calibration[2],
                      self->calibration[3], self->calibration[4], self->calibration[5]);
-            g_clear_pointer (&self->calibration, g_free);
+            calibration_clear_active (self);
 
             /* Same stop rule as cal_status_poll_cb: never arm delayed
              * re-reads while winding down. */
@@ -4776,9 +5031,9 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
                 return;
               }
 
-            /* Attempt 2: adopt the verify template's embedded calibration
-             * block (current v3 prints) — the host-side cache Windows keeps, carried
-             * through fprintd's print storage. Runs the full open chain with
+            /* Attempt 2: adopt the verify template's embedded VDM block
+             * (current v3 prints), a VDM-only fallback carried through
+             * fprintd's print storage. Runs the full open chain with
              * the sensor-side read replaced by the embedded copy (the
              * register phases and the 97 reset are required: the bare
              * claim-recycle re-arm path uploads onto a healthy sensor, which
@@ -4794,6 +5049,18 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
                 fp_warn ("Recovering: uploading the %s calibration block",
                          self->embedded_cal ? "template-embedded" : "previous-session");
                 self->calibration = g_memdup2 (fallback, EGIS0575_IMGSIZE);
+                if (self->embedded_cal)
+                  {
+                    self->cal_state.active.source = EGIS0575_CAL_SOURCE_TEMPLATE;
+                    self->cal_state.active.generation = ++self->cal_state.data_generation;
+                  }
+                else
+                  {
+                    self->cal_state.active = self->cal_state.last_good;
+                    self->cal_state.active.source = EGIS0575_CAL_SOURCE_PREVIOUS_SESSION;
+                    if (!self->cal_state.active.generation)
+                      self->cal_state.active.generation = ++self->cal_state.data_generation;
+                  }
                 self->cal_recovery_adopted = TRUE;
                 self->cal_poll_iters = 0;
                 fpi_ssm_jump_to_state (ssm, SM_PRE_CAL_RESET);
@@ -4819,6 +5086,8 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
             return;
           }
 
+        self->cal_state.active.source = EGIS0575_CAL_SOURCE_SENSOR;
+        calibration_mark_vdm_valid (self);
         fp_dbg ("Calibration block read OK");
         fpi_ssm_next_state (ssm);
       }
@@ -4846,6 +5115,7 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case SM_CAL_ENTER_REQ:
+      self->cal_state.uploaded_data_generation = 0;
       cal_send (ssm, dev, EGIS0575_CAL_ENTER_PACKET.sequence, EGIS0575_CAL_ENTER_PACKET.length,
                 fpi_ssm_usb_transfer_cb);
       break;
@@ -4865,8 +5135,7 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case SM_CAL_ACK:
-      cal_read (ssm, dev, 7, fpi_ssm_usb_transfer_cb);
-      self->last_full_init_time = g_get_monotonic_time ();
+      cal_read (ssm, dev, 7, cal_upload_ack_cb);
       break;
 
     case SM_INIT:
@@ -5296,6 +5565,7 @@ dev_open (FpDevice *dev)
     }
 
   FPI_DEVICE_EGIS0575 (dev)->frame_reads_this_claim = 0;
+  FPI_DEVICE_EGIS0575 (dev)->cal_state.uploaded_data_generation = 0;
 
   /* Keep open lightweight; startup hardening happens via a short settle delay
    * before the first pre-init packet and claim-recycle on timeout. The settle
@@ -5399,7 +5669,7 @@ egis0575_release_buffers (FpDeviceEgis0575 *self)
   /* verify_probes elements are wiped by feature_set_free */
   g_clear_pointer (&self->verify_probes, g_ptr_array_unref);
   wipe_verify_gallery (self);
-  g_clear_pointer (&self->embedded_cal, g_free);
+  calibration_block_clear (&self->embedded_cal);
   for (guint i = 0; i < G_N_ELEMENTS (self->engine_enroll_payloads); i++)
     g_clear_pointer (&self->engine_enroll_payloads[i], g_bytes_unref);
   engine_state_clear (self);
@@ -5422,6 +5692,7 @@ egis0575_finish_close (FpDevice *dev)
                                   EGIS0575_INTERFACE,
                                   0,
                                   &error);
+  self->cal_state.uploaded_data_generation = 0;
 
   fpi_device_close_complete (dev, error);
 }
@@ -5505,7 +5776,7 @@ dev_verify (FpDevice *dev)
 
   fpi_device_get_verify_data (dev, &verify_print);
   g_object_get (verify_print, "fpi-data", &stored, NULL);
-  g_clear_pointer (&self->embedded_cal, g_free);
+  calibration_block_clear (&self->embedded_cal);
   engine_state_clear (self);
 
   /* Template version 5 carries the engine records and optional input policy. */
@@ -5716,8 +5987,8 @@ fpi_device_egis0575_dispose (GObject *object)
   g_clear_object (&self->action_start_cancellable);
   g_clear_object (&self->capture_action_cancellable);
   g_clear_object (&self->shutdown_cancellable);
-  g_clear_pointer (&self->calibration, g_free);
-  g_clear_pointer (&self->last_session_cal, g_free);
+  calibration_clear_cached (self);
+  memset (&self->cal_state, 0, sizeof (self->cal_state));
   g_clear_pointer (&self->feedback_cache, g_ptr_array_unref);
   egis0575_release_buffers (self);
 

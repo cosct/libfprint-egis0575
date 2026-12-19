@@ -45,6 +45,45 @@ egis0575_e_image_free (Egis0575EImage *image)
   image->data = NULL;
 }
 
+static int
+image_valid (const Egis0575EImage *image)
+{
+  return image && image->data && image->width > 0 && image->height > 0 &&
+         (size_t) image->width <= INT_MAX / (size_t) image->height;
+}
+
+/* 3.7.2.1 ACF4 and 16DC0 use these stages; the rest of the host chain is separate. */
+int
+egis0575_e_image_invert (Egis0575EImage *image)
+{
+  if (!image_valid (image))
+    return -1;
+  for (size_t i = 0; i < (size_t) image->width * image->height; i++)
+    image->data[i] = (uint8_t) ~image->data[i];
+  return 0;
+}
+
+int
+egis0575_e_image_flip_vertical (Egis0575EImage *image)
+{
+  if (!image_valid (image))
+    return -1;
+  for (int y = 0; y < image->height / 2; y++)
+    {
+      uint8_t *top = image->data + (size_t) y * image->width;
+      uint8_t *bottom = image->data + (size_t) (image->height - 1 - y) * image->width;
+
+      for (int x = 0; x < image->width; x++)
+        {
+          uint8_t value = top[x];
+
+          top[x] = bottom[x];
+          bottom[x] = value;
+        }
+    }
+  return 0;
+}
+
 int
 egis0575_e_plane_alloc (Egis0575EPlane *plane, int width, int height)
 {
@@ -103,15 +142,25 @@ area_value (const uint8_t *values, const int *weights, int n, int step)
  * then columns in place. The output overwrites the input buffer, which must
  * hold width_out * height_out bytes. Report scratch-allocation failure so
  * callers cannot classify or extract an incompletely resampled image. */
+static void
+engine_erase (void *buffer, size_t size)
+{
+  volatile uint8_t *bytes = buffer;
+
+  while (size--)
+    *bytes++ = 0;
+}
+
 int
 egis0575_e_area_resample (uint8_t *data, int width_in, int height_in,
                           int width_out, int height_out)
 {
   uint8_t *scratch;
+  size_t scratch_size = (size_t) height_out * width_in;
   int step_y, step_x, weights[64];
   int row, col;
 
-  scratch = malloc ((size_t) height_out * width_in);
+  scratch = malloc (scratch_size);
   if (!scratch)
     return -1;
 
@@ -146,6 +195,7 @@ egis0575_e_area_resample (uint8_t *data, int width_in, int height_in,
           data[(size_t) row * width_out + col] = area_value (line + first, weights, n, step_x);
         }
     }
+  engine_erase (scratch, scratch_size);
   free (scratch);
   return 0;
 }
@@ -239,6 +289,13 @@ egis0575_e_plane_from_image (Egis0575EPlane *plane, const Egis0575EImage *image)
     plane->data[i] = (int32_t) (((uint32_t) image->data[i] * 0x202020u + 0x8000u) >> 16);
 }
 
+/* Interpret the DLL's wrapped 32-bit arithmetic without signed C overflow. */
+static inline int32_t
+wrapped_i32 (uint32_t value)
+{
+  return value <= INT32_MAX ? (int32_t) value : -1 - (int32_t) (UINT32_MAX - value);
+}
+
 /* Signed division by 128 rounded toward zero (the DLL's shift idiom). */
 static inline int
 div128 (int value)
@@ -300,10 +357,10 @@ egis0575_e_block_class (const Egis0575EImage *image, int x, int y,
 
   dxx = div8 (div128 (sxx - syy));
   dxy = div8 (div128 (sxy * 2));
-  anisotropy = dxx * dxx + dxy * dxy;
+  anisotropy = wrapped_i32 ((uint32_t) dxx * (uint32_t) dxx + (uint32_t) dxy * (uint32_t) dxy);
   trace = div128 (syy) + div128 (sxx);
   energy = div8 (trace);
-  energy = energy * energy / 0xfe01;
+  energy = wrapped_i32 ((uint32_t) energy * (uint32_t) energy) / 0xfe01;
 
   gate = (int) (mean_square_deviation * 0x42 + 0xa39);
   if (gate <= 0x1323)
@@ -1319,26 +1376,57 @@ egis0575_e_describe (Egis0575EFeatureSet *set, Egis0575EContext *context)
 }
 
 static int
-engine_extract (const uint8_t *raw, Egis0575EFeatureSet *set, int keep_image)
+engine_geometry (Egis0575EGeometry geometry, int *input_width, int *input_height,
+                 int *work_width, int *work_height)
 {
-  Egis0575EContext context;
-  Egis0575EImage input, resampled = { 0, 0, NULL };
+  int rounding;
 
+  switch (geometry)
+    {
+    case EGIS0575_E_GEOMETRY_LOCAL:
+      *input_width = EGIS0575_E_INPUT_WIDTH;
+      *input_height = EGIS0575_E_INPUT_HEIGHT;
+      rounding = 0x1ff;
+      break;
+    case EGIS0575_E_GEOMETRY_SENSOR:
+      *input_width = EGIS0575_E_RAW_WIDTH;
+      *input_height = EGIS0575_E_RAW_HEIGHT;
+      rounding = 0x200;
+      break;
+    default:
+      return -1;
+    }
+  *work_width = (*input_width * EGIS0575_E_SCALE + rounding) >> 10;
+  *work_height = (*input_height * EGIS0575_E_SCALE + rounding) >> 10;
+  return 0;
+}
+
+static int
+engine_extract (const uint8_t *raw, Egis0575EFeatureSet *set, int keep_image,
+                Egis0575EGeometry geometry)
+{
+  Egis0575EContext context = { 0 };
+  Egis0575EImage input, resampled = { 0, 0, NULL };
+  int input_width, input_height, work_width, work_height;
+
+  if (!set)
+    return -1;
   memset (set, 0, sizeof (*set));
-  if (egis0575_e_image_alloc (&input, EGIS0575_E_INPUT_WIDTH, EGIS0575_E_INPUT_HEIGHT) < 0)
+  if (!raw || keep_image < 0 || keep_image > 1 ||
+      engine_geometry (geometry, &input_width, &input_height, &work_width, &work_height) < 0)
+    return -1;
+  if (egis0575_e_image_alloc (&input, input_width, input_height) < 0)
     return -1;
   memcpy (input.data, raw, (size_t) EGIS0575_E_RAW_WIDTH * EGIS0575_E_RAW_HEIGHT);
-  if (egis0575_e_area_resample (input.data, EGIS0575_E_RAW_WIDTH, EGIS0575_E_RAW_HEIGHT,
-                                EGIS0575_E_INPUT_WIDTH, EGIS0575_E_INPUT_HEIGHT) < 0)
+  if (geometry == EGIS0575_E_GEOMETRY_LOCAL &&
+      egis0575_e_area_resample (input.data, EGIS0575_E_RAW_WIDTH, EGIS0575_E_RAW_HEIGHT,
+                                input_width, input_height) < 0)
     {
       egis0575_e_image_free (&input);
       return -1;
     }
 
-  /* (176 * 1792 + 511) >> 10 and (88 * 1792 + 511) >> 10: cfg[5] = 1.75 */
-  if (egis0575_e_bilinear_resample (&input, (EGIS0575_E_INPUT_WIDTH * EGIS0575_E_SCALE + 0x1ff) >> 10,
-                                    (EGIS0575_E_INPUT_HEIGHT * EGIS0575_E_SCALE + 0x1ff) >> 10,
-                                    &resampled) < 0)
+  if (egis0575_e_bilinear_resample (&input, work_width, work_height, &resampled) < 0)
     {
       egis0575_e_image_free (&input);
       return -1;
@@ -1368,6 +1456,7 @@ engine_extract (const uint8_t *raw, Egis0575EFeatureSet *set, int keep_image)
 
 fail:
   egis0575_e_image_free (&resampled);
+  egis0575_e_image_free (&set->match_image);
   free (set->features);
   memset (set, 0, sizeof (*set));
   egis0575_e_context_clear (&context);
@@ -1377,13 +1466,20 @@ fail:
 int
 egis0575_e_extract (const uint8_t *raw, Egis0575EFeatureSet *set)
 {
-  return engine_extract (raw, set, 0);
+  return engine_extract (raw, set, 0, EGIS0575_E_GEOMETRY_LOCAL);
 }
 
 int
 egis0575_e_extract_live (const uint8_t *raw, Egis0575EFeatureSet *set)
 {
-  return engine_extract (raw, set, 1);
+  return engine_extract (raw, set, 1, EGIS0575_E_GEOMETRY_LOCAL);
+}
+
+int
+egis0575_e_extract_geometry (const uint8_t *raw, Egis0575EFeatureSet *set,
+                              Egis0575EGeometry geometry, int keep_image)
+{
+  return engine_extract (raw, set, keep_image, geometry);
 }
 
 /* RVA 0xeb20 + 0xebb0 + 0x4ec0. */
@@ -2366,23 +2462,26 @@ enroll_trim (Egis0575EFeatureSet *groups, int n)
 }
 
 int
-egis0575_e_enroll_finalize (const Egis0575EFeatureSet *frames, int n_frames,
-                            Egis0575EFeatureSet **groups_out, int *n_groups_out)
+egis0575_e_enroll_finalize_geometry (const Egis0575EFeatureSet *frames, int n_frames,
+                                    Egis0575EGeometry geometry,
+                                    Egis0575EFeatureSet **groups_out, int *n_groups_out)
 {
   Egis0575EEnrollContext context = { .count = n_frames };
   Egis0575EFeatureSet *groups = NULL;
   int n_groups = 0, status = -1;
+  int input_width, input_height, work_width, work_height;
 
   if (!groups_out || !n_groups_out)
     return -1;
   *groups_out = NULL;
   *n_groups_out = 0;
   if (!frames || n_frames < EGIS0575_E_ENROLL_MIN_SAMPLES ||
-      n_frames > EGIS0575_E_ENROLL_MAX_SAMPLES)
+      n_frames > EGIS0575_E_ENROLL_MAX_SAMPLES ||
+      engine_geometry (geometry, &input_width, &input_height, &work_width, &work_height) < 0)
     return -1;
   for (int i = 0; i < n_frames; i++)
     if (!engine_match_input_valid (&frames[i]) || frames[i].count < 1 ||
-        frames[i].width != 308 || frames[i].height != 154 || frames[i].match_image.data)
+        frames[i].width != work_width || frames[i].height != work_height || frames[i].match_image.data)
       return -1;
   context.frames = calloc ((size_t) n_frames, sizeof (*context.frames));
   context.edges = calloc ((size_t) n_frames * n_frames, sizeof (*context.edges));
@@ -2481,4 +2580,12 @@ done:
   free (context.graph);
   free (context.used);
   return status;
+}
+
+int
+egis0575_e_enroll_finalize (const Egis0575EFeatureSet *frames, int n_frames,
+                           Egis0575EFeatureSet **groups_out, int *n_groups_out)
+{
+  return egis0575_e_enroll_finalize_geometry (frames, n_frames, EGIS0575_E_GEOMETRY_LOCAL,
+                                             groups_out, n_groups_out);
 }

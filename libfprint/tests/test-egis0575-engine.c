@@ -952,6 +952,189 @@ test_match_allocation_failure (gconstpointer data)
   match_set_clear (&probe);
 }
 
+/* Direct 103x52 inputs from the 3.7.1.1/3.7.2.1 internal DLL comparison.
+ * These vectors do not include the Windows host preprocessing or WinBio API. */
+static void
+sensor_frame (guint8 *raw, gboolean structured)
+{
+  if (!structured)
+    lcg_frame (raw, 103 * 52, 0x0575c0deu);
+  else
+    for (int y = 0; y < 52; y++)
+      for (int x = 0; x < 103; x++)
+        raw[y * 103 + x] = 45 + ((x * x + y * y) / 13 + x / 5 + y / 7) % 2 * 165;
+}
+
+static void
+test_sensor_extract (gconstpointer data)
+{
+  gboolean structured = GPOINTER_TO_INT (data);
+  guint8 raw[103 * 52], original[sizeof raw], serialized[65536];
+  Egis0575EFeatureSet set = { 0 };
+  const char *expected = structured ?
+    "75c12d6b545601dd49fb7402fa481053682824dbb2ee84636be6de9277d5566d" :
+    "586b6c9588cc7e46d50e9a368d3d88657a8dcd6b4b118d44f477999801cbe8f6";
+  g_autofree gchar *digest = NULL;
+  int length;
+
+  sensor_frame (raw, structured);
+  memcpy (original, raw, sizeof raw);
+  g_assert_cmpint (egis0575_e_extract_geometry (raw, &set, EGIS0575_E_GEOMETRY_SENSOR, 0), ==, 0);
+  g_assert_cmpint (set.width, ==, 180);
+  g_assert_cmpint (set.height, ==, 91);
+  g_assert_cmpint (set.count, ==, structured ? 183 : 202);
+  g_assert_null (set.match_image.data);
+  length = egis0575_e_serialize (&set, serialized, sizeof serialized);
+  g_assert_cmpint (length, ==, 5 + (structured ? 12638 : 13949));
+  digest = g_compute_checksum_for_data (G_CHECKSUM_SHA256, serialized + 5, length - 5);
+  g_assert_cmpstr (digest, ==, expected);
+  g_assert_cmpmem (raw, sizeof raw, original, sizeof original);
+  match_set_clear (&set);
+}
+
+static void
+test_geometry_compatibility (void)
+{
+  guint8 raw[103 * 52], a_bytes[65536], b_bytes[65536];
+  Egis0575EFeatureSet a = { 0 }, b = { 0 };
+  int length;
+
+  sensor_frame (raw, FALSE);
+  g_assert_cmpint (egis0575_e_extract (raw, &a), ==, 0);
+  g_assert_cmpint (egis0575_e_extract_geometry (raw, &b, EGIS0575_E_GEOMETRY_LOCAL, 0), ==, 0);
+  g_assert_cmpint (b.width, ==, 308);
+  g_assert_cmpint (b.height, ==, 154);
+  length = egis0575_e_serialize (&a, a_bytes, sizeof a_bytes);
+  g_assert_cmpint (egis0575_e_serialize (&b, b_bytes, sizeof b_bytes), ==, length);
+  g_assert_cmpmem (a_bytes, length, b_bytes, length);
+  match_set_clear (&a);
+  match_set_clear (&b);
+
+  g_assert_cmpint (egis0575_e_extract_geometry (raw, &a, EGIS0575_E_GEOMETRY_SENSOR, 0), ==, 0);
+  g_assert_cmpint (egis0575_e_extract_geometry (raw, &b, EGIS0575_E_GEOMETRY_SENSOR, 1), ==, 0);
+  g_assert_cmpint (b.match_image.width, ==, 180);
+  g_assert_cmpint (b.match_image.height, ==, 91);
+  g_assert_nonnull (b.match_image.data);
+  length = egis0575_e_serialize (&a, a_bytes, sizeof a_bytes);
+  g_assert_cmpint (egis0575_e_serialize (&b, b_bytes, sizeof b_bytes), ==, length);
+  g_assert_cmpmem (a_bytes, length, b_bytes, length);
+  egis0575_e_image_free (&b.match_image);
+  match_set_clear (&a);
+  match_set_clear (&b);
+
+  memset (&a, 0xa5, sizeof a);
+  g_assert_cmpint (egis0575_e_extract_geometry (raw, &a, (Egis0575EGeometry) 42, 0), ==, -1);
+  g_assert_cmpint (a.count, ==, 0);
+  g_assert_null (a.features);
+  g_assert_null (a.match_image.data);
+  g_assert_cmpint (egis0575_e_extract_geometry (NULL, &a, EGIS0575_E_GEOMETRY_SENSOR, 0), ==, -1);
+  g_assert_cmpint (egis0575_e_extract_geometry (raw, NULL, EGIS0575_E_GEOMETRY_SENSOR, 0), ==, -1);
+}
+
+static void
+test_image_stages (void)
+{
+  for (int height = 1; height <= 5; height++)
+    {
+      guint8 pixels[25], original[25];
+      Egis0575EImage image = { .width = 5, .height = height, .data = pixels };
+      gsize length = 5 * height;
+
+      for (gsize i = 0; i < length; i++)
+        pixels[i] = original[i] = i * 9;
+      g_assert_cmpint (egis0575_e_image_invert (&image), ==, 0);
+      for (gsize i = 0; i < length; i++)
+        g_assert_cmpuint (pixels[i], ==, 255 - original[i]);
+      g_assert_cmpint (egis0575_e_image_invert (&image), ==, 0);
+      g_assert_cmpmem (pixels, length, original, length);
+      g_assert_cmpint (egis0575_e_image_flip_vertical (&image), ==, 0);
+      for (int y = 0; y < height; y++)
+        g_assert_cmpmem (pixels + y * 5, 5, original + (height - 1 - y) * 5, 5);
+      g_assert_cmpint (egis0575_e_image_flip_vertical (&image), ==, 0);
+      g_assert_cmpmem (pixels, length, original, length);
+    }
+  Egis0575EImage invalid = { 0 };
+  g_assert_cmpint (egis0575_e_image_invert (&invalid), ==, -1);
+  g_assert_cmpint (egis0575_e_image_flip_vertical (&invalid), ==, -1);
+  g_assert_cmpint (egis0575_e_image_invert (NULL), ==, -1);
+  g_assert_cmpint (egis0575_e_image_flip_vertical (NULL), ==, -1);
+}
+
+static void
+test_sensor_finalize (gconstpointer data)
+{
+  int target = GPOINTER_TO_INT (data);
+  Egis0575EFeatureSet frames[EGIS0575_E_ENROLL_MAX_SAMPLES] = { 0 };
+  Egis0575EFeatureSet *groups = NULL;
+  int n_groups = 0;
+
+  for (int i = 0; i < target; i++)
+    {
+      oracle_set_init (&frames[i], 12);
+      frames[i].width = 180;
+      frames[i].height = 91;
+      for (int p = 0; p < 12; p++)
+        {
+          frames[i].features[p].x = 24 + p % 6 * 24;
+          frames[i].features[p].y = 24 + p / 6 * 36;
+        }
+    }
+  g_assert_cmpint (egis0575_e_enroll_finalize (frames, target, &groups, &n_groups), ==, -1);
+  g_assert_null (groups);
+  g_assert_cmpint (egis0575_e_enroll_finalize_geometry (frames, target, EGIS0575_E_GEOMETRY_SENSOR,
+                                                      &groups, &n_groups), ==, 0);
+  g_assert_cmpint (n_groups, ==, 1);
+  g_assert_cmpint (groups[0].count, ==, 12);
+  g_assert_cmpint (groups[0].width, ==, 180);
+  g_assert_cmpint (groups[0].height, ==, 91);
+  assert_engine_match (&groups[0], &frames[0], 1536, 12);
+  match_set_clear (&groups[0]);
+  g_clear_pointer (&groups, g_free);
+
+  frames[0].width = 308;
+  frames[0].height = 154;
+  g_assert_cmpint (egis0575_e_enroll_finalize_geometry (frames, target, EGIS0575_E_GEOMETRY_SENSOR,
+                                                      &groups, &n_groups), ==, -1);
+  g_assert_null (groups);
+  g_assert_cmpint (n_groups, ==, 0);
+  g_assert_cmpint (egis0575_e_enroll_finalize_geometry (frames, target, EGIS0575_E_GEOMETRY_LOCAL,
+                                                      &groups, &n_groups), ==, -1);
+  g_assert_cmpint (egis0575_e_enroll_finalize_geometry (frames, target, (Egis0575EGeometry) 42,
+                                                      &groups, &n_groups), ==, -1);
+  for (int i = 0; i < target; i++)
+    match_set_clear (&frames[i]);
+}
+
+static void
+test_sensor_allocation_failure (gconstpointer data)
+{
+  gboolean live = GPOINTER_TO_INT (data);
+  guint8 raw[103 * 52], original[sizeof raw];
+  Egis0575EFeatureSet set = { 0 };
+  guint allocations;
+
+  sensor_frame (raw, FALSE);
+  memcpy (original, raw, sizeof raw);
+  allocation_count = 0;
+  g_assert_cmpint (egis0575_e_extract_geometry (raw, &set, EGIS0575_E_GEOMETRY_SENSOR, live), ==, 0);
+  allocations = allocation_count;
+  egis0575_e_image_free (&set.match_image);
+  match_set_clear (&set);
+  for (guint fail_at = 1; fail_at <= allocations; fail_at++)
+    {
+      memset (&set, 0xa5, sizeof set);
+      allocation_count = 0;
+      allocation_fail_at = fail_at;
+      int result = egis0575_e_extract_geometry (raw, &set, EGIS0575_E_GEOMETRY_SENSOR, live);
+      allocation_fail_at = 0;
+      g_assert_cmpint (result, ==, -1);
+      g_assert_cmpint (set.count, ==, 0);
+      g_assert_null (set.features);
+      g_assert_null (set.match_image.data);
+      g_assert_cmpmem (raw, sizeof raw, original, sizeof original);
+    }
+}
+
 int
 main (int argc, char **argv)
 {
@@ -973,6 +1156,15 @@ main (int argc, char **argv)
   g_test_add_data_func ("/egis0575/engine/match-tiny-image-height", GINT_TO_POINTER (2), test_match_rejects_tiny_image);
   g_test_add_func ("/egis0575/engine/noimage-first-assignment", test_noimage_first_assignment);
   g_test_add_func ("/egis0575/engine/live-extract", test_live_extract);
+  g_test_add_data_func ("/egis0575/engine/geometry/sensor-noise", GINT_TO_POINTER (0), test_sensor_extract);
+  g_test_add_data_func ("/egis0575/engine/geometry/sensor-structured", GINT_TO_POINTER (1), test_sensor_extract);
+  g_test_add_func ("/egis0575/engine/geometry/compatibility", test_geometry_compatibility);
+  g_test_add_func ("/egis0575/engine/image-stages", test_image_stages);
+  g_test_add_data_func ("/egis0575/engine/geometry/finalize-8", GINT_TO_POINTER (8), test_sensor_finalize);
+  g_test_add_data_func ("/egis0575/engine/geometry/finalize-10", GINT_TO_POINTER (10), test_sensor_finalize);
+  g_test_add_data_func ("/egis0575/engine/geometry/finalize-20", GINT_TO_POINTER (20), test_sensor_finalize);
+  g_test_add_data_func ("/egis0575/engine/allocation/sensor", GINT_TO_POINTER (0), test_sensor_allocation_failure);
+  g_test_add_data_func ("/egis0575/engine/allocation/sensor-live", GINT_TO_POINTER (1), test_sensor_allocation_failure);
   g_test_add_data_func ("/egis0575/engine/allocation/extract", GINT_TO_POINTER (0), test_extract_allocation_failure);
   g_test_add_data_func ("/egis0575/engine/allocation/extract-live", GINT_TO_POINTER (1), test_extract_allocation_failure);
   g_test_add_data_func ("/egis0575/engine/allocation/match", GINT_TO_POINTER (0), test_match_allocation_failure);

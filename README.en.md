@@ -62,6 +62,53 @@ implementation changes, not new-version acceptance based on that limited feedbac
   native/shadow, AGC, feedback and second chance also default off. This is not
   complete Windows parity or completed security acceptance.
 
+## Local adaptation development (unreleased)
+
+The development branch adds groundwork for Windows 3.7.2.1 adaptation. **These
+changes are not in the published 0.2.5 packages** and have not been system-installed
+or validated against real USB hardware:
+
+- Validate confirmed ACK lengths, `SIGE` and the success byte before advancing
+  calibration. Raw 64/72 data and unconfirmed 97/71 fields do not use that generic
+  success rule; shutdown remains best-effort.
+- Track VDM-only provenance, data generations and successful upload generations,
+  retaining existing fallbacks. Runtime calibration gains no full Windows scalar
+  state, bad-pixel cache, disk cache or additional hardware sampling.
+- Compare the existing 308×154 and direct-input 180×91 geometries offline, reject
+  mixed sizes, and provide independent inversion/vertical-flip stages. The full
+  Windows preprocessing chain and a new runtime template profile are not connected.
+- A separate offline preprocessing module implements the three-frame bad-pixel
+  mask's basic gate, statistics and byte-minimum subtraction with explicit
+  mask/VDM inputs, and integer offset, Otsu, gain and inversion stages. All-bad
+  input returns an error instead of reproducing the vendor's division by zero;
+  passing the basic mask gate does not prove hardware calibration success. An
+  offline corner-normalization module uses the separate 160×80 coherence chain,
+  not the six-class quality model. The default driver calls neither module;
+  unresolved vendor repair padding is not replaced with an approximate repair.
+- A new offline repair module preserves direction, interpolation and immediate
+  per-pixel updates, requiring complete mask storage and explicit padding. Its
+  calibration-mask host wrapper leaves the original mask read-only and does not
+  impersonate the uninitialized B848 entry. All 79 mathematical tests and the
+  ordinary/sanitizer regressions passed, with 592 exact new DLL/C comparisons.
+  Combined with earlier stages, 789 DLL fixtures and 769 C targets passed. Dense
+  extremes and the full B848 wrapper remain outside coverage; neither default
+  enrollment nor verification calls this module.
+- Separate offline profile, AD80 quality and multi-frame selection modules
+  distinguish selected raw frames from boot processing with explicit
+  mask/fill_mean, padding and background control, and port the 144×80 AD80
+  quality model (18/18 exact DLL/C comparisons), a self-contained measured
+  profile entry, the 154E8 ridge/percentage detector (36/36 exact DLL/C
+  comparisons) and the A55C/A30C offline multi-frame selector. Boot preserves
+  the low-quality branch that skips enhancement but still flips; argument and
+  resource failures do not commit the working copy. All 69 profile, 13 AD80
+  and 6 select cases, 24 hybrid comparisons and both 13/13 ordinary/sanitizer
+  suites passed. None are wired into default runtime paths or template versions,
+  and hybrid agreement is not a full DLL-wrapper comparison.
+
+Ordinary, ASan/UBSan and explicit leak-detection regressions passed. Existing
+templates, default input, live feature minimum and the 660/5 match gate remain
+unchanged. See the [adaptation boundary](docs/optimization-plan.md#本地适配基础未发布).
+
 ## Install
 
 - **Arch**: `yay -S libfprint-egis0575` (the AUR package and this repo
@@ -263,6 +310,7 @@ Find the section by question (the bilingual master index lives in
 | Wire protocol & command semantics (CET300 set, init sequences, open items) | [protocol §2](docs/protocol.en.md#2-command-and-response-format) · [§4](docs/protocol.en.md#4-initialization-sequences) · [§10](docs/protocol.en.md#10-not-yet-reverse-engineered) |
 | Why swipe / NCC / Bozorth3 / SigFM all fail | [comparison §5](docs/comparison.en.md#5-matcher-experiment-history-why-seven-schemes-all-failed-2026-09-12) |
 | Where the matcher comes from; coefficient extraction & validation | [windows-engine-tables](docs/windows-engine-tables.en.md) · [comparison §6](docs/comparison.en.md#6-the-windows-engine-port-the-endgame) |
+| Windows engine & preprocessing port and offline oracle evidence | [windows-engine-pipeline.md](docs/windows-engine-pipeline.md) (Chinese) |
 | How Windows does enrollment (origin of the same-spot reject) | [windows-enrollment](docs/windows-enrollment.en.md) |
 | How Windows actually drives the sensor (calibration cache, duty cycle) | protocol §4C session order · §7 online behavior ([docs/protocol.en.md](docs/protocol.en.md)) |
 | Stability: pitfalls, watchdogs, hang recovery | [protocol §8](docs/protocol.en.md#8-known-pitfalls-historical-hardware-observations-new-fixes-pending-validation) · [comparison §7](docs/comparison.en.md#7-stability-engineering-historical-hardware-observations-new-fixes-pending-validation) |
@@ -464,8 +512,10 @@ libfprint/ Driver source (git subtree: full upstream libfprint history +
           not committed
 scripts/  Test and data-collection tooling (probe / capture / analysis /
           calibration)
-tools/    Evaluation utilities (egis0575-matcher-test / egis0575-feedback-eval /
-          eval_bz3 — three C tools built via make; hwpoll is a Python script)
+tools/    Evaluation & oracle utilities (egis0575-matcher-test /
+          egis0575-feedback-eval / eval_bz3 — three C tools built via make;
+          hwpoll.py, egis0575-engine-oracle.py and
+          egis0575-preprocess-oracle.py are Python scripts)
 packaging/ Release recipes: aur/PKGBUILD (canonical AUR copy) ·
           deb/build-deb.sh · rpm/libfprint-egis0575.spec — invoked by
           the release workflow on egis0575-v* tags; artifacts are

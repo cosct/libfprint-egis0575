@@ -2,7 +2,82 @@
 
 本文件描述**本次发布版本 `0.2.5-1`（tag `egis0575-v0.2.5`）**的实现与剩余验收；尚无此版系统安装后的独立硬件/安全验收。当前用户已安装 `0.2.4-2`，反馈体验不错，但成功/未命中日志没有逐次身份标签，仅属本机有限体验检查，不是 FAR/FRR 或安全验收。
 
-此前独立 `build-check` 检查时主机为 `0.2.2-10`、`0.2.3` 尚未系统安装且系统库/PAM 未改动；这些历史记录保留在 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)，不能当作当前状态。本文件不把历史单机数字当作安全证明，也不把 Windows DLL 的局部移植写成完整 parity。发布门禁与实际包验证边界见下文；更新 Windows 驱动的研究留在发布之后。
+此前独立 `build-check` 检查时主机为 `0.2.2-10`、`0.2.3` 尚未系统安装且系统库/PAM 未改动；这些历史记录保留在 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)，不能当作当前状态。本文件不把历史单机数字当作安全证明，也不把 Windows DLL 的局部移植写成完整 parity。发布门禁与实际包验证边界见下文；发布后的 Windows 3.7.2.1 研究和本地适配另列下一节，不视为已发布版本功能。
+
+## 本地适配基础（未发布）
+
+以下是 `feat/eh575-adaptation-foundation` 工作树的新增实现，不属于已发布 0.2.5 包，
+未提交、推送或系统安装，也未进行真实 USB／安全验收。
+
+- **ACK／生命周期**：60/61、确认的 `62 67 03`、现有63和73回复按准确长度、SIGE与
+  `[6] == 1` 校验；`[5]` 保留数据／轮询进度语义。64/72只校5356字节原始数据，
+  97 revision与71的未知字段不套成功位。校准索引、初始化时间及上传generation在成功
+  完成后更新；shutdown保持best-effort，独立AGC保留降级策略。单传输、取消排空与200次
+  per-claim预算不变。
+- **校准基础**：来源、VDM-only有效性、本地数据generation和硬件成功上传关联分开保存；
+  reclaim/close撤销硬件关联但不冒充数据失效。保留原有fresh-read与fallback，只擦除
+  本驱动拥有的内存；没有新增采样、磁盘缓存或运行时mask／12标量的近似实现。
+- **离线几何**：现有extract/finalize继续严格308×154；新受限geometry API可测试
+  103×52直接提取到180×91，拒绝混合尺寸。noise/structured两组payload与此前DLL内部
+  对拍golden一致；这不是完整WinBio入口验证。反相与垂直翻转仅作为独立纯图像步骤。
+- **算术修复**：新增原生几何的结构图在UBSan下暴露块分类器平方溢出，现显式保留
+  DLL的32位回绕再进行有符号运算。旧与新增golden不变，不降低质量或匹配门。
+- **离线前处理基础**：独立纯函数实现三帧坏点mask基础门、显式mask／VDM输入的
+  统计与字节减最小值、整数offset／Otsu／gain／contrast和固定原生反相。全坏点
+  返回明确错误且不修改输入，不复制厂商除零；不调用TLS、USB或默认驱动状态机。
+- **基础DLL对拍**：3.7.2.1 UMDF DLL真实机器码的125组合成夹具通过，其中六个
+  已移植pixel阶段105组与实际C的标量／全部像素一致，C API均成功；另20组sum／mean只
+  对照独立参考，不计作C移植一致。mask和statistics是显式输入的静态纯步骤抽取，
+  不假称85D0／7D04完整入口对拍。详细RVA、整数规则和缺口见
+  [UMDF校准与前处理](windows-engine-pipeline.md#10-3721-umdf-校准与离线前处理未发布)。
+- **角区与中间对拍**：独立160×80 coherence链保留mean245分支、32位回绕及四角
+  8×8分组；48组真实7A34偏置／全部像素与C一致。另12组面积缩放的12800像素、
+  12组四score逐项对拍通过，不把14E80分类返回值当成C成功码。合并197个DLL夹具
+  与177个实际C目标又独立复现通过；20个sum／mean仍不计C覆盖，完整profile仍未验证。
+- **第一阶段门禁**：普通与ASan/UBSan unit-tests均7/7；driver 298项、engine 56项，另以
+  显式泄漏检测/遇错停止直接运行两组并通过。8/10/20样本配置、129项离线工具检查、
+  Python策略及5组Deb元数据检查通过；本机无dpkg/dpkg-deb，相关本地检查跳过，未重新
+  执行本轮Ubuntu实际安装门禁。
+- **基础／角区阶段门禁**：加入两组离线前处理后，普通与ASan/UBSan unit-tests均9/9；
+  基础57项、角区20项、driver298项和engine56项通过。六组EH575另直接运行显式
+  ASan/UBSan／泄漏检测／遇错停止，全部通过；8/10/20 samples的298项driver回归、
+  129项offline工具、Python策略和5组Deb元数据通过。dpkg／dpkg-deb本地检查仍跳过；
+  introspection／umockdev回放未运行，没有本轮系统安装或真实USB验收。
+- **离线修复基础**：新repair模块固定103×52/window16，三个低层API统一5357-byte
+  mask，校准包装仍只读5356-byte原mask并显式传入padding。保留packed-mask回绕门、
+  encoded方向、插值边界、同轮即时mask2和0/1/2轮未修复数量；不执行B848未初始化
+  全入口。工作副本完整擦除，固定5408-byte栈帧且无heap allocation。
+- **修复阶段门禁**：新79项数学单测通过；普通与ASan/UBSan完整unit-tests均10/10，
+  七组EH575另直接显式ASan/UBSan／泄漏检测全部通过，8/10/20 samples各298项通过。
+  129项offline工具、Python策略和五组Deb元数据通过，dpkg／dpkg-deb仍本地跳过。
+  新repair DLL／C对拍592/592一致（pixels124、direction52、interpolate416），比较
+  标量、全部image和含显式padding的mask；42项API负控、20项cal host C-only控制通过。
+  合并789个DLL夹具／769个C目标又独立复现通过，旧197/177和默认125/105结果SHA不变。
+  20个sum／mean仍不计C覆盖；dense／all-bad极端情况不在通过计数，all-one1/2轮实际
+  budget-stop明确未覆盖，不放宽保护。B848动态比较为0，完整profile／硬件验收仍未做。
+- **单帧离线profile、AD80质量与A55C/A30C选帧**：明确区分CAPTURE_SELECTED与BOOT，前者从7D04前的已选原始
+  帧开始，后者取全图min且保留quality<60跳增强、仍flip的顺序。只接受显式mask／
+  fill_mean／padding／33920投影，不引入full VDM逐像素输入。另已移植UMDF 3.7.2.1的
+  纯`AD80`质量模型（144×80 mode 0，`egis0575_p_quality`）、自包含变体`egis0575_p_profile_apply_measured`、
+  纯`154E8`脊线/占比检测（`egis0575_p_finger_check`）和`A55C`/`A30C`离线多帧选帧状态机
+  （`egis0575_p_select_*`）。另已闭合`fill_mean`（`62 67 03`的`resp[9]`）、`78B4` VDM手指门与`85D0`
+  三帧硬件采样序列的静态证据。owned工作副本成功后一次提交并擦除，错误保持caller不变。
+  B848未初始化入口、运行时硬件采样及新运行时模板仍未接入，不能把profile标记当v7。
+- **当前离线门禁**：新6项select、13项AD80与69项profile单测通过（含混合reference golden）；
+  基础模块58项、角区20项、修复79项。普通／ASan/UBSan完整unit-tests均**13/13**，十组EH575直接
+  显式泄漏检测全部通过，8/10/20 samples各298项通过。纯`154E8` **36/36**、纯`AD80` **18/18**
+  DLL／C对拍全部一致；24/24混合profile（含3/3自包含measured控制）与旧789/769原结果SHA精确复现，
+  不追加成完整wrapper parity。
+
+尚未接通新的Windows运行时输入或v7模板。基础mask／整数pixel规则和角区静态
+链路现已闭合。两个Windows标量的fresh-object清零／cache覆盖路径现已查明，但
+非零硬件测量来源仍缺；Linux运行时mask采样／缓存来源、B848坏点修复padding的
+可重现状态也未闭合，不能从VDM猜值或用近似插值补上。运行时的新profile输入须先
+完成这些边界；离线命名profile只组合明确提供的单帧输入，不撤销运行时限制。
+v3/v5/v6和默认raw/centered路径保持不变。
+当前没有来源可追溯的Linux实机ACK正向夹具，合成SIGE回复不能替代硬件兼容性验证。
+AGC_71、完整录入冗余/学习、hardware detect与电源恢复仍需单独研究，不因离线测试
+通过而开启或宣称Windows parity。
 
 ## 当前实现
 
@@ -53,10 +128,10 @@
 
 ## 下一步
 
-1. **已完成：发布前合成门禁复核**。现有测试覆盖 v5/v6 payload round-trip、版本与输入策略分派、截断、错误 header/尺寸/通道/count、坐标/取向、合法 5..10-record group 回读，以及短 probe 的 no-match/retry 收尾；cancel/dispose、close 排空与旧循环跨 action 清理也已有用例。本轮普通和 ASan/UBSan `unit-tests` 均 7/7 通过，8/10/20 samples 的整套 driver 回归均通过；这些不再列为待补。实际包构建/安装与真实 USB 故障仍是独立验收，Deb 包构建待 CI。
+1. **已完成：0.2.5 发布前合成门禁复核**。现有测试覆盖 v5/v6 payload round-trip、版本与输入策略分派、截断、错误 header/尺寸/通道/count、坐标/取向、合法 5..10-record group 回读，以及短 probe 的 no-match/retry 收尾；cancel/dispose、close 排空与旧循环跨 action 清理也已有用例。0.2.5 发布前普通和 ASan/UBSan `unit-tests` 均 7/7 通过，8/10/20 samples 的整套 driver 回归均通过；这些不再列为待补。0.2.5 的原生包构建及 Ubuntu 软件安装已由 CI 验证；本地适配未重新打包，真实 USB 故障仍是独立验收。
 2. **采集质量可观测性验收**：在授权回归中核对上述录入原因、每阶段 Stage-2 评估计数和连续拒绝预算；结合已有 engine 的 probe/gallery 数、best score/votes 诊断定位失败，不改变门限，也不因新增日志就宣称真机验收完成。
 3. **分别验证两项实验**。先用同一份 v5 模板对比固定和自适应等待，记录从首次检测到手指到结果返回的中位数、p95 和重试次数。再固定验证策略，用分别录入的模板比较选帧开关对录入耗时、重试和跨按压识别的影响。保持质量和匹配门限一致，使用独立按压，分开记录居中和偏移情况。
-4. **真实设备验收（仍有限）**：当前 `0.2.4-2` 已系统安装且用户反馈体验不错，但日志没有逐次身份标签，不是 FAR/FRR 或安全验收；本次 `0.2.5-1` 尚无系统安装后的独立硬件/安全验收。此前独立 build-check 用 v5 模板检查默认路由、shadow、rescue 开启与取消收尾，属于 [历史限定结果](windows-engine-pipeline.md#8-local-hardware-checks)，当时未替换系统库或改动 PAM。新版安装后集成、跨设备、身份标注评估与同序 rescue 关闭对照仍缺；用户暂保留默认配置、不继续开关实验。native 替换因历史 shadow 分歧暂停，AGC 未验证，两项新实验也没有真机收益结论。后续硬件检查须另获授权，Windows 更新研究留在发布之后。原始帧和模板不入仓库，统计分享前仍需审查，不能保证匿名。
+4. **真实设备验收（仍有限）**：当前 `0.2.4-2` 已系统安装且用户反馈体验不错，但日志没有逐次身份标签，不是 FAR/FRR 或安全验收；本次 `0.2.5-1` 尚无系统安装后的独立硬件/安全验收。此前独立 build-check 用 v5 模板检查默认路由、shadow、rescue 开启与取消收尾，属于 [历史限定结果](windows-engine-pipeline.md#8-local-hardware-checks)，当时未替换系统库或改动 PAM。新版安装后集成、跨设备、身份标注评估与同序 rescue 关闭对照仍缺；用户暂保留默认配置、不继续开关实验。native 替换因历史 shadow 分歧暂停，AGC 未验证，两项新实验也没有真机收益结论。后续硬件检查须另获授权，Windows 3.7.2.1 适配研究见本地未发布边界。原始帧和模板不入仓库，统计分享前仍需审查，不能保证匿名。
 
 ## 安全约束
 
@@ -76,13 +151,16 @@ meson setup build-ci libfprint \
   -D gtk-examples=false
 meson compile -C build-ci
 meson test -C build-ci --no-rebuild --suite=unit-tests --list \
-  egis0575 egis0575-matcher egis0575-engine egis0575-quality
+  egis0575 egis0575-matcher egis0575-engine egis0575-quality \
+  egis0575-preprocess egis0575-preprocess-corners \
+  egis0575-preprocess-repair egis0575-preprocess-quality \
+  egis0575-preprocess-select egis0575-preprocess-profile
 meson test -C build-ci --no-rebuild --suite=unit-tests --print-errorlogs
 make -C tools check
 python3 scripts/egis_matcher.py --self-test
 ```
 
-CI 在普通构建和 sanitizer 构建中都先检查四组 EH575 测试是否属于 `unit-tests`，再运行一次完整的单元测试套件。`v5-match-once-miss` 和 `v5-match-once-hit` 用三组模板验证每对特征只匹配一次，分别覆盖六帧均未命中和首帧命中。`median-windows` 和 `stage2-pixels` 用插入排序作为参考，对照 512 种二值窗口和 16 组合成图像的像素及质量统计。`stage2-input` 用合成条纹图运行 NBIS，检查默认模式与 `shadow` 的质量统计和交给特征提取的输入是否一致。`quality-optin-routing` 覆盖拒绝帧清理、连续帧更新以及录入和验证使用不同输入策略的情况。
+CI 在普通构建和 sanitizer 构建中都先检查十组 EH575 测试是否属于 `unit-tests`，再运行完整的单元测试套件；sanitizer 阶段另直接执行十组，避免 Meson setup 覆盖显式泄漏检测和遇错停止设置。`v5-match-once-miss` 和 `v5-match-once-hit` 用三组模板验证每对特征只匹配一次，分别覆盖六帧均未命中和首帧命中。`median-windows` 和 `stage2-pixels` 用插入排序作为参考，对照 512 种二值窗口和 16 组合成图像的像素及质量统计。`stage2-input` 用合成条纹图运行 NBIS，检查默认模式与 `shadow` 的质量统计和交给特征提取的输入是否一致。`quality-optin-routing` 覆盖拒绝帧清理、连续帧更新以及录入和验证使用不同输入策略的情况。
 
 `/egis0575/selection/complete` 用重复的合成纹理完成多次按压、抬指、特征提取、合并、模板回读和验证。可控时钟下，默认 NBIS 质量检查在检测到手指 150 ms 时通过，随后同一图案匹配成功。`/egis0575/verify/adaptive-*` 另测局部移动、提前检查失败、6 帧上限和跨操作清理。这些用例验证状态与时序，真实按压的识别率和耗时仍需实测。
 

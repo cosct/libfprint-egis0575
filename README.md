@@ -46,6 +46,36 @@
   `EGIS0575_FINGER_SETTLE_MS` 优先。rescue、native/shadow、AGC、feedback、second
   chance 也默认关闭；不声称完整 Windows parity 或安全验收完成。
 
+## 本地适配开发（未发布）
+
+当前开发分支增加了 Windows 3.7.2.1 适配基础，**不属于已发布的 0.2.5 包**，
+也未系统安装或进行真实 USB 验收：
+
+- 对已确认的 ACK 命令检查准确长度、`SIGE` 与成功字节，再推进校准状态；
+  64/72 的原始数据及 97/71 的未确认字段不套用统一成功位。shutdown 仍为 best-effort。
+- 明确 VDM-only 校准来源、数据 generation 与成功上传 generation，保留原有 fallback；
+  运行时没有新增 Windows 完整标量、坏点缓存、磁盘缓存或硬件采样。
+- 离线引擎可分别验证现有 308×154 与直接输入的 180×91 几何，拒绝混合尺寸；
+  增加独立反相／垂直翻转步骤，但没有接通 Windows 完整前处理或新的运行时模板。
+- 独立离线前处理模块实现三帧坏点 mask 的基础门、显式 mask／VDM 输入的统计与
+  字节减最小值，以及整数 offset、Otsu、gain 和反相。全坏点明确报错，不复制厂商
+  除零；基础 mask 通过不代表硬件校准成功。另有离线角区归一模块，使用独立的
+  160×80 coherence 链，不以六类质量模型替代。上述函数均不被默认驱动调用；
+  厂商坏点修复的未初始化 padding 仍未闭合，没有接入近似修复。
+- 新离线修复模块保留方向、插值与逐点即时更新规则，要求完整 mask 和显式 padding；
+  校准 mask 的 host 包装只读原数据，不冒充原 B848 未初始化入口。79 项数学单测与
+  普通／sanitizer 回归通过，592 组新 DLL／C 对拍一致；整合此前阶段共 789 组 DLL
+  夹具／769 个 C 目标通过。稠密极端与完整 B848 不计覆盖，不接通默认录入或验证。
+- 新离线 profile、AD80 质量与多帧选帧模块区分已选原始单帧和 boot 的处理顺序，明确
+  mask／fill_mean、padding 和背景开关，并已移植 144×80 AD80 质量模型（18/18 DLL／C 对拍一致）、
+  自包含调用入口、154E8 脊线/占比检测（36/36 DLL／C 对拍一致）及 A55C/A30C 离线多帧选帧状态机。
+  boot 保留低质量跳过增强、仍翻转的行为；参数或资源错误不提交工作副本。69 项 profile、13 项 AD80、
+  6 项 select 单测、24 组混合对照及普通／sanitizer 13/13 通过。它们均未接入默认运行时或模板版本；
+  混合对照不是完整 DLL 入口对拍。
+
+普通、ASan/UBSan 和显式泄漏检测回归已通过；旧模板、默认输入、实时特征下限和
+660/5 匹配门保持不变。范围与未完成项见 [适配边界](docs/optimization-plan.md#本地适配基础未发布)。
+
 ## 安装
 
 - **Arch**：`yay -S libfprint-egis0575`（AUR 与本仓库同名同源）
@@ -344,8 +374,9 @@ docs/     文档索引见 docs/README.md（中英双语，按板块组织）
 libfprint/ 驱动源码（git subtree：upstream libfprint 完整历史 + egis0575
           驱动，LGPL-2.1+）；构建目录 builddir/ 不入库
 scripts/  测试与数据采集工具（probe / 采集 / 分析 / 标定）
-tools/    评测小工具（egis0575-matcher-test / egis0575-feedback-eval /
-          eval_bz3 三个 C 工具 make 构建；hwpoll 为 Python 脚本）
+tools/    评测与对拍工具（egis0575-matcher-test / egis0575-feedback-eval /
+          eval_bz3 三个 C 工具 make 构建；hwpoll.py、egis0575-engine-oracle.py、
+          egis0575-preprocess-oracle.py 为 Python 脚本）
 packaging/ 发布打包配置：aur/PKGBUILD（AUR 版本的权威来源）· deb/build-deb.sh ·
           rpm/libfprint-egis0575.spec —— release workflow 在打
           egis0575-v* 标签时调用，产物上传至 GitHub Release 并自动更新 AUR

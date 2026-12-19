@@ -20,6 +20,7 @@ stage/
 *.rpm
 *.tar.gz
 /build/
+/build-*/
 
 # 本地跑 libfprint 示例（enroll）落在当前目录的指纹图像
 enrolled.pgm

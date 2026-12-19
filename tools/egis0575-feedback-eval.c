@@ -4,7 +4,7 @@
  * guards are non-authoritative for this policy; they require fresh evaluation.
  *
  * Method (mirrors dev_verify/finalize_verify/feedback_teach in
- * libfprint/libfprint/drivers/egis0575.c):
+ * libfprint/libfprint/drivers/egis0575/egis0575.c):
  *   - group runs by identical enrolled gallery (byte hash of gallery dumps),
  *     then replay chronologically (dir mtime, name order to break ties);
  *   - baseline always uses strict scores and the immutable enrolled frames;
@@ -63,7 +63,7 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 
-#include "../libfprint/libfprint/drivers/egis0575-matcher.h"
+#include "../libfprint/libfprint/drivers/egis0575/egis0575-matcher.h"
 
 /* Driver constants (egis0575.c) replicated for the simulation. */
 #define TEACH_MARGIN       30   /* EGIS0575_VERIFY_FEEDBACK_MIN_MARGIN */

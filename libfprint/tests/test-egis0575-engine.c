@@ -10,7 +10,7 @@
 #include <math.h>
 #include <string.h>
 
-#include "../libfprint/drivers/egis0575-engine.h"
+#include "../libfprint/drivers/egis0575/egis0575-engine.h"
 
 /* Linker wrappers affect the engine's direct allocations, not GLib's test
  * harness allocations. Fail exactly one allocation per operation. */

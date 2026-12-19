@@ -3,7 +3,7 @@
 
 Run with an existing isolated Python environment containing pefile and Unicorn:
   /path/to/python -I tools/egis0575-preprocess-oracle.py --dll /path/to/DLL
-  ... --preprocess-source /repo/libfprint/libfprint/drivers/egis0575-preprocess.c \
+  ... --preprocess-source /repo/libfprint/libfprint/drivers/egis0575/egis0575-preprocess.c \
       --self-test --verify-repeat
 
 Default: 125 fixtures, 105 native C comparisons when a source is supplied;

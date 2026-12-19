@@ -14,7 +14,7 @@
 #include <glib.h>
 #include <string.h>
 
-#include "../libfprint/drivers/egis0575-preprocess.h"
+#include "../libfprint/drivers/egis0575/egis0575-preprocess.h"
 
 #define R_W 160
 #define R_H 80

@@ -504,7 +504,7 @@ uv run --no-project --isolated \
   --with pefile==2024.8.26 --with unicorn==2.1.4 \
   python -I tools/egis0575-preprocess-oracle.py \
   --dll /absolute/path/to/EgisTouchFP0575.dll \
-  --preprocess-source "$PWD/libfprint/libfprint/drivers/egis0575-preprocess.c" \
+  --preprocess-source "$PWD/libfprint/libfprint/drivers/egis0575/egis0575-preprocess.c" \
   --corners --corner-stages --self-test --verify-repeat
 ```
 
@@ -522,7 +522,7 @@ uv run --no-project --isolated \
   --with pefile==2024.8.26 --with unicorn==2.1.4 \
   python -I tools/egis0575-preprocess-oracle.py \
   --dll /absolute/path/to/EgisTouchFP0575.dll \
-  --preprocess-source "$PWD/libfprint/libfprint/drivers/egis0575-preprocess.c" \
+  --preprocess-source "$PWD/libfprint/libfprint/drivers/egis0575/egis0575-preprocess.c" \
   --corners --corner-stages --repair --self-test --verify-repeat
 ```
 
@@ -667,7 +667,7 @@ D抽取的统计／全图min／pair扫描及host flip；C直接执行实际编�
 D statistics24次、unmasked minimum24次、pair32次、host flip48次。每个真实调用仍
 受20M指令／3秒和32MiB约束，单runner最大heap127744 byte，没有放宽保护。
 组合结果SHA为`3b67d4b976f82869dfef6434499cc59601c737ee3c97b47ad11e1d815be34bf8`。
-加入纯 AD80 质量组与 `154E8` 脊线检测组后的工具`ce02a738d1c2b7390fe03ba19fb843f564dde6c6b73f323dbd7d54beadcd4c7d`
+加入纯 AD80 质量组与 `154E8` 脊线检测组后的工具`720a75687ef978b0789f50ed18f67a4efe83ab7a253fe68c646977862e06ee51`
 已独立复现：
 - 纯 `154E8`（`--stage finger_check --self-test --verify-repeat`）：**36/36**（18 种合成图 × 含/不含占比）
   真实 DLL 与编译后 `egis0575_p_finger_check` 的 `ridge_bands`、`detect_percentage` 及只读输入全部一致，
@@ -699,7 +699,7 @@ uv run --no-project --isolated \
   --with pefile==2024.8.26 --with unicorn==2.1.4 \
   python -I tools/egis0575-preprocess-oracle.py \
   --dll /absolute/path/to/EgisTouchFP0575.dll \
-  --preprocess-source "$PWD/libfprint/libfprint/drivers/egis0575-preprocess.c" \
+  --preprocess-source "$PWD/libfprint/libfprint/drivers/egis0575/egis0575-preprocess.c" \
   --profiles --profiles-only --self-test --verify-repeat
 ```
 

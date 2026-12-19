@@ -7,8 +7,8 @@
  */
 #define FP_COMPONENT "egis0575"
 #include "drivers_api.h"
-#include "../libfprint/drivers/egis0575-engine.h"
-#include "../libfprint/drivers/egis0575-quality.h"
+#include "../libfprint/drivers/egis0575/egis0575-engine.h"
+#include "../libfprint/drivers/egis0575/egis0575-quality.h"
 
 static int test_classify103 (const uint8_t *raw, Egis0575QResult *result);
 static int test_extract (const uint8_t *raw, Egis0575EFeatureSet *set);
@@ -43,7 +43,7 @@ test_monotonic_time (void)
 #define g_usb_device_claim_interface test_claim_interface
 #define g_usb_device_release_interface test_release_interface
 #define fpi_usb_transfer_submit test_transfer_submit
-#include "../libfprint/drivers/egis0575.c"
+#include "../libfprint/drivers/egis0575/egis0575.c"
 #undef g_get_monotonic_time
 #undef fpi_ssm_jump_to_state_delayed
 #undef fpi_device_get_usb_device

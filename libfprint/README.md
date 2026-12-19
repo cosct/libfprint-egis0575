@@ -11,7 +11,7 @@ Acer/Wortmann machines.
   calibration init (required on EH575) and a host-side matcher ported from
   the vendor Windows engine (11-orientation ridge matched-filter bank,
   512-bit descriptors, Hamming/RANSAC scoring; coefficients extracted from
-  EgisTouchFPEngine0575.dll). See `libfprint/drivers/egis0575.c` header
+  EgisTouchFPEngine0575.dll). See `libfprint/drivers/egis0575/egis0575.c` header
   comment for details and the
   [fprintdriver research repo](https://github.com/cosct/libfprint-egis0575)
   for the full protocol analysis and matcher validation.

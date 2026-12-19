@@ -225,7 +225,7 @@ engine 分支原因。v5 的分数与 pairs 来自 DLL 对拍的 matcher/same-pl
   （IMAGE_OK/HIGHLY_SIMILARITY/REDUNDANT_ACCEPT 三态 + CurrentEnrollNum）。
 - 20 参数名：v3.7.1.1 .rdata RVA 0x2e6f0–0x2e988 字符串簇。
 - 验证调用序与回馈：`logs/EngineAdapter.txt` / `SensorAdapter.txt` 真机 trace。
-- Linux 当前接纳、预算及诊断：`libfprint/libfprint/drivers/egis0575.c` 的
+- Linux 当前接纳、预算及诊断：`libfprint/libfprint/drivers/egis0575/egis0575.c` 的
   `enroll_frame_is_usable`、`engine_prepare_enroll_candidate`、
   `engine_frame_too_similar`、`enroll_reject_candidate`、`enroll_observe_stage2`、
   `log_enroll_candidate`；v5 helper 为 `egis0575_e_enroll_same_placement`。

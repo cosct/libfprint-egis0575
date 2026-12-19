@@ -7,7 +7,7 @@
 #                       #   meson compile -C ../libfprint/builddir）
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra
-DRV     := ../libfprint/libfprint/drivers
+DRV     := ../libfprint/libfprint/drivers/egis0575
 NBISINC := ../libfprint/libfprint/nbis/include \
            ../libfprint/libfprint/nbis/libfprint-include \
            ../libfprint/libfprint

@@ -7,7 +7,7 @@
 #include <glib.h>
 #include <string.h>
 
-#include "../libfprint/drivers/egis0575-matcher.h"
+#include "../libfprint/drivers/egis0575/egis0575-matcher.h"
 
 static void
 flip_bits (Egis0575MFeature *feature, int count)

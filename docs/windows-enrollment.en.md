@@ -284,7 +284,7 @@ acceptance evidence.
 - Verify call sequence and feedback: `logs/EngineAdapter.txt` /
   `SensorAdapter.txt` on-hardware traces.
 - Current Linux admission, budgets, and diagnostics:
-  `libfprint/libfprint/drivers/egis0575.c`, specifically
+  `libfprint/libfprint/drivers/egis0575/egis0575.c`, specifically
   `enroll_frame_is_usable`, `engine_prepare_enroll_candidate`,
   `engine_frame_too_similar`, `enroll_reject_candidate`,
   `enroll_observe_stage2`, and `log_enroll_candidate`; the v5 helper is

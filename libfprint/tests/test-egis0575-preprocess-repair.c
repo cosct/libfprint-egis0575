@@ -8,7 +8,7 @@
 #include <limits.h>
 #include <string.h>
 
-#include "../libfprint/drivers/egis0575-preprocess.h"
+#include "../libfprint/drivers/egis0575/egis0575-preprocess.h"
 
 #define W EGIS0575_P_WIDTH
 #define H EGIS0575_P_HEIGHT

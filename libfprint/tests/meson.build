@@ -360,41 +360,41 @@ foreach test_name: unit_tests
     basename = 'test-' + test_name
     test_sources = [basename + '.c']
     if test_name in ['egis0575', 'egis0575-matcher']
-        test_sources += files('../libfprint/drivers/egis0575-matcher.c')
+        test_sources += files('../libfprint/drivers/egis0575/egis0575-matcher.c')
     endif
     if test_name in [
         'egis0575-engine', 'egis0575-quality', 'egis0575',
         'egis0575-preprocess', 'egis0575-preprocess-corners',
         'egis0575-preprocess-quality', 'egis0575-preprocess-select', 'egis0575-preprocess-profile',
     ]
-        test_sources += files('../libfprint/drivers/egis0575-engine.c')
+        test_sources += files('../libfprint/drivers/egis0575/egis0575-engine.c')
     endif
     if test_name in ['egis0575-quality', 'egis0575']
-        test_sources += files('../libfprint/drivers/egis0575-quality.c')
+        test_sources += files('../libfprint/drivers/egis0575/egis0575-quality.c')
     endif
     if test_name in [
         'egis0575-preprocess', 'egis0575-preprocess-corners',
         'egis0575-preprocess-quality', 'egis0575-preprocess-select', 'egis0575-preprocess-profile',
     ]
-        test_sources += files('../libfprint/drivers/egis0575-preprocess.c')
+        test_sources += files('../libfprint/drivers/egis0575/egis0575-preprocess.c')
     endif
     if test_name in [
         'egis0575-preprocess-corners', 'egis0575-preprocess-quality',
         'egis0575-preprocess-select', 'egis0575-preprocess-profile',
     ]
-        test_sources += files('../libfprint/drivers/egis0575-preprocess-corners.c')
+        test_sources += files('../libfprint/drivers/egis0575/egis0575-preprocess-corners.c')
     endif
     if test_name in ['egis0575-preprocess-repair', 'egis0575-preprocess-quality', 'egis0575-preprocess-profile']
-        test_sources += files('../libfprint/drivers/egis0575-preprocess-repair.c')
+        test_sources += files('../libfprint/drivers/egis0575/egis0575-preprocess-repair.c')
     endif
     if test_name in ['egis0575-preprocess-quality', 'egis0575-preprocess-select', 'egis0575-preprocess-profile']
-        test_sources += files('../libfprint/drivers/egis0575-preprocess-quality.c')
+        test_sources += files('../libfprint/drivers/egis0575/egis0575-preprocess-quality.c')
     endif
     if test_name == 'egis0575-preprocess-select'
-        test_sources += files('../libfprint/drivers/egis0575-preprocess-select.c')
+        test_sources += files('../libfprint/drivers/egis0575/egis0575-preprocess-select.c')
     endif
     if test_name in ['egis0575-preprocess-quality', 'egis0575-preprocess-profile']
-        test_sources += files('../libfprint/drivers/egis0575-preprocess-profile.c')
+        test_sources += files('../libfprint/drivers/egis0575/egis0575-preprocess-profile.c')
     endif
     test_deps = [libfprint_private_dep] + extra_deps
     test_link_whole = [test_utils]

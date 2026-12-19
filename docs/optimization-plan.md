@@ -99,7 +99,7 @@ AGC_71、完整录入冗余/学习、hardware detect与电源恢复仍需单独�
 
 ## 近期已完成
 
-- Windows 型号 5 提取链已在 `libfprint/libfprint/drivers/egis0575-engine.c` 逐函数移植，并有合成 golden vectors。
+- Windows 型号 5 提取链已在 `libfprint/libfprint/drivers/egis0575/egis0575-engine.c` 逐函数移植，并有合成 golden vectors。
 - issue #1 中发现的双向背景差分和 signed remap 已进入当前驱动。
 - PR #3 的跨 action 校准 reset/fallback 方向已进入当前驱动。
 - v5/v6 payload 解析已有尺寸、通道、记录长度、特征数量、版本、坐标和取向校验。合法已存 gallery group 的解析下限为 5 条 feature records，合成测试覆盖 5..10-record 回读；实时 engine 候选/probe 质量下限仍为 11，验证仍为 660/5。0.2.5 兼容历史 v5（raw）与 legacy/v3，但降回 0.2.3 可能不能读取新 v6；不要求自动迁移、删除或重录已有可读模板。
@@ -124,7 +124,7 @@ AGC_71、完整录入冗余/学习、hardware detect与电源恢复仍需单独�
 
 历史 `enroll-sim-calibration.txt` 的 23 次按压 / 130 帧仅对应旧 legacy 数据集：同按压 312 对的 p10=1889，同指跨按压 39 对最大 642，650 对后者误拒 0/39。它不是当前 matcher 的安全证明，不是真实 FAR/FRR，更不是 v5 重叠分或两个 650 同尺度的标定。
 
-本地实现见 `libfprint/libfprint/drivers/egis0575.c` 的 `log_enroll_candidate`、`enroll_observe_stage2`、`enroll_reject_candidate`、`enroll_frame_is_usable`、`collect_enroll_frame`、`engine_prepare_enroll_candidate` 和 `engine_frame_too_similar`。动态阶段 API 见 `libfprint/libfprint/fpi-device.c`。Windows 观察及差异见 [windows-enrollment.md](windows-enrollment.md) §3/§6。
+本地实现见 `libfprint/libfprint/drivers/egis0575/egis0575.c` 的 `log_enroll_candidate`、`enroll_observe_stage2`、`enroll_reject_candidate`、`enroll_frame_is_usable`、`collect_enroll_frame`、`engine_prepare_enroll_candidate` 和 `engine_frame_too_similar`。动态阶段 API 见 `libfprint/libfprint/fpi-device.c`。Windows 观察及差异见 [windows-enrollment.md](windows-enrollment.md) §3/§6。
 
 ## 下一步
 

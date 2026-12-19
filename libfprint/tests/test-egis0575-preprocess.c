@@ -9,7 +9,7 @@
 #include <limits.h>
 #include <string.h>
 
-#include "../libfprint/drivers/egis0575-preprocess.h"
+#include "../libfprint/drivers/egis0575/egis0575-preprocess.h"
 
 static void
 init_frames (Egis0575EImage frames[3], guint8 pixels[3][EGIS0575_P_PIXELS])

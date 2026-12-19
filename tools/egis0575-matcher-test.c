@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../libfprint/libfprint/drivers/egis0575-matcher.h"
+#include "../libfprint/libfprint/drivers/egis0575/egis0575-matcher.h"
 
 /* Read one header token, skipping whitespace and '#' comment lines. */
 static int

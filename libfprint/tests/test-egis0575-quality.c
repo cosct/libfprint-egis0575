@@ -12,8 +12,8 @@
 #include <glib.h>
 #include <string.h>
 
-#include "../libfprint/drivers/egis0575-engine.h"
-#include "../libfprint/drivers/egis0575-quality.h"
+#include "../libfprint/drivers/egis0575/egis0575-engine.h"
+#include "../libfprint/drivers/egis0575/egis0575-quality.h"
 
 /* Wrap direct engine/classifier allocations without faulting GLib's harness. */
 static guint allocation_count, allocation_fail_at;

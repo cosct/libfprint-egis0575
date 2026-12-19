@@ -323,7 +323,11 @@ if 'virtual_image' in drivers
 endif
 
 if 'egis0575' in drivers
-    unit_tests += ['egis0575', 'egis0575-matcher', 'egis0575-engine', 'egis0575-quality']
+    unit_tests += [
+        'egis0575', 'egis0575-matcher', 'egis0575-engine', 'egis0575-quality',
+        'egis0575-preprocess', 'egis0575-preprocess-corners', 'egis0575-preprocess-repair',
+        'egis0575-preprocess-quality', 'egis0575-preprocess-select', 'egis0575-preprocess-profile',
+    ]
 endif
 
 unit_tests_deps = { 'fpi-assembling' : [cairo_dep] }
@@ -358,11 +362,39 @@ foreach test_name: unit_tests
     if test_name in ['egis0575', 'egis0575-matcher']
         test_sources += files('../libfprint/drivers/egis0575-matcher.c')
     endif
-    if test_name in ['egis0575-engine', 'egis0575-quality', 'egis0575']
+    if test_name in [
+        'egis0575-engine', 'egis0575-quality', 'egis0575',
+        'egis0575-preprocess', 'egis0575-preprocess-corners',
+        'egis0575-preprocess-quality', 'egis0575-preprocess-select', 'egis0575-preprocess-profile',
+    ]
         test_sources += files('../libfprint/drivers/egis0575-engine.c')
     endif
     if test_name in ['egis0575-quality', 'egis0575']
         test_sources += files('../libfprint/drivers/egis0575-quality.c')
+    endif
+    if test_name in [
+        'egis0575-preprocess', 'egis0575-preprocess-corners',
+        'egis0575-preprocess-quality', 'egis0575-preprocess-select', 'egis0575-preprocess-profile',
+    ]
+        test_sources += files('../libfprint/drivers/egis0575-preprocess.c')
+    endif
+    if test_name in [
+        'egis0575-preprocess-corners', 'egis0575-preprocess-quality',
+        'egis0575-preprocess-select', 'egis0575-preprocess-profile',
+    ]
+        test_sources += files('../libfprint/drivers/egis0575-preprocess-corners.c')
+    endif
+    if test_name in ['egis0575-preprocess-repair', 'egis0575-preprocess-quality', 'egis0575-preprocess-profile']
+        test_sources += files('../libfprint/drivers/egis0575-preprocess-repair.c')
+    endif
+    if test_name in ['egis0575-preprocess-quality', 'egis0575-preprocess-select', 'egis0575-preprocess-profile']
+        test_sources += files('../libfprint/drivers/egis0575-preprocess-quality.c')
+    endif
+    if test_name == 'egis0575-preprocess-select'
+        test_sources += files('../libfprint/drivers/egis0575-preprocess-select.c')
+    endif
+    if test_name in ['egis0575-preprocess-quality', 'egis0575-preprocess-profile']
+        test_sources += files('../libfprint/drivers/egis0575-preprocess-profile.c')
     endif
     test_deps = [libfprint_private_dep] + extra_deps
     test_link_whole = [test_utils]
@@ -371,17 +403,32 @@ foreach test_name: unit_tests
         test_deps = [glib_dep, mathlib_dep]
         test_link_whole = []
     endif
-    if test_name in ['egis0575-engine', 'egis0575-quality']
-        # Pure synthetic extraction tests: GLib for the harness, maths for the
-        # frame generator.
+    if test_name in [
+        'egis0575-engine', 'egis0575-quality',
+        'egis0575-preprocess', 'egis0575-preprocess-corners', 'egis0575-preprocess-repair',
+        'egis0575-preprocess-quality', 'egis0575-preprocess-select', 'egis0575-preprocess-profile',
+    ]
+        # Pure synthetic extraction/preprocessing tests need GLib for the
+        # harness and maths for the frame generator.
         test_deps = [glib_dep, mathlib_dep]
         test_link_whole = []
     endif
     test_link_args = []
-    if test_name in ['egis0575-engine', 'egis0575-quality']
-        # Only direct allocations in the engine/classifier are fault-injected;
-        # GLib's own allocations in the test harness are not wrapped.
+    if test_name in [
+        'egis0575-engine', 'egis0575-quality',
+        'egis0575-preprocess-corners', 'egis0575-preprocess-quality',
+        'egis0575-preprocess-select', 'egis0575-preprocess-profile',
+    ]
+        # Only direct algorithm allocations are fault-injected; GLib's own
+        # allocations in the test harness are not wrapped.
         test_link_args = ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc']
+    endif
+    if test_name in [
+        'egis0575-preprocess-corners', 'egis0575-preprocess-quality',
+        'egis0575-preprocess-select', 'egis0575-preprocess-profile',
+    ]
+        # Track matching frees in the corner/quality/select/profile allocation-failure regressions.
+        test_link_args += ['-Wl,--wrap=free']
     endif
     test_exe = executable(basename,
         sources: test_sources,

@@ -31,7 +31,9 @@ jobs:
         run: |
           # Check suite membership explicitly, then execute each test once.
           meson test -C build --no-rebuild --suite=unit-tests --list \
-            egis0575 egis0575-matcher egis0575-engine egis0575-quality
+            egis0575 egis0575-matcher egis0575-engine egis0575-quality \
+            egis0575-preprocess egis0575-preprocess-corners \
+            egis0575-preprocess-repair egis0575-preprocess-quality egis0575-preprocess-select egis0575-preprocess-profile
           meson test -C build --no-rebuild --suite=unit-tests --print-errorlogs
 
       - name: Offline tool and Python policy self-tests
@@ -47,21 +49,29 @@ jobs:
           ./build/libfprint/fprint-list-supported-devices | grep -i '1c7a:0575' || \
             { echo 'egis0575 driver not registered'; exit 1; }
 
-      - name: Sanitizer regression on the egis0575 engine and matcher
+      - name: Sanitizer regression on EH575 algorithms
         run: |
-          # The Meson sanitizer build covers the driver, legacy matcher and
-          # Windows engine tests. Fixtures are synthetic and contain no device
-          # data, templates or raw frames.
+          # Cover the driver, matcher, engine, quality and offline preprocessing.
+          # Fixtures are synthetic, with no real device data or templates.
           meson setup build-asan libfprint \
             -D introspection=false -D doc=false -D installed-tests=false \
             -D gtk-examples=false -D b_sanitize=address,undefined \
             -D b_lundef=false
           meson compile -C build-asan
           meson test -C build-asan --no-rebuild --suite=unit-tests --list \
-            egis0575 egis0575-matcher egis0575-engine egis0575-quality
-          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
-          UBSAN_OPTIONS=halt_on_error=1 \
-            meson test -C build-asan --no-rebuild --suite=unit-tests --print-errorlogs
+            egis0575 egis0575-matcher egis0575-engine egis0575-quality \
+            egis0575-preprocess egis0575-preprocess-corners \
+            egis0575-preprocess-repair egis0575-preprocess-quality egis0575-preprocess-select egis0575-preprocess-profile
+          meson test -C build-asan --no-rebuild --suite=unit-tests --print-errorlogs
+          # Meson's sanitizer setup overrides ASAN_OPTIONS. Run EH575 suites
+          # directly as well so explicit leak/stop settings are really applied.
+          for name in egis0575 egis0575-matcher egis0575-engine egis0575-quality \
+            egis0575-preprocess egis0575-preprocess-corners \
+            egis0575-preprocess-repair egis0575-preprocess-quality egis0575-preprocess-select egis0575-preprocess-profile; do
+            ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=1:halt_on_error=1 \
+            UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+              "./build-asan/tests/test-$name"
+          done
 
   deb-package:
     runs-on: ubuntu-latest

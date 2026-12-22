@@ -1580,6 +1580,37 @@ test_engine_enroll_results (void)
 }
 
 static void
+test_engine_enroll_group_bounds (void)
+{
+  Egis0575EFeatureSet groups[2] = { 0 };
+  Egis0575EFeatureSet *sets = NULL;
+  Egis0575EngineInput input = EGIS0575_ENGINE_INPUT_RAW;
+  g_autoptr(GVariant) stored = NULL;
+  guint n_sets = 0;
+
+  synthetic_engine_set (&groups[0], EGIS0575_ENGINE_STORED_MIN_FEATURES + 4);
+  groups[0].features[0].x = -1;
+  groups[0].features[1].x = groups[0].width;
+  groups[0].features[2].y = -1;
+  groups[0].features[3].y = groups[0].height;
+  synthetic_engine_set (&groups[1], EGIS0575_ENGINE_STORED_MIN_FEATURES);
+  groups[1].features[0].x = groups[1].width;
+
+  stored = g_variant_ref_sink (pack_engine_groups (groups, G_N_ELEMENTS (groups),
+                                                  EGIS0575_ENGINE_INPUT_CENTERED));
+  g_assert_true (unpack_engine_frames (stored, &sets, &n_sets, &input));
+  g_assert_cmpuint (n_sets, ==, 1);
+  g_assert_cmpint (input, ==, EGIS0575_ENGINE_INPUT_CENTERED);
+  g_assert_cmpint (sets[0].count, ==, EGIS0575_ENGINE_STORED_MIN_FEATURES);
+  g_assert_cmpint (groups[0].count, ==, EGIS0575_ENGINE_STORED_MIN_FEATURES + 4);
+  g_assert_cmpint (groups[1].count, ==, EGIS0575_ENGINE_STORED_MIN_FEATURES);
+  engine_set_clear (&sets[0]);
+  g_free (sets);
+  engine_set_clear (&groups[0]);
+  engine_set_clear (&groups[1]);
+}
+
+static void
 test_enroll_observation_payloads (void)
 {
   g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
@@ -3815,6 +3846,7 @@ main (int argc, char **argv)
   g_test_add_func ("/egis0575/enroll/engine-overlap", test_engine_enroll_overlap);
   g_test_add_func ("/egis0575/enroll/engine-threshold", test_engine_enroll_threshold);
   g_test_add_func ("/egis0575/enroll/engine-results", test_engine_enroll_results);
+  g_test_add_func ("/egis0575/enroll/engine-group-bounds", test_engine_enroll_group_bounds);
   g_test_add_func ("/egis0575/enroll/observation-payloads", test_enroll_observation_payloads);
   g_test_add_data_func ("/egis0575/enroll/v3-mixed-reject-cap", GUINT_TO_POINTER (0), test_enroll_candidate_sequence);
   g_test_add_data_func ("/egis0575/enroll/v5-mixed-reject-cap", GUINT_TO_POINTER (1), test_enroll_candidate_sequence);

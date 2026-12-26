@@ -6,6 +6,7 @@ acerdrv/
 
 # 指纹数据（生物特征，绝不发布）
 datasets/
+*.fp3
 test-storage.variant
 
 # makepkg 工作目录与产物
@@ -31,6 +32,7 @@ enrolled.pgm
 __pycache__/
 tools/egis0575-matcher-test
 tools/egis0575-feedback-eval
+tools/egis0575-replay
 tools/eval_bz3
 
 # ZCode/会话状态文件（本机工具产物）

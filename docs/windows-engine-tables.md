@@ -1,9 +1,9 @@
 # Windows 引擎系数表提取与复刻笔记（EgisTouchFPEngine0575.dll v3.7.1.1）
 
 > **状态：系数提取完成；旧离线方案与 DLL 结构移植已分开。** 系数表全部提取，
-> 旧 Python/`egis0575-matcher.c` 系数方案仍保留为 legacy/v3 路径，不是 DLL 算法移植；
+> 旧 Python/`drivers/egis0575/egis0575-matcher.c` 系数方案仍保留为 legacy/v3 路径，不是 DLL 算法移植；
 > 真正的 Windows 提取链
-> 已由 `egis0575-engine.c` 按函数移植并在合成/授权真实帧上对拍。v5 feature-record
+> 已由 `drivers/egis0575/egis0575-engine.c` 按函数移植并在合成/授权真实帧上对拍。v5 feature-record
 > matcher 已接入，图像重采样 rescue 已有合成 DLL 对拍且仅验证期显式启用；
 > 它使用实时 probe 图像，不改变 v5 payload。未完成真机 FAR/FRR 或 Windows
 > 会话验收，不能把本文旧方案或当前移植宣称为完整 Windows parity。
@@ -106,7 +106,7 @@
   成功 −80、失败 +60、上限 990（1.5x），属防锤击滞回而非放宽，另有
   匹配上下文第二指标门（85）；状态随 'AE' blob 持久化（密钥
   DAT_180038248）。当前分数标定下不可移植（真手指余量仅 14 分，论证见
-  新文档 §3.3）；验证期模板回馈的内存版已实现。
+  新文档 §3.3）；验证期模板回馈的内存版仅在 legacy/v3 实现且默认关闭。
   详见 [windows-agc-threshold.md](windows-agc-threshold.md)
 
 ## 8. 旧系数方案的保真度差距（历史清单，不适用于 v5）
@@ -115,7 +115,7 @@
    （现行固定 512bit 顶档已够用）
 2. 二次机会 NN 惩罚（未匹配特征按 hamming/2 扣分）——已实现简化版
 3. 逐位置脊线周期选核（现为全局 11 取向最大）
-4. 0x15515 完整反汇编 = 位打包最终答案
+4. 0x15515 完整反汇编 = 位打包最终答案（已由 [windows-engine-pipeline.md](windows-engine-pipeline.md) §3 完整解出）
 
 ## 9. 历史系数方案蓝图（不是当前 DLL 逐函数管线）
 
@@ -123,4 +123,4 @@
 极大值兴趣点 → 亚像素+方向 → 11×11 二值方向直方图 → 海明 NN +
 中值平移/角度一致几何投票 → score=Σ(128−hamming)（原版阈值 660，
 自适应）。约束：每图 ≥11 特征、≥5 对一致、海明 ≤115/512、几何
-8px/7°（C 版 12°）。旧 legacy 参数见 `egis0575-matcher.h`。
+8px/7°（C 版 12°）。旧 legacy 参数见 `libfprint/libfprint/drivers/egis0575/egis0575-matcher.h`。

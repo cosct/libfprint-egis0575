@@ -1,10 +1,7 @@
 # Windows 引擎与前处理逐函数移植和离线对拍（型号 5）
 
-> Linux 本次发布版本：**`0.2.5-1`（tag `egis0575-v0.2.5`）**；尚无此版系统安装后
-> 的独立硬件/安全验收。
-> 当前用户已安装 `0.2.4-2`，反馈体验不错；成功/未命中日志缺少逐次身份标签，
-> 仅是本机有限体验检查，不是 FAR/FRR 或安全验收。此前独立 `build-check` 记录
-> 与当前反馈分开保留在 §8；3.7.2.1 后续查证及未发布适配基础见 §9–§11。
+> Linux 已发布版本：**`0.2.5-1`（tag `egis0575-v0.2.5`）**；尚未完成系统安装后的独立硬件/安全 FAR/FRR 验收。
+> 此前独立 `build-check` 的历史本机记录保留在 §8；3.7.2.1 后续查证及未发布本地适配基础见 §9–§11。
 >
 > 状态：**特征提取链路、v5 普通 matcher 与图像重算 rescue 已有合成 DLL 对拍覆盖**；
 > 驱动只在显式 `EGIS0575_ENGINE_RESCUE=1` 时为 v5 验证保留 probe 图像并启用
@@ -42,7 +39,7 @@ EH575 是型号 5（宽 103 × 高 52）。生效参数：
 | cfg[6] | 1 | 二值化模式（`FUN_1800120b0`） |
 | cfg[7] | 2 | 归一化模式（`FUN_180011bc0`） |
 | cfg[0] | 16 | 脊线核选择（16-10=6 → 9 抽头核） |
-| cfg[0x21] | 660 | 匹配阈值（Windows 侧另有自适应，见 windows-agc-threshold §3.3） |
+| cfg[0x15] | 660 | 验证基础匹配阈值（Windows 侧另有 `cfg[0x21]=735` 起始的自适应滞回，见 windows-agc-threshold §3） |
 | cfg[0x16] | 5 | 最少配对细点数 |
 | cfg[0x0a] | 1 | 多候选角度标志 |
 
@@ -89,7 +86,7 @@ EH575 是型号 5（宽 103 × 高 52）。生效参数：
 ## 5. 匹配链路状态
 
 匹配入口为 `FUN_18000bad0`（遍历模板帧）→ `FUN_18000ab80`（单对匹配，含
-描述子汉明、次优歧义处理和普通分支的状态配对）。阈值 cfg[0x21]=660、最少
+描述子汉明、次优歧义处理和普通分支的状态配对）。基础阈值 cfg[0x15]=660、最少
 配对 cfg[0x16]=5。移植侧的 `egis0575_e_match_full()` 已覆盖普通分支的
 gallery 顺序配对、碰撞替换、角度/位置模式、未匹配扣分，以及 `FUN_18000a6c0`
 对应的图像重采样、重算描述子和旋转 rescue。`tools/egis0575-engine-oracle.py`
@@ -256,14 +253,15 @@ WinBio六参数完整入口仍被真实Windows imports的fatal trap阻断，没�
 这些是内部几何证据，不是实际Windows采集或完整入口对拍。
 
 本地engine新增独立geometry API复用提取／匹配／merge核心，旧extract/finalize
-仍严格308×154，新离线入口严格180×91，混合尺寸拒绝。上述两组golden及
+仍严格308×154，新离线入口严格180×91，`engine_match` 与 finalize 均拒绝混合尺寸。上述两组golden及
 8/10/20样本回归已通过；反相／垂直翻转仅是独立图像步骤，没有拼接成完整Windows
 预处理。新structured向量发现的tensor平方溢出现已显式保留32位回绕，原golden不变。
 
-协议适配仅校验有证据的ACK命令；VDM-only来源与上传generation明确分离，没有
-实现完整Windows标量／坏点cache、默认AGC、71参数、硬件detect或PM恢复。
-这些工作树变更没有提交、发布、系统安装或真实USB验收，现有模板和运行时
-raw/centered、NBIS/live11及660/5门保持。详见[本地适配边界](optimization-plan.md#本地适配基础未发布)。
+协议适配仅校验有证据的ACK命令；VDM-only来源、上传generation与从 `CAL_PHASE_3[0]`
+（`62 67 03`）`resp[9]` 采集的 `fill_mean`（`calib[0x14FA]`）明确分离，没有
+实现完整Windows 12标量／坏点cache、默认AGC、71参数、硬件detect或PM恢复。
+这些变更仅在本地开发分支，尚未合并发布、系统安装或真实USB验收，现有模板和运行时
+raw/centered、NBIS/live11及660/5门保持。详见[本地适配边界](optimization-plan.md#本地适配基础开发分支未发布)。
 
 ## 10. 3.7.2.1 UMDF 校准与离线前处理（未发布）
 
@@ -426,8 +424,7 @@ API统一要求完整5357-byte mask storage。gradient最后一组可读byte为
 校准mask的安全host包装只读原5356 byte，显式padding构成工作5357-byte副本，
 按B848的pure pair scan再做两轮修复。它不执行原未初始化B848，也不是完整
 Windows前处理profile。工作副本完整volatile擦除；固定stack frame5408 byte，
-无heap allocation，因此本实现没有可触发的allocation-error分支。引入§11前，
-修复阶段的新79项数学单测、普通／ASan/UBSan完整unit-tests各10/10及显式泄漏检测已通过。
+无heap allocation，因此本实现没有可触发的allocation-error分支。
 
 新的实际repair DLL／C对拍592/592一致：pixels124、direction52、interpolate416。
 逐标量、全部5356-byte image、全部5357-byte mask（含独立显式padding）均比较，
@@ -449,18 +446,14 @@ C数学回归覆盖相应极端输入，但不能代替它们的DLL执行，也�
 翻转：`dst[y*103+x]=src[(51-y)*103+x]`，行内顺序不反转。已存在的独立engine
 flip helper符合此规则；它没有因此被拼接为默认Windows前处理链。
 
-### 10.5 基础与角区阶段的验证基线
+### 10.5 离线前处理对拍基线与 Oracle 边界
 
-以下为新增repair前的已验证基线，仍须兼容保留。普通和ASan/UBSan完整`unit-tests`均9/9；六组EH575在两套构建中均显式检查了suite
-membership。基础57项、角区20项、driver298项、engine56项、matcher23项和quality16项
-另直接以`ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=1:halt_on_error=1`及
-`UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`运行，全部通过，无skip。不能仅凭
-外部ASAN_OPTIONS就说Meson setup没有覆盖它；该阶段CI已改为单独直接执行这六组（当前
-已扩展至八组，含repair与profile）。
-
-8/10/20 samples各自298项driver回归通过。offline evaluator129项、Python策略和
-五组Deb元数据通过；本机无dpkg/dpkg-deb，相关本地检查跳过。introspection／umockdev
-回放未运行，本轮没有重跑Ubuntu安装门禁、替换系统库、改PAM、读用户模板或真实USB。
+全部离线前处理、角区、修复、AD80、154E8/选帧与 profile 模块现已统一纳入当前
+**13/13**（含 10 组 EH575）普通与 ASan/UBSan `unit-tests` 回归（详见 §11.5）。
+CI 在两套构建中均显式校验 10 组 EH575 属于 `unit-tests`，并在 sanitizer 阶段另以
+`ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=1:halt_on_error=1` 及
+`UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1` 直接运行全部 10 组，确保显式泄漏检测不被 Meson setup 覆盖。
+introspection／umockdev 回放与实机 USB 验收仍独立于上述离线合成门禁。
 
 `tools/egis0575-preprocess-oracle.py`精确pin上述UMDF DLL的SHA和AMD64架构，只执行
 显式allowlist的纯入口，Win64 GP/XMM及第五参数之后的stack布局分别处理；不执行
@@ -537,7 +530,8 @@ FAR／FRR、活体或解锁速度的验证；没有接通新的运行时输入�
 ## 11. 正常采集与 boot 的单帧管线证据
 
 本节沿同一3.7.2.1 UMDF DLL的直接调用和ASM分支核实，不把地址列表拼成算法。
-它只闭合CPU单帧变换边界；真实采样、最佳帧选择、BIR封装和设备状态机没有因此移植。
+它只闭合离线CPU单帧变换与多帧选帧算法边界（A55C/A30C 已移植为离线纯状态机，见 §11.3b）；
+真实USB采样、BIR封装和运行时设备状态机均未接入。
 
 ### 11.1 根调用与单帧顺序（静态证据）
 
@@ -580,10 +574,14 @@ normal的7D04从calib+14FB读取mask；`7F8A`检查exact1，`7F95–7FA1`将该�
 轮询 `60 2d` 并发送 `62 67 03`（`B980(103, 3, v17)`），将第三个返回数据字节
 `v17[2]`（即 `62 67 03` 10 字节回复的 `resp[9]`）写入 `calib[0x14FA]`。
 同一 `76EC` 内的 `78B4`（`vdm_finger_check_get`）则直接调用 `AD80` 并在
-`quality > 185` 时判定手指在传感器上（返回 29）。`85D0` 的三帧坏点采样硬件序列为：
+`quality > 185` 时判定手指在传感器上（返回 29），其离线纯函数封装已提供为
+`egis0575_p_vdm_finger_check`。`85D0` 的三帧坏点采样硬件序列为：
 写 `0x2C = 0x00`，循环 3 次执行写 `0x2D = 0x13 → BC04(0,1) → B8EC 读 5356 字节 → 写 0x2D = 0x20`，
-完成基础 mask 门后通过 `B980(0x26, 6)`／`BA54(0x26, 6)` 读取、避让坏点并回写 6 字节检测网格。
-上述序列为静态汇编证据，尚未在 Linux 运行时采集或真机验证。
+完成基础 mask 门后通过 `B980(0x26, 6)`／`BA54(0x26, 6)` 读取、避让坏点并回写 6 字节检测网格；
+其中纯 6 字节网格避让算法（`0, +1, -1, ...` 交替平移 + 无解回退 `{0x06, 0x60, 0x05, 0x05, 0x2F, 0x06}`）
+已移植为离线纯函数 `egis0575_p_adjust_detect_grid`。
+Linux 运行时现已在零额外 USB 流量下采集 `CAL_PHASE_3[0]`（`62 67 03`）`resp[9]` 至 `cal_state`，
+但三帧坏点硬件采样与 `0x26` 网格回写尚未在 Linux 运行时启用或真机验证。
 
 calib+E的full VDM blob用于快照／cache及`B404/B40C→9324/BBA4`设备写，没有作为
 上述CPU标量式输入。boot虚方法读payload到host+4630，再把该图传B014→A204；
@@ -645,16 +643,14 @@ uintptr_t ignored_r9, int32_t *mean_optional)`。R9未使用，第五参数是st
 `egis0575-preprocess-profile.c`实现上述两个命名分支；先验证完整descriptor／inputs／
 result／图像／cal mask的独立span，再在owned图像副本上执行，全部成功后提交。
 失败不修改caller；工作像素在free前volatile擦除，private result和工作descriptor也擦除。
-boot质量拒绝是成功计算的native_status14，不等同参数／资源错误。C不计算AD80。
+boot质量拒绝是成功计算的native_status14，不等同参数／资源错误。其中
+`egis0575_p_profile_apply` 接收外部传入的 `quality`（自身不计算 AD80），
+自包含变体 `egis0575_p_profile_apply_measured` 则内部调用 `egis0575_p_quality`。
 
-新测试共69项：原67项先有真实assertion红，再实现通过；另2项加入已完成混合
-reference的精确noise图像／结果golden，且用错误hash的临时harness确认二者都会失败。
-它们仍不计算AD80或执行完整Windows wrapper。首次完整项目构建因新测试C11
-`max_align_t`对齐声明不兼容项目GNU99失败；已仅改测试为命名union对齐的前canary，
-没有提高全局语言标准或放宽Werror。修后普通与ASan/UBSan完整unit-tests均11/11，
-profile69项另直接显式泄漏检测通过。每条实际路径的分配次数为3/3/3/3/1，逐点失败
-均验证caller不变和wipe-before-free；180×91 SENSOR下游只是离线兼容检查，不改
-308×154既有运行时输入。新的组合对照结果独立记录，不与旧789/769计数相加。
+profile 单测共 69 项（含 2 项混合 reference 的精确 noise 图像／结果 golden），覆盖每条路径的
+3/3/3/3/1 分配点失败、caller 不变与 wipe-before-free；180×91 SENSOR 下游仅为离线兼容检查，
+不改 308×154 既有运行时输入。全部 10 组 EH575 单测现已纳入当前 **13/13** 普通与 ASan/UBSan
+`unit-tests` 门禁及显式泄漏检测；组合对照结果独立记录，不与旧 789/769 计数相加。
 
 ### 11.5 混合reference对照与复现
 
@@ -685,8 +681,10 @@ D statistics24次、unmasked minimum24次、pair32次、host flip48次。每个�
 工具不注入allocation failure；对应每个分配点的失败／擦除验证由69项profile及13项quality单测承担。
 
 `profiles.hybrid_profile_agreement=true`仅表示该24个显式输入的混合对照一致；
-`c_quality_computed=false`、`wrapper_dll_comparison_count=0`、完整profile agreement
-仍为null。AD80质量是动态观察后提供给C的stage值，不是C实现了AD80；7D04、B848
+在 `--profiles`（调用 `egis0575_p_profile_apply`）报告中，`c_quality_computed=false`、
+`wrapper_dll_comparison_count=0`、完整profile agreement仍为null——这仅表示该24组混合对照
+由oracle注入DLL观测的AD80值给外供质量入口（C侧AD80实现位于独立对拍18/18一致的
+`egis0575_p_quality` 与3/3自测一致的 `egis0575_p_profile_apply_measured`）；7D04、B848
 和完整捕获／boot wrapper没有动态对拍。缺golden的主入口曾实际退出2，补齐reference
 记录后通过，没有删掉该保护或空跑报绿。
 

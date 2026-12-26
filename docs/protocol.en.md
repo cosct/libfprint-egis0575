@@ -1,33 +1,18 @@
 # EgisTec EH575 (1c7a:0575) USB Wire Protocol
 
-> **SECURITY / 安全: historical false acceptance reported.** A user reported
-> `fprintd verify-match` with a different/un-enrolled finger on local `0.2.2-1.1`.
-> The exact cause is unproven; treat that build as unsafe and do not rely on it
-> for authentication. This supersedes earlier KDE-grade or “security verified”
-> global claims. **The user currently has `0.2.4-2` installed and reports a good
-> experience.** Success/no-match logs lack per-attempt identity labels: this is a
-> limited local experience check, not FAR/FRR or security acceptance.
-> **This release targets `0.2.5-1` (tag `egis0575-v0.2.5`); independent hardware/
-> security acceptance after system installation of this version is not available.**
-> Earlier independent v5 `build-check` checks recorded host `0.2.2-10`, with
-> `0.2.3` not system-installed and the system library/PAM untouched. Those are
-> historical snapshots, not the current state or the version of the false-accept
-> report; see [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
-> Acceptance remains incomplete. Historical statistics and re-enrollment do not
-> establish safety or FAR/FRR.
->
-> **Protocol evidence is separate from repair status**: four-source comparisons
-> and dated USB observations remain the protocol baseline. Matcher/background/
-> enrollment gates, legacy/v3, and v5 engine payloads are implemented. Driver,
-> legacy-matcher, engine extraction/matcher/rescue, native-quality, offline-tool,
-> and Python synthetic policy suites pass; unit suites also have recorded
-> ASan/UBSan passes. Synthetic tests are not hardware/FAR proof. Legacy/v3 retains
-> 335/150/650 without recalibration; v5 keeps 5/660. Image-resampling rescue uses
-> only live verify-time probe images, and native quality offers shadow/native
-> routing; both default off, require explicit experimental settings, and leave
-> v5 templates unchanged. The driver
-> ships from [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575)
-> (`libfprint/` subtree); a single SF314-43 report is not a general fix result.
+> **SECURITY / 安全: historical false acceptance reported.** A historical local
+> build (`0.2.2-1.1`) reported `fprintd verify-match` with a different/un-enrolled
+> finger; the exact root cause is unproven. Do not rely on unvalidated builds as
+> your sole authentication method — retain a password. This document records the
+> four-source wire-protocol baseline and dated USB observations; host-side
+> templates, match gates, experiments, and development-branch adaptation status
+> live in [the root README](../README.en.md) and
+> [optimization-plan.md](optimization-plan.md), and historical local checks live
+> in [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
+> The driver ships from
+> [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575)
+> (`libfprint/` subtree); local hardware checks ran on a DMI-verified Acer Swift
+> SFX14-41G (EH575), not SF314-43/-59 or general cross-machine acceptance.
 > [中文版](protocol.md)
 
 Four-source cross-validation: the topni1 fork (hardware-verified), the
@@ -236,83 +221,26 @@ checks are not bypassed after reinitialization.
     guards; `shadow` observes only and both experiments default off.
   - python: np.std > 31.0
 
-### 0.2.5 background/enrollment and local template boundary (synthetic coverage, post-install hardware acceptance incomplete; not USB wire format)
+### Host-side background and local template boundary (not USB wire format)
 
-- Images use `CLAMP(128+val-bg,0,255)`, retaining raw values without a background
-  and copying row-end pixels for padding. Warmup requires **three consecutive
-  full, nonuniform idle frames with `std<10`** and reuses the existing PHANTOM
-  four-second deadline; failure returns a clean remove-finger/retry error.
-  Stuck presence beyond four seconds must not refresh from structured frames:
-  keep waiting for genuine lift/an idle baseline.
-- A synthetic-feature reproducer in the actual legacy/v3 C matcher scores **390 > 335**
-  by reusing one gallery feature for many probe points, even with second chance
-  off. This is not complete NBIS+USB false-accept proof or the full cause of
-  the live report. Hardening requires reciprocal **unique** nearest neighbors
-  before clustering, rejecting ties in both directions, with **11..120** features
-  in each set. For rejected low-feature/duplicate enrollment candidates, the first
-  three consecutive rejections request a retry; the fourth fails enrollment,
-  never forces acceptance. Stage-2 polling failures do not consume this budget.
-- Legacy/v3 retains best **335** / agreement **150** / same-spot reject **650**, without
-  lowering or recalibrating them for the new pipeline/matcher. Feedback and
-  second chance default **OFF**, enabled only by exact
-  `EGIS0575_VERIFY_FEEDBACK=1` / `EGIS0575_SECOND_CHANCE=1`. Teaching requires
-  the same probe to pass strictly against original `n_enrolled` frames with its
-  own best **≥365 (335+30)**, not another probe's action success or taught-frame
-  self-authorization. Original enrolled frames remain anchors.
-- **v3 is a local host template version, not a sensor wire format**: keep tuple
-  `(yaa(qqyay)ay)` with version **3** explicitly tagging the signed-centered
-  pipeline and new matcher policy, fixed default geometry, and embedded
-  calibration fallback. Loading rejects per-frame counts <11 or >120,
-  order-independent duplicate frames, duplicate coordinates, invalid
-  orientations, and out-of-image coordinates. Nondefault
-  `EGIS0575_ACTIVE_WIDTH` is capture-only; enroll/verify return `NOT_SUPPORTED`.
-  Old v1/v2 lack a preprocessing tag and are incompatible: `DATA_INVALID`, never
-  auto-delete/migrate or read users' raw data. Only after the user decides may
-  they manually replace an unreadable old enrollment. The current limited
-  `0.2.4-2` experience and earlier
-  [local v5 checks](windows-engine-pipeline.md#8-local-hardware-checks) do not
-  validate legacy/v3 security. `0.2.5-1` is not system-installed; upgrading requires
-  no re-enrollment of readable templates, and re-enrollment alone proves no safety.
-- **v5 is the default for new enrollment, still using a separate local host engine
-  template**: in 0.2.5, unset or empty `EGIS0575_ENGINE` selects v5;
-  only exact `=0` selects legacy/v3, exact `=1` explicitly selects v5, and other
-  nonempty values warn and use v5. New templates use version 6 `(yyaay)`; the second
-  byte records `raw`/`centered` input policy. Historical version 5 `(yaay)` templates
-  are read as raw, and legacy/v3 still verifies by its own type. **Downgrading to
-  `0.2.3` may make new v6 templates unreadable.** Upgrading requires no migration,
-  deletion or re-enrollment of readable templates. New v5 enrollment defaults to
-  centered input and 10 samples;
-  `EGIS0575_ENGINE_INPUT=raw|centered` and `EGIS0575_ENGINE_SAMPLES=8..20` provide
-  controlled overrides. Once the target is reached, the driver runs the pinned-DLL-tested
-  directed pool, priority/merge, and finalize path and stores the resulting feature
-  groups. A candidate that passes engine extraction and serialization but is highly
-  similar remains pooled and advances progress. Verification always dispatches by
-  stored template type, not this variable. Existing templates are never automatically
-  converted, migrated, or deleted; there is no automatic fallback between v5 and
-  legacy/v3. Any valid probe/gallery pair meeting `votes >= 5 && score >= 660`
-  succeeds immediately; otherwise at most 6 probes are collected. An opened press
-  turn finalizes on lift or when a frame callback detects the 1400 ms turn timeout:
-  a valid probe without a passing pair (including zero/low votes) means `NO_MATCH`;
-  no valid probe means `RETRY`. Untouched idle verify keeps waiting. The 1400 ms turn
-  limit is not a whole-action deadline. Rescue explicitly retains only live probe image
-  context, never serializes it, and remains compatible with existing v5 payloads. The
-  complete WinBio `REDUNDANT_*`, total-attempt, and AE/feedback persistence behavior
-  is still not fully ported. The v5 `attempts`/`pooled` fields are Linux diagnostics,
-  not claimed equivalents of `MAX_ENROLL_TRY`/`CurrentEnrollNum`.
-- Valid stored v5/v6 gallery groups parse with at least **5** feature records;
-  live engine candidate/probe quality still requires **11**, and the same-pair
-  **660/5** gate is unchanged. Size, channel, length, coordinate and orientation
-  checks remain. V6 merged groups still contain feature records, not live images.
-- 0.2.5 computes each probe/gallery pair once and reuses results for early exit,
-  final verdict and logs. First-touch readiness reports `finger-needed` only after
-  background warmup, then `finger-present` on contact. Retry, lift finalization,
-  cancel/close shutdown and interface release have synthetic lifecycle coverage,
-  not acceptance of every hardware transfer-failure case.
-- Two included Linux experiments default off: `EGIS0575_ENROLL_SELECT=1` affects
-  future v5 enrollment only, leaving existing templates unchanged;
-  `EGIS0575_ADAPTIVE_SETTLE=1` applies only to v5 verify, with any nonempty fixed
-  `EGIS0575_FINGER_SETTLE_MS` taking precedence. Rescue, native/shadow, AGC,
-  feedback and second chance remain off by default; this is not complete Windows parity.
+- **Background and warm-up**: images use `CLAMP(128+val-bg,0,255)`, retaining
+  raw values without a background and copying row-end pixels for padding.
+  Warmup requires three consecutive full, nonuniform idle frames with `std<10`
+  (4 s deadline); stuck presence beyond 4 s must not absorb structured frames.
+  Nondefault `EGIS0575_ACTIVE_WIDTH` is capture-only (`NOT_SUPPORTED` for
+  enroll/verify).
+- **Host templates and match gates (orthogonal to USB wire protocol)**: new
+  enrollment defaults to the model-5 engine using version-6 `(yyaay)` templates
+  (tagging `raw`/`centered` input; downgrading to `0.2.3` may make v6 unreadable),
+  while historical v5 `(yaay)` and legacy/v3 `(yaa(qqyay)ay)` (with embedded
+  VDM-only calibration fallback) remain readable and old v1/v2 return
+  `DATA_INVALID`. Existing readable templates are never auto-migrated or deleted.
+  Verification dispatches by stored template type: v5 keeps `votes >= 5 && score >= 660`
+  and live feature minimum 11 (stored merged gallery group minimum 5); legacy/v3
+  keeps reciprocal-unique matching and `335/150/650`. All experiments (rescue,
+  shadow/native, AGC, feedback, second chance, enroll-select, adaptive-settle)
+  default off. Full rules and diagnostics live in
+  [the root README](../README.en.md) and [windows-enrollment.en.md](windows-enrollment.en.md) §6.
 
 ## 7. Windows online behavior, observed (2026-09-13, vmware-0.pcap, 57 s session)
 
@@ -405,19 +333,12 @@ manual `scripts/reset-sensor.sh`.
 
 With the sensor healthy, the full fprintd chain once recorded
 `probes=1 best_score=1086/300 => MATCH` (pre-fix engine + old threshold 300;
-this repair retains 335 without new-policy recalibration, see
-windows-engine-tables §7), coverage 51%, early exit ~2 s. It shows the old
-early-exit/multi-probe/dual-frame paths ran, not validation of the new
-preprocessing/matcher or FAR. Historical local `0.2.2-1.1` received a live
-cross-finger `verify-match` report and must be treated as unsafe; its exact
-root cause is unproven. Earlier independent checks recorded host `0.2.2-10`,
-with `0.2.3` not system-installed and the system library/PAM untouched; these
-are historical snapshots. Independent v5 build-check outcomes apply only to
-those builds. The user now has `0.2.4-2` installed and reports a good experience,
-but logs lack per-attempt identity labels. This release's 0.2.5-1 has no independent
-hardware/security acceptance after system installation. See
-[limited local hardware results](windows-engine-pipeline.md#8-local-hardware-checks),
-not FAR/FRR, Windows parity, SF314-43/-59 acceptance, or legacy/v3 validation.
+legacy/v3 now retains 335, see [windows-engine-tables.en.md](windows-engine-tables.en.md) §7),
+coverage 51%, early exit ~2 s. It shows the old early-exit/multi-probe/dual-frame
+paths ran, not validation of the new preprocessing/matcher or FAR. The historical
+`0.2.2-1.1` false-accept report, subsequent local `build-check` observations, and
+remaining security/FAR acceptance gaps are consolidated in
+[local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
 
 ## 10. Not yet reverse-engineered
 
@@ -435,9 +356,11 @@ Current open items:
 - The register address map (0x2d/0x35/0x40/0x50/0x67/0x0a/0x0b/0x0c …)
   remains a black box: behavior known, hardware meaning unknown; would
   need the unpublished CET300 datasheet
-- The internal layout of the 5356-byte calibration block (Zone1/Zone2
-  bad-pixel tables + VDM mean parameters, inferred from DLL strings) —
-  treating it as an opaque blob is sufficient for us
+- Internal per-pixel semantics of the 5356-byte VDM calibration blob remain
+  opaque; however, 3.7.2.1 UMDF static analysis confirmed that host-side
+  `vdm_bk` (5356 B) and `bad_pixel` (5356 B) are separate cache entries, and
+  `fill_mean` (`calib[0x14FA]`) comes from `resp[9]` of the `62 67 03` reply
+  (see [windows-engine-pipeline.md §10–§11](windows-engine-pipeline.md#10-3721-umdf-校准与离线前处理未发布))
 
 (The interrupt-endpoint 0x83/0x84 question was answered by §7: Windows
 does not use them; the DLL contains EGIS_WAIT_INTERRUPT /
@@ -446,7 +369,7 @@ capabilities of non-USB variants or left unenabled.)
 
 ## Reference implementation index
 
-| Implementation | Path | Notes |
+| Implementation | Local reference path (not distributed here; clone separately) | Notes |
 |---|---|---|
 | topni1 (EH575) | `refs/topni1-libfprint/libfprint/drivers/egis0575.{c,h}` | Complete calibration flow, swipe model |
 | championswimmer (EH577, authoritative b19955e) | `refs/libfprint-eh577/refs/libfprint/libfprint/drivers/egis0577.{c,h}` | Press-architecture base, 70×52 |

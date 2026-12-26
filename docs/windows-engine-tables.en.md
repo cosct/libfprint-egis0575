@@ -2,10 +2,10 @@
 
 > **Status: coefficient extraction complete; the historical offline scheme is
 > separate from the DLL-structure port.** All coefficient tables were extracted.
-> The old Python/`egis0575-matcher.c` coefficient-based scheme remains available
+> The old Python/`drivers/egis0575/egis0575-matcher.c` coefficient-based scheme remains available
 > as legacy/v3, not a DLL algorithm port. The actual Windows extraction pipeline
 > is now ported function by function in
-> `egis0575-engine.c` and checked on synthetic and authorized real-frame samples.
+> `drivers/egis0575/egis0575-engine.c` and checked on synthetic and authorized real-frame samples.
 > The v5 feature-record matcher is integrated. Image-resampling rescue has
 > synthetic DLL differential coverage and is explicitly opt-in during verify;
 > it uses the live probe image without changing v5 payloads. Real-device FAR/FRR
@@ -13,6 +13,13 @@
 > nor the current port is a complete Windows-parity claim. Algorithm/calibration
 > descriptions and “current” wording in §§4–9 retain the old coefficient scheme's
 > historical context; they do not describe v5.
+>
+> **2026-12-05 erratum**: the "winning scheme" in §§4–5 was discovered empirically
+> on an offline dataset and is not a port of the DLL engine architecture. The real
+> DLL pipeline (binarization, local normalization, ridge smoothing, derivative
+> planes, candidate detection, orientation histogram, and multi-resolution rotated
+> grid comparison descriptors) was rebuilt function-by-function and verified
+> byte-for-byte; see [windows-engine-pipeline.md](windows-engine-pipeline.md).
 > [中文版](windows-engine-tables.md)
 
 ## 1. Source and method
@@ -124,7 +131,8 @@ agreement, naturally filtered by the dual condition.
   hysteresis, not a leniency drift, with a second match-context metric gate
   (85); state persisted in the 'AE' blob (key DAT_180038248). Not portable
   at our current score calibration (genuine margin is 14 points; argument
-  in the new doc §3.3); the in-memory template feedback is implemented. See
+  in the new doc §3.3); the in-memory template feedback is implemented for
+  legacy/v3 only (default OFF). See
   [windows-agc-threshold.en.md](windows-agc-threshold.en.md)
 
 ## 8. Old coefficient-scheme fidelity gaps (historical list, not applicable to v5)
@@ -135,7 +143,8 @@ agreement, naturally filtered by the dual condition.
    a simplified version is implemented
 3. Per-position ridge-period kernel selection (currently global
    11-orientation max)
-4. Full disassembly of 0x15515 = the final answer on bit packing
+4. Full disassembly of 0x15515 = the final answer on bit packing (subsequently
+   solved in full; see [windows-engine-pipeline.md](windows-engine-pipeline.md) §3)
 
 ## 9. Historical coefficient-based blueprint (not the current function-level DLL pipeline)
 
@@ -145,4 +154,5 @@ orientation → 11×11 binary orientation histogram → Hamming NN +
 median-translation / angle-consistency geometric voting → score =
 Σ(128−hamming) (original threshold 660, adaptive). Constraints: ≥11
 features per image, ≥5 consistent pairs, Hamming ≤115/512, geometry
-8 px/7° (12° in the C port). Legacy parameters in `egis0575-matcher.h`.
+8 px/7° (12° in the C port). Legacy parameters live in
+`libfprint/libfprint/drivers/egis0575/egis0575-matcher.h`.

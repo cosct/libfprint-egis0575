@@ -1,37 +1,24 @@
 # Four Implementations Compared & EH575 Driver Architecture Decisions
 
 > **SECURITY / 安全: the historical false-accept report supersedes old conclusions.**
-> A user reported `fprintd verify-match` with a different/un-enrolled finger on
-> local `0.2.2-1.1`. The exact cause is unproven; treat that build as unsafe and
-> do not rely on it for authentication. This supersedes “research concluded”,
-> KDE-grade, or “security verified” global claims. **The user currently has
-> `0.2.4-2` installed and reports a good experience.** Success/no-match logs lack
-> per-attempt identity labels: this is a limited local experience check, not
-> FAR/FRR or security acceptance. **This release targets `0.2.5-1` (tag
-> `egis0575-v0.2.5`); independent hardware/security acceptance after system
-> installation of this version is not available.** Earlier independent v5 `build-check` checks
-> recorded host `0.2.2-10`, with `0.2.3` not system-installed and the system
-> library/PAM untouched. Those are historical snapshots, not the current state
-> or the version of the false-accept report; see
+> A historical local build (`0.2.2-1.1`) reported `fprintd verify-match` with a
+> different/un-enrolled finger; the exact root cause is unproven. Do not rely on
+> unvalidated builds as your sole authentication method — keep a password
+> available. This supersedes older “research concluded”, KDE-grade, or “security
+> verified” claims. The published release is `0.2.5-1` (with unreleased Windows
+> 3.7.2.1 offline preprocessing groundwork on the development branch); independent
+> post-install hardware and FAR/FRR security acceptance remain incomplete.
+> Historical local check records live in
 > [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
-> Acceptance remains incomplete. Historical statistics do not apply to the new
-> preprocessing/matcher, and re-enrollment is not proof of safety.
 >
-> **Current boundary**: the matcher, enrollment/background gates, legacy/v3 policy,
-> and v5 engine payload are implemented. Driver, legacy-matcher, engine extraction/
-> matcher/rescue, native-quality, offline-evaluator, and Python synthetic policy
-> suites pass; unit suites also have recorded ASan/UBSan passes. Synthetic
-> regressions and limited local v5 checks are not Windows parity, SF314-43/-59
-> acceptance, or legacy/v3 validation. Legacy/v3 retains 335/150/650 without
-> recalibration; v5 keeps 5/660. Image-resampling rescue uses only live verify-time
-> probe images without changing templates. Rescue, shadow/native, AGC, feedback
-> and second chance default off. The two included Linux experiments (selection
-> for new enrollment only and adaptive settling for v5 verify only) also default
-> off; any nonempty fixed settle setting takes precedence. Default NBIS and
-> 250 ms settling remain unchanged.
-> This preserves the historical decision chain of
+> **Current boundary**: new enrollment defaults to the model-5 engine (v6
+> templates, `centered` input, `660/5` match gate), while legacy/v3 (`335/150/650`)
+> remains readable. Offline preprocessing modules and all experiments (rescue,
+> shadow/native, AGC, feedback, second chance, enroll-select, adaptive-settle)
+> default off; default NBIS Stage-2 and 250 ms settling remain unchanged. This
+> document preserves the architectural decision history of
 > [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575)
-> (`libfprint/` subtree), not acceptance of the new repair.
+> (`libfprint/` subtree), not security or full Windows-parity acceptance.
 > [中文版](comparison.md)
 
 ## 1. Architecture overview
@@ -147,7 +134,7 @@ engine matcher (§6).
 | Decision | Outcome | Basis |
 |---|---|---|
 | Base architecture | championswimmer press | the only capture route proven on a real small-image sensor |
-| Init | **topni1 calibration flow (required)** | hardware-verified: no calibration → all-zero frames (protocol.md §4B) |
+| Init | **topni1 calibration flow (required)** | hardware-verified: no calibration → all-zero frames ([protocol.en.md](protocol.en.md) §4B) |
 | Active width | **full 103, no dead zone** | settled by 600-frame column-activity analysis; EH577's 33 dead columns don't exist on EH575 |
 | swipe/press | press | §2 |
 | Claim budget/recycle | ported, budget relaxed to 200 | deadlock prevention; pushing harder hangs the firmware (§7) |
@@ -184,6 +171,19 @@ Note: the EH577 author's NCC matcher very likely has the same FAR problem
 
 ## 6. The Windows-engine port: the endgame
 
+> **2026-12-05 erratum: `egis0575-matcher.c` described in this section is NOT a
+> port of the DLL engine algorithm.** It rebuilt an offline-tuned scheme
+> (11-orientation filter bank + 512-bit orientation-histogram descriptor +
+> translation cluster + angle mode) borrowing only the DLL coefficient tables.
+> The real DLL pipeline is binarization → local normalization → ridge smoothing
+> → derivative planes → candidate detection → orientation histogram →
+> multi-resolution **rotated-grid cell-mean comparison** descriptors; see
+> [windows-engine-pipeline.md](windows-engine-pipeline.md). Hardware evidence:
+> after hardening, 143 of 144 genuine (probe, gallery) pairs scored zero with
+> impostor and genuine statistics overlapping, while the original DLL worked on
+> the same machine. The real pipeline was subsequently ported function-by-function
+> and verified byte-for-byte against the DLL (same document).
+
 **“The endgame” is a historical title, not a security conclusion.** The historical
 local `0.2.2-1.1` cross-finger `verify-match` report has no proven full root
 cause. A **synthetic-feature** reproducer in the actual C matcher shows many
@@ -195,8 +195,8 @@ chance alone follows.
 Historical timeline: architecture recovered from decompilation (2026-09-13, from the
 Animeshz Ghidra archive) → coefficient tables extracted from
 EgisTouchFPEngine0575.dll (signature scanning, see
-windows-engine-tables.md) → Python replica iterated to perfect offline
-separation → ported to C in the driver (`egis0575-matcher.c`, pure C, no
+[windows-engine-tables.en.md](windows-engine-tables.en.md)) → Python replica iterated to perfect offline
+separation → ported to C in the driver (`libfprint/libfprint/drivers/egis0575/egis0575-matcher.c`, pure C, no
 GLib, independently testable).
 
 ### Legacy/v3 coefficient-based pipeline and local hardening (not the v5 DLL pipeline)
@@ -355,12 +355,12 @@ limited 0.2.4-2 experience do not establish 0.2.5 hardware acceptance.
 
 ## 9. Open items
 
-1. `0.2.4-2` is now system-installed and the user reports a good experience, but
-   success/no-match logs lack per-attempt identity labels and are not FAR/FRR or
-   security acceptance. `0.2.5-1` lacks independent hardware/security acceptance
-   after system installation; earlier v5 build-check results do not replace new-version or legacy/v3
-   acceptance. Upgrading requires no re-enrollment of readable templates; wider
-   checks require separate user authorization. No full root-cause or safety claim
+1. Neither `0.2.5-1` nor the current development branch has independent
+   post-install hardware and identity-labeled FAR/FRR security acceptance
+   (historical local check records live in
+   [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)).
+   Upgrading requires no re-enrollment of readable templates; wider checks
+   require separate user authorization. No full root-cause or safety claim
    follows. Identify (1:N) safety and gallery-size limits remain untested.
 2. **Historical calibration to replace**: preserve the old 47-point margin
    (288 vs 335) and ambiguous runs verify-run-154913-1(299), 194308-4(307),

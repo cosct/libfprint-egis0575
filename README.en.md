@@ -2,21 +2,17 @@
 
 > [中文版](README.md)
 >
-> **SECURITY / 安全: historical false acceptance reported.** A user reported
-> `fprintd verify-match` with a different/un-enrolled finger on local `0.2.2-1.1`.
-> The exact cause is unproven; treat that build as unsafe. Retain a password or
-> another authentication method. This supersedes earlier desktop/KDE-grade or
-> “security verified” claims. **The user currently has `0.2.4-2` installed and
-> reports a good experience.** Success/no-match logs lack per-attempt identity
-> labels: this is a limited local experience check, not FAR/FRR or security acceptance.
-> **This release targets `0.2.5-1` (tag `egis0575-v0.2.5`); independent hardware/
-> security acceptance after system installation of this version is not available.**
-> Earlier independent `build-check` checks recorded host `0.2.2-10`, with `0.2.3`
-> not system-installed and the system library/PAM untouched. Those are historical
-> snapshots, not the current state; see
+> **SECURITY / 安全: historical false acceptance reported.** A historical local
+> build (`0.2.2-1.1`) reported `fprintd verify-match` with a different/un-enrolled
+> finger; the exact cause is unproven. Do not rely on unvalidated builds as your
+> sole authentication method — retain a password or another authentication method.
+> This supersedes earlier desktop/KDE-grade or “security verified” claims. The
+> published release is **`0.2.5-1` (tag `egis0575-v0.2.5`)**, without independent
+> post-install hardware or identity-labeled FAR/FRR security acceptance; historical
+> local check records live in
 > [local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks).
-> Acceptance remains incomplete. Re-enrollment is not proof of safety, and historical
-> statistics do not apply to the new preprocessing/matcher.
+> Re-enrollment is not proof of safety, and historical statistics do not apply to
+> the new preprocessing/matcher.
 
 This project develops a Linux driver for the EgisTec EH575 fingerprint sensor
 (found in the Acer SFX14-41G and similar machines). The source ships in this
@@ -28,10 +24,8 @@ claim that secure desktop unlock has already been achieved.
 
 ## 0.2.5 update summary
 
-This release uses version **`0.2.5-1`**, tagged **`egis0575-v0.2.5`**. Hardware
-experience feedback comes from local `0.2.4-2`; independent hardware/security
-acceptance after system installation of 0.2.5-1 is not available. These are
-implementation changes, not new-version acceptance based on that limited feedback.
+The published release is **`0.2.5-1`** (tag **`egis0575-v0.2.5`**); below are the
+implementation changes, without independent post-install hardware/security acceptance:
 
 - **Model-5 input and templates**: new enrollment defaults to 103×52 warm-background
   signed-centered input. Version-6 `(yyaay)` templates store the `raw`/`centered`
@@ -64,50 +58,60 @@ implementation changes, not new-version acceptance based on that limited feedbac
 
 ## Local adaptation development (unreleased)
 
-The development branch adds groundwork for Windows 3.7.2.1 adaptation. **These
-changes are not in the published 0.2.5 packages** and have not been system-installed
-or validated against real USB hardware:
+The development branch adds Windows 3.7.2.1 adaptation groundwork and code
+refactoring. **These changes are not in the published 0.2.5 packages** and have
+not been system-installed or validated against real USB hardware:
 
-- Validate confirmed ACK lengths, `SIGE` and the success byte before advancing
-  calibration. Raw 64/72 data and unconfirmed 97/71 fields do not use that generic
-  success rule; shutdown remains best-effort.
-- Track VDM-only provenance, data generations and successful upload generations,
-  retaining existing fallbacks. Runtime calibration gains no full Windows scalar
-  state, bad-pixel cache, disk cache or additional hardware sampling.
-- Compare the existing 308×154 and direct-input 180×91 geometries offline, reject
-  mixed sizes, and provide independent inversion/vertical-flip stages. The full
-  Windows preprocessing chain and a new runtime template profile are not connected.
-- A separate offline preprocessing module implements the three-frame bad-pixel
-  mask's basic gate, statistics and byte-minimum subtraction with explicit
-  mask/VDM inputs, and integer offset, Otsu, gain and inversion stages. All-bad
-  input returns an error instead of reproducing the vendor's division by zero;
-  passing the basic mask gate does not prove hardware calibration success. An
-  offline corner-normalization module uses the separate 160×80 coherence chain,
-  not the six-class quality model. The default driver calls neither module;
-  unresolved vendor repair padding is not replaced with an approximate repair.
-- A new offline repair module preserves direction, interpolation and immediate
-  per-pixel updates, requiring complete mask storage and explicit padding. Its
-  calibration-mask host wrapper leaves the original mask read-only and does not
-  impersonate the uninitialized B848 entry. All 79 mathematical tests and the
-  ordinary/sanitizer regressions passed, with 592 exact new DLL/C comparisons.
-  Combined with earlier stages, 789 DLL fixtures and 769 C targets passed. Dense
-  extremes and the full B848 wrapper remain outside coverage; neither default
-  enrollment nor verification calls this module.
-- Separate offline profile, AD80 quality and multi-frame selection modules
-  distinguish selected raw frames from boot processing with explicit
-  mask/fill_mean, padding and background control, and port the 144×80 AD80
-  quality model (18/18 exact DLL/C comparisons), a self-contained measured
-  profile entry, the 154E8 ridge/percentage detector (36/36 exact DLL/C
-  comparisons) and the A55C/A30C offline multi-frame selector. Boot preserves
-  the low-quality branch that skips enhancement but still flips; argument and
-  resource failures do not commit the working copy. All 69 profile, 13 AD80
-  and 6 select cases, 24 hybrid comparisons and both 13/13 ordinary/sanitizer
-  suites passed. None are wired into default runtime paths or template versions,
-  and hybrid agreement is not a full DLL-wrapper comparison.
-
-Ordinary, ASan/UBSan and explicit leak-detection regressions passed. Existing
-templates, default input, live feature minimum and the 660/5 match gate remain
-unchanged. See the [adaptation boundary](docs/optimization-plan.md#本地适配基础未发布).
+- **Driver layout & refactoring**: all EH575 sources live under
+  `libfprint/libfprint/drivers/egis0575/`; USB packet tables moved to
+  `egis0575-packets.h`; template packing/validation, NBIS Stage-2, and 0600
+  biometric debug dumps split into `egis0575-{template,stage2,debug}.{c,h}`;
+  shared offline preprocessing helpers consolidated into header-only
+  `egis0575-preprocess-internal.h`. `libfprint-2.so` exports zero `egis` symbols.
+- **ACK, `fill_mean`, and VDM calibration metadata**: validate confirmed ACK
+  lengths, `SIGE`, and the success byte before advancing calibration (raw 64/72
+  data and unconfirmed 97/71 fields are excluded; shutdown remains best-effort);
+  track VDM-only provenance and data/upload generations separately, and capture
+  `resp[9]` from the already-sent `CAL_PHASE_3[0]` (`62 67 03`) reply as
+  `calib[0x14FA]` (`fill_mean`) with zero extra USB traffic. No runtime
+  three-frame bad-pixel sampling, remaining 12 scalars, or disk cache are added.
+- **Idle background**: warm-up still requires three consecutive qualifying frames.
+  The driver averages the first four accepted idle frames per pixel, then tracks
+  drift with a 1/4-weight exponential moving average. This changes `centered`
+  pixel values. The effect on recognition still needs hardware testing.
+- **New enrollments**: [PR #7](https://github.com/cosct/libfprint-egis0575/pull/7)
+  filters out-of-bounds coordinates and invalid angles before storage and drops
+  groups with fewer than five valid features. Existing templates stay untouched.
+- **Offline replay**: `make -C tools check` uses synthetic data only. The
+  `egis0575-replay` tool omits NBIS Stage-2 and requires `--bg-avg` for background
+  averaging. Use its results for offline comparisons only. Keep frames,
+  templates and session records private.
+- **Offline 180×91 geometry & mixed-size guard**: offline engine APIs support
+  both 308×154 and direct 180×91 extraction, reject mixed sizes across extract,
+  match, and finalize, and provide standalone inversion/vertical-flip stages
+  without changing existing 308×154 runtime templates.
+- **Standalone offline preprocessing modules (none called by the default driver)**:
+  - `egis0575-preprocess.c`: three-frame bad-pixel mask basic gate, `85D0` 6-byte
+    `0x26` detect-grid bad-pixel avoidance (`egis0575_p_adjust_detect_grid`),
+    explicit mask/`fill_mean` statistics and byte-minimum subtraction, integer
+    offset/Otsu/gain/contrast, and inversion.
+  - `egis0575-preprocess-corners.c`: standalone 160×80 coherence corner normalization.
+  - `egis0575-preprocess-repair.c`: direction, interpolation, and immediate per-pixel
+    updates (5357 B full mask and read-only 5356 B calibrated host wrapper with
+    explicit padding, not the uninitialized B848 entry).
+  - `egis0575-preprocess-quality.c`: 144×80 `AD80` quality model (18/18 exact DLL/C
+    agreement) and `78B4` VDM finger-presence gate (`quality > 185`).
+  - `egis0575-preprocess-select.c`: `154E8` ridge/percentage detector (36/36 exact
+    DLL/C agreement) and `A55C`/`A30C` offline multi-frame selection state machine.
+  - `egis0575-preprocess-profile.c`: `CAPTURE_SELECTED` vs `BOOT` single-frame
+    transforms (both external-quality and self-contained measured AD80 entries).
+- **Offline verification summary**: ordinary and ASan/UBSan `unit-tests` both pass
+  **13/13** (including all 10 EH575 suites with explicit leak detection). Real
+  3.7.2.1 UMDF DLL machine-code differential checks pass **789 base/corner/repair
+  DLL fixtures (769 C targets)**, **18/18 AD80**, **36/36 154E8**, and **24/24
+  hybrid profiles** (plus 3/3 self-contained measured controls). Existing
+  templates, default input, live feature minimum 11, and the `660/5` match gate
+  remain unchanged. See the [adaptation boundary](docs/optimization-plan.md#本地适配基础开发分支未发布).
 
 ## Install
 
@@ -172,8 +176,8 @@ preservation of fprintd/PAM packages and versions, unchanged PAM configuration
 hashes, `ldd -r`, basic `RTLD_NOW` loading and `LD_BIND_NOW=1 fprintd --help`.
 Failures retain diagnostic output; the checks do not start verification or capture.
 The native-package check above passed installation, fprintd/PAM retention and runtime
-linkage. In that run, native unit tests passed 6 groups and skipped `fpi-assembling`
-because its optional Cairo development dependency was absent; all four EH575 groups ran.
+linkage. In that 0.2.5 release CI run, native unit tests passed 6 groups and skipped `fpi-assembling`
+because its optional Cairo development dependency was absent; all four EH575 groups at that release ran.
 These results do not establish full ABI, physical USB or security acceptance.
 [Issue #4](https://github.com/cosct/libfprint-egis0575/issues/4) reported capture
 working after mixing in the old library, followed by the USB sensor disappearing.
@@ -209,25 +213,15 @@ or another authentication method available.
   embedded calibration recovery, and USB autosuspend protection. The old
   cross-close calibration fast path is now recovery fallback only; see
   Troubleshooting for power management.
-- **Current local experience (0.2.4-2)**: the user has this version system-installed
-  and reports a good experience. Success/no-match logs lack per-attempt identity
-  labels; this is a limited experience check, not FAR/FRR or security acceptance.
-- **0.2.5-1 implementation**: see the [update summary](#025-update-summary).
-  Synthetic regression coverage and pass records exist, but independent hardware/
-  security acceptance after system installation of this version is unavailable.
-  The 0.2.4-2 experience cannot establish acceptance of the new build. Rescue,
-  shadow/native, selection and adaptive settling default off.
-- **Earlier 0.2.3 / build-check (historical record)**: reciprocal-unique matching,
-  feature-count gates, default-off feedback/second chance, bounded enrollment
-  retries, background guards, the v3 boundary and Windows extraction/v5 payloads
-  had implementation and synthetic regression records. Independent checks used a
-  new v5 template with `EGIS0575_ENGINE=1` on a DMI-checked Acer Swift SFX14-41G/EH575.
-  The baseline kept NBIS and rescue/native/AGC/feedback/second chance off; separate
-  shadow and rescue-ON checks did not complete acceptance. The host then used
-  `0.2.2-10`, with `0.2.3` not system-installed and its system library/PAM untouched.
-  See [local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)
-  for the historical outcomes and control limits, separate from current feedback.
-  These are not FAR/FRR, Windows parity, SF314-43/-59 or legacy/v3 acceptance.
+- **0.2.5-1 and historical local checks**: implementation changes for 0.2.5-1
+  are summarized above with full synthetic regression coverage, but independent
+  post-install hardware and identity-labeled FAR/FRR acceptance remain incomplete.
+  Earlier limited local checks (including historical `build-check`, shadow, and
+  rescue-ON observations and their bounds) live in
+  [local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks);
+  they do not extrapolate to legacy/v3, other machines, or complete Windows parity.
+  Rescue, shadow/native, AGC, feedback, second chance, selection, and adaptive
+  settling all default off.
 
 ### Existing hardening and 0.2.5 implementation boundary (no independent post-install hardware acceptance)
 
@@ -290,14 +284,15 @@ or another authentication method available.
   The complete WinBio `REDUNDANT_*`, total-attempt, and AE/feedback persistence
   behavior is still not fully ported. The v5 `attempts`/`pooled` log fields are Linux
   diagnostics, not a claimed Windows `MAX_ENROLL_TRY`/`CurrentEnrollNum` mapping.
-- **Synthetic regression results**: driver `egis0575`, legacy matcher
-  `egis0575-matcher`, engine extraction/matcher/rescue `egis0575-engine`, native
-  quality `egis0575-quality`, offline evaluator `--self-test`, and Python
-  `egis_matcher.py --self-test` policy suites pass; unit suites also have recorded
-  ASan/UBSan passes. These use synthetic features and frames only, not hardware
-  presses, user templates, or a FAR proof. Historical real-frame offline pairs
-  are not current hardware acceptance or security calibration. The 250 ms settle
-  window and default-off AGC stay unchanged.
+- **Synthetic regression results**: the current branch runs 10 EH575 unit suites
+  (`egis0575`, `egis0575-matcher`, `egis0575-engine`, `egis0575-quality`, and 6
+  offline preprocessing suites `egis0575-preprocess*`; published 0.2.5 carries the
+  first 4), plus `make -C tools check` and Python `egis_matcher.py --self-test`,
+  passing both ordinary and ASan/UBSan + explicit leak detection. These use
+  synthetic features and frames only, not hardware presses, user templates, or a
+  FAR proof. Historical real-frame offline pairs are not current hardware
+  acceptance or security calibration. The 250 ms settle window and default-off AGC
+  stay unchanged.
 
 ## Documentation map
 
@@ -350,10 +345,10 @@ Find the section by question (the bilingual master index lives in
 #    packages for glib2/libusb/libgusb/pixman/openssl/libgudev; on Arch
 #    also gobject-introspection, gtk-doc and glib2-devel.)
 git clone https://github.com/cosct/libfprint-egis0575 && cd libfprint-egis0575
-meson setup libfprint/builddir libfprint
-meson compile -C libfprint/builddir
-# Driver unit tests in a normal development environment
-meson test -C libfprint/builddir egis0575 --print-errorlogs
+meson setup build-check libfprint
+meson compile -C build-check
+# Full unit tests in a normal development environment (includes all 10 EH575 suites)
+meson test -C build-check --no-rebuild --suite=unit-tests --print-errorlogs
 
 # 1) One-time: install a temporary udev rule for direct device access
 #    (asks for the sudo password)
@@ -486,15 +481,15 @@ data: **do not upload them**; share only sanitized, non-biometric diagnostics.
 
 ## Troubleshooting
 
-- **Fingerprint sensor vanished from the USB bus (absent from lsusb) /
-  completely unresponsive**: the known failure mode of the fragile
-  suspend/resume path in the firmware (incident on 2026-10-11, see
-  [protocol §8 item 7](docs/protocol.en.md)). Recovery = **full cold
-  start**: shut down → unplug the charger → hold the power button 15–30 s
-  to drain → boot (plain reboots don't help — they never cut USB power).
-  During the enumeration error storm, other USB devices on the same xHCI
-  controller (e.g. a Logitech receiver) may die alongside it; they recover
-  with the same cold start. Recurrence protection is built in from
+- **Fingerprint sensor missing from `lsusb` or completely unresponsive**:
+  save your work, restart, then check `lsusb -d 1c7a:0575`. An SF314-510G
+  user reported that a restart restored the sensor in
+  [Issue #4](https://github.com/cosct/libfprint-egis0575/issues/4#issuecomment-7912823129).
+  If the sensor is still missing, follow your model's instructions for a
+  full power drain. On the machine in [protocol §8 item 7](docs/protocol.en.md),
+  recovery required shutting down, unplugging the charger, holding the power
+  button for 15–30 seconds, then booting. That incident also affected a
+  Logitech receiver on the same xHCI controller. Recurrence protection is built in from
   v0.2.3-3 (this package no longer marks 0575 with ID_AUTOSUSPEND);
   additionally consider a host-side TLP `USB_DENYLIST="1c7a:0575"` (if TLP
   is installed, /etc/tlp.d/*.conf) and an /etc/udev/hwdb.d/ override
@@ -508,8 +503,8 @@ data: **do not upload them**; share only sanitized, non-biometric diagnostics.
 ```
 docs/     Bilingual document index in docs/README.md (organized by topic)
 libfprint/ Driver source (git subtree: full upstream libfprint history +
-          the egis0575 driver, LGPL-2.1+); build dirs builddir/ are
-          not committed
+          drivers/egis0575/ driver and offline preprocessing modules, LGPL-2.1+);
+          build dirs build-*/ and builddir/ are not committed
 scripts/  Test and data-collection tooling (probe / capture / analysis /
           calibration)
 tools/    Evaluation & oracle utilities (egis0575-matcher-test /

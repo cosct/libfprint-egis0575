@@ -2,15 +2,13 @@
 
 > 英文版：[windows-enrollment.en.md](windows-enrollment.en.md)
 >
-> 素材：acerdrv v3.7.1.1（EgisTouchFPEngine0575.dll 静态分析）交叉
-> refs/EgisTec-EH575 的 2021 版 Ghidra 反编译与真机 EngineAdapter/SensorAdapter
+> 素材：acerdrv v3.7.1.1（EgisTouchFPEngine0575.dll 静态分析）交叉外部参考仓库
+> `refs/EgisTec-EH575`（不随本仓库分发）的 2021 版 Ghidra 反编译与真机 EngineAdapter/SensorAdapter
 > trace。所有结论标注证据来源；标注"推断"处为反编译语义解读，未逐指令验证。
 >
-> Linux 对照版本为**本次发布的 `0.2.5-1`（tag `egis0575-v0.2.5`）**；尚无此版
-> 系统安装后的独立硬件/安全验收。当前用户已安装 `0.2.4-2`，反馈体验不错，但成功/未命中日志
-> 没有逐次身份标签，仅属本机有限体验检查，不是 FAR/FRR 或安全验收。
-> 下文 Windows 证据仍限于已记录的 v3.7.1.1/2021 素材，不声称完整 parity，
-> 也不包含新的 Windows 驱动调查。
+> Linux 对照版本为已发布版本 **`0.2.5-1`（tag `egis0575-v0.2.5`）**；尚无系统安装后的
+> 独立硬件/安全 FAR/FRR 验收（历史单机记录见 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)）。
+> 下文 Windows 证据限于已记录的 v3.7.1.1/2021 素材，不声称完整 parity。
 
 ## 1. 架构位置：WBF 引擎适配器
 
@@ -158,7 +156,7 @@ model-5 class 3 替代 Stage-2。`shadow` 只观测，不改变接纳；两者�
 
 独立的 `EGIS0575_ADAPTIVE_SETTLE=1` 实验也默认关闭，**仅用于 v5 verify**，不改变
 录入选帧；固定非空 `EGIS0575_FINGER_SETTLE_MS` 优先。两项实验均不降低实时质量
-或 660/5 验证门，不把 0.2.4-2 的有限体验当作实验收益。
+或 660/5 验证门，尚无真机识别率或耗时收益验收。
 
 - **legacy / v3**：对已录帧使用 `egis0575_m_score`，默认相似门为 650；
   `EGIS0575_ENROLL_SIM_THRESHOLD` 可调，0 仅关闭该分数门。另有与特征排列
@@ -186,7 +184,7 @@ model-5 class 3 替代 Stage-2。`shadow` 只观测，不改变接纳；两者�
 642；650 在这 39 对上误拒 0/39。这只是历史语料上的局部观察，不是真实
 FAR/FRR，不证明当前 matcher 的安全性或覆盖提升，也不是 v5 重叠分的标定。
 
-### 6.2 新增主实现诊断（仅观测）
+### 6.2 主实现录入诊断（仅观测）
 
 启用选帧后，`Enroll selection:` 中的 `selected=i/n` 表示从同一窗口的 n 帧中选中第 i 帧，
 0 表示没有可用帧。`cells`、`clipped`、`features` 分别记录占用格数、饱和像素数和有效特征数。

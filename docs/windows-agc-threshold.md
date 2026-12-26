@@ -11,15 +11,15 @@
 
 ## 1. 方法与材料
 
-- **v3.7.1.1 反编译导出**：Ghidra 12.1.2 headless，`-import` + postScript
-  `scripts/GhidraDumpAll.java`（导出全部函数反编译 + 字符串表）。
+- **v3.7.1.1 反编译导出**：Ghidra 12.1.2 headless，`-import` + 临时导出脚本
+  `GhidraDumpAll.java`（外部脚本，不随仓库分发；导出全部函数反编译 + 字符串表）。
   EgisTouchFP0575.dll 702 函数、Engine 635 函数、Sensor 260 函数。
 - **主 DLL 自动分析欠完整**（老问题：v3.7.1.1 的代码流让线性反汇编失步，
   见 windows-engine-tables §1 的方法论记录）。关键函数用锚字符串的
   rip-relative 引用扫描定位后 capstone 定向反汇编，锚点：
   `et5xx_fetch_dynamic_intensity`（RVA 0x3dbd0）、`fp_tz_secure_set_power_off`
   （0x3d978）、`et5xx_power_on_initialize`（0x3da80）。
-- **交叉参照**：`refs/EgisTec-EH575/findings/EgisTec-EH575/decompiled_source/ghidra/`
+- **交叉参照**：外部参考仓库 `refs/EgisTec-EH575/findings/EgisTec-EH575/decompiled_source/ghidra/`（不随本仓库分发）
   的 2021 版反编译（主 DLL 39034 行）。两版本函数逐指令对照后确认同构。
 - 产物（/tmp，可按上述命令再生）不随仓库分发；本文记录全部 RVA 与常量，
   独立可复核。
@@ -151,13 +151,16 @@ ctx[2] 为匹配上下文的第二指标（推断为 Σ ceil((128−h)/16) 量�
 ### 3.2 'AE' blob 持久化
 
 自适应状态（基础/有效阈值等 short 字段簇，全局单例）序列化进加密注册表
-blob（头部 "AE"/0x4541，密钥 DAT_180038248，真机 trace 实测 169959 字节，
-EngineAdapter.txt 的 `Update(commit, size=169959)`）。无 blob 时回落型号
-默认。本驱动的进程内 feedback cache（comparison §6）是其同型减配。
+blob（头部 `"AE"`/`0x4541`，密钥 `DAT_180038248`）。无 blob 时回落型号默认。
+注意：`EngineAdapter.txt` 真机 trace 中 `Update(commit, size=169959)` 的
+169959 字节是合并特征模板 payload（与 model-5 `170000` 字节模板预算对应），
+**不是** AE 状态 blob 的大小（见 [windows-enrollment.md](windows-enrollment.md) §1/§6）。
+本驱动仅在 legacy/v3 提供默认关闭的进程内 feedback cache（见 comparison §6）；
+当前默认 v5 路径未接入 feedback 或 AE 持久化，保持固定 `660/5` 判决门。
 
-### 3.3 移植评估：当前标定下不可移植（结论：不做）
+### 3.3 移植评估：当前 legacy 标定下不可移植（结论：不做）
 
-忠实转写要求 floor > pivot 才非平凡（Windows 735 > 660）。在我们的
+忠实转写要求 floor > pivot 才非平凡（Windows 735 > 660）。在 legacy/v3 的
 分数标度上：
 
 - **floor = pivot = 335**：走步是空操作——逐 probe 语义下，score > 335
@@ -170,13 +173,12 @@ EngineAdapter.txt 的 `Update(commit, size=169959)`）。无 blob 时回落型�
   vs 阈值 335）的取舍方向相反。
 
 Windows 机制依赖其分数结构的大余量（base 660 与判定门 735 之间有整档
-空间）；我们的真手指余量仅 14 分，结构上不兼容。除非扩数据集把可信真
-手指下界拉开，否则维持固定 335 + agree 双帧判据；FRR 侧的改进走 §4.1
-的低票二次机会路径。
+空间）；legacy/v3 的真手指余量仅 14 分，结构上不兼容，因此 legacy 保持固定
+335 + agree 双帧判据（当前默认 v5 路径亦保持固定 `660/5`，不移植 AE 滞回）。
 
 ## 4. 次要保真项
 
-1. **低票二次机会（2026-10-04 已实施，默认关）**：仅在
+1. **legacy 低票二次机会（2026-10-04 已实施，默认关闭）**：仅 legacy/v3 在显式设置
    `EGIS0575_SECOND_CHANCE=1` 时，对分数过线但票数不足的结果重匹配一次。Windows 用旋转补偿（`FUN_18000efd0`，参
    [0x16]=5）；本驱动对应物 = `probe_matches_gallery` 在 best ≥ 阈值
    而 agree 帧不足时，用加倍几何容差（12px/24°，
@@ -184,33 +186,32 @@ Windows 机制依赖其分数结构的大余量（base 660 与判定门 735 之�
    或安全性。历史旧 matcher 离线回放（tools/egis0575-feedback-eval，36 可评分
    运行）：**救回 1 个真手指运行**（verify-run-194308-5，best=403
    过线但 agree 不足，此前误判 NO-MATCH），**冒充侧零翻转**。
-   `EGIS0575_SECOND_CHANCE=0` 关闭。
 2. **票权重量化**：Windows 平移直方图票权 = `ceil((128−h)/16)`
    （v3.7.1.1 `FUN_180009b20`@7492），本驱动为等权计数 + Σ(128−h) 分离
    计分。影响小，保持现状即可。
 
 ## 5. model-5 引擎参数表全量提取（v3.7.1.1 `FUN_18000e4e0` 默认 + case 5 覆盖）
 
-| 偏移(×4) | 默认 | model 5 | 语义（推断） |
+| 偏移(×4) | 默认 | model 5 | 语义（已核实 / 推断） |
 |---|---|---|---|
-| [0x00] | 16 | 16 | 录入目标帧数上限族（windows-enrollment §2 的型号默认层） |
-| [0x01] | 1000 | 1000 | 质量分尺度 |
-| [0x03] | 3 | 3 | — |
-| [0x04] | 9 | 9 | — |
-| [0x05] | 0x700 | 0x700 | — |
+| [0x00] | 16 | 16 | **脊线平滑核选择**（`16 - 10 = 6` → 9 抽头核，见 windows-engine-pipeline §2） |
+| [0x01] | 1000 | 1000 | 候选点响应门槛（`> 1000`，见 windows-engine-pipeline §3） |
+| [0x03] | 3 | 3 | **描述子通道数**（图像 / 旋转 gx / 旋转 gy） |
+| [0x04] | 9 | 9 | **描述子半径**（tier 网格覆盖 ±9 像素） |
+| [0x05] | 0x700 | 0x700 (1792) | **重采样比例**（×1024，即 1.75×） |
 | [0x0f] | 0x288 (648) | 648 | 次级分数门 |
-| [0x11] | 0x400 (1024) | 1024 | — |
+| [0x11] | 0x400 (1024) | 1024 | 比例基数 / 歧义门分母 |
 | [0x12] | 0x73 (115) | 115 | **Hamming 预算**（= 本驱动 EGIS0575_M_HAMMING_BUDGET ✓） |
 | [0x13]/[0x14] | 7 / 8 | 7 / 8 | 几何容差族（px/角度） |
-| [0x15] | 660 | **0x294 (660)** | 验证基础阈值 |
-| [0x16] | 5 | 5 | 最小一致对（= EGIS0575_M_MIN_MATCHED ✓） |
+| [0x15] | 660 | **0x294 (660)** | **验证基础阈值** |
+| [0x16] | 5 | 5 | **最小一致对**（= EGIS0575_M_MIN_MATCHED ✓） |
 | [0x17] | −1 | −1 | — |
 | [0x18] | 0x18 (24) | 24 | — |
-| [0x1a] | 100 | **0x55 (85)** | 验证票数门 |
-| [0x1b]–[0x1e] | 10/20/5/240 | 同 | 冗余/进度族（windows-enrollment §5 对应） |
+| [0x1a] | 100 | **0x55 (85)** | 验证票数门（救援/自适应调用侧） |
+| [0x1b]–[0x1e] | 10/20/5/240 | 同 | 冗余/同位置门参数族（`[0x1d]=5`, `[0x1e]=240`，见 egis0575-engine.h） |
 | [0x20] | 20 | 20 | — |
 | [0x21] | — | **0x2df (735)** | 有效阈值初始/下限 |
-| [0x22] | 170000 | 170000 | 二次机会质量门（§4.1 的 0x88 偏移项） |
+| [0x22] | 170000 | 170000 | **模板合并字节预算**（`EGIS0575_E_ENROLL_MAX_BYTES = 170000`） |
 | [0x26] | 2 | 2 | — |
 
 （仅列非零/有语义项；完整原始转储见反编译导出。）

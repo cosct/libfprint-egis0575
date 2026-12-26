@@ -2,16 +2,13 @@
 
 > [English version](README.en.md)
 >
-> **安全 / SECURITY：历史版本已报告实际误接受。** 用户曾在本地 `0.2.2-1.1`
-> 上使用不同/未录入手指也得到 `fprintd verify-match`。确切根因尚未证实；
-> 该历史版本不安全，请勿依赖其进行安全认证，并保留密码等替代认证方式。
-> 本警告取代旧版“达到 KDE 解锁水准/安全已验证”的全局结论。报告针对历史
-> `0.2.2-1.1`；**当前用户已安装 `0.2.4-2`，反馈体验不错**。已有成功/未命中
-> 日志但没有逐次身份标签，仅属本机有限体验检查，不是 FAR/FRR 或安全验收。
-> **本次发布版本为 `0.2.5-1`（tag `egis0575-v0.2.5`）；尚无此版系统安装后的
-> 独立硬件/安全验收。**
-> 此前独立 `build-check` 检查时主机安装 `0.2.2-10`、`0.2.3` 尚未系统安装，
-> 且系统库与 PAM 未改动；这些是历史记录，不是当前状态。安全验收仍未完成；
+> **安全 / SECURITY：历史版本已报告实际误接受。** 历史本地版本 `0.2.2-1.1`
+> 曾报告使用不同/未录入手指也得到 `fprintd verify-match`。确切根因尚未证实；
+> 请勿将未经安全验收的构建作为唯一认证方式，并保留密码等替代认证方式。
+> 本警告取代旧版“达到 KDE 解锁水准/安全已验证”的全局结论。当前已发布版本为
+> **`0.2.5-1`（tag `egis0575-v0.2.5`）**，尚无系统安装后的独立硬件与带身份标签的
+> FAR/FRR 安全验收；历史单机观测保留在
+> [Local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)。
 > 重新录入本身不是安全证明，历史统计不适用于新的预处理/匹配器。
 
 本项目为 EgisTec EH575 指纹传感器（Acer SFX14-41G 等机型）开发 Linux 驱动。
@@ -22,9 +19,7 @@
 
 ## 0.2.5 更新摘要
 
-本次发布版本为 **`0.2.5-1`**，tag 为 **`egis0575-v0.2.5`**。
-真机体验反馈来自本机 `0.2.4-2`；尚无 0.2.5-1 系统安装后的独立硬件/安全验收。
-以下是实现改动，不把有限体验反馈当作新版验收。
+已发布版本为 **`0.2.5-1`**（tag **`egis0575-v0.2.5`**）；以下为实现改动，尚无系统安装后的独立硬件/安全验收：
 
 - **model-5 输入与模板**：新录入默认使用 103×52 warm-background signed-centered
   输入，version-6 `(yyaay)` 模板记录 `raw`/`centered` tag；验证遵循已存策略。
@@ -48,33 +43,34 @@
 
 ## 本地适配开发（未发布）
 
-当前开发分支增加了 Windows 3.7.2.1 适配基础，**不属于已发布的 0.2.5 包**，
+当前开发分支增加了 Windows 3.7.2.1 适配基础与代码重构，**不属于已发布的 0.2.5 包**，
 也未系统安装或进行真实 USB 验收：
 
-- 对已确认的 ACK 命令检查准确长度、`SIGE` 与成功字节，再推进校准状态；
-  64/72 的原始数据及 97/71 的未确认字段不套用统一成功位。shutdown 仍为 best-effort。
-- 明确 VDM-only 校准来源、数据 generation 与成功上传 generation，保留原有 fallback；
-  运行时没有新增 Windows 完整标量、坏点缓存、磁盘缓存或硬件采样。
-- 离线引擎可分别验证现有 308×154 与直接输入的 180×91 几何，拒绝混合尺寸；
-  增加独立反相／垂直翻转步骤，但没有接通 Windows 完整前处理或新的运行时模板。
-- 独立离线前处理模块实现三帧坏点 mask 的基础门、显式 mask／VDM 输入的统计与
-  字节减最小值，以及整数 offset、Otsu、gain 和反相。全坏点明确报错，不复制厂商
-  除零；基础 mask 通过不代表硬件校准成功。另有离线角区归一模块，使用独立的
-  160×80 coherence 链，不以六类质量模型替代。上述函数均不被默认驱动调用；
-  厂商坏点修复的未初始化 padding 仍未闭合，没有接入近似修复。
-- 新离线修复模块保留方向、插值与逐点即时更新规则，要求完整 mask 和显式 padding；
-  校准 mask 的 host 包装只读原数据，不冒充原 B848 未初始化入口。79 项数学单测与
-  普通／sanitizer 回归通过，592 组新 DLL／C 对拍一致；整合此前阶段共 789 组 DLL
-  夹具／769 个 C 目标通过。稠密极端与完整 B848 不计覆盖，不接通默认录入或验证。
-- 新离线 profile、AD80 质量与多帧选帧模块区分已选原始单帧和 boot 的处理顺序，明确
-  mask／fill_mean、padding 和背景开关，并已移植 144×80 AD80 质量模型（18/18 DLL／C 对拍一致）、
-  自包含调用入口、154E8 脊线/占比检测（36/36 DLL／C 对拍一致）及 A55C/A30C 离线多帧选帧状态机。
-  boot 保留低质量跳过增强、仍翻转的行为；参数或资源错误不提交工作副本。69 项 profile、13 项 AD80、
-  6 项 select 单测、24 组混合对照及普通／sanitizer 13/13 通过。它们均未接入默认运行时或模板版本；
-  混合对照不是完整 DLL 入口对拍。
-
-普通、ASan/UBSan 和显式泄漏检测回归已通过；旧模板、默认输入、实时特征下限和
-660/5 匹配门保持不变。范围与未完成项见 [适配边界](docs/optimization-plan.md#本地适配基础未发布)。
+- **模块重构**：全部 EH575 源码收拢至 `libfprint/libfprint/drivers/egis0575/`；报文表迁至
+  `egis0575-packets.h`，模板/Stage-2/调试落盘分别拆至 `egis0575-{template,stage2,debug}.{c,h}`，
+  离线前处理共用逻辑收拢至纯头文件 `egis0575-preprocess-internal.h`；`libfprint-2.so` 零 `egis` 导出。
+- **ACK、`fill_mean` 与 VDM 校准元数据**：对已确认的 ACK 命令检查准确长度、`SIGE` 与成功字节再推进校准状态
+  （64/72 原始数据及 97/71 未确认字段不套用统一成功位，shutdown 保持 best-effort）；
+  分离追踪 VDM-only 来源、数据/上传 generation，并在零额外 USB 流量下从 `CAL_PHASE_3[0]`（`62 67 03`）
+  采集 `resp[9]` 作为 `calib[0x14FA]`（`fill_mean`）。运行时未新增三帧坏点采样、其余 12 标量或磁盘缓存。
+- **空闲背景**：仍需连续 3 帧通过预热检查。前 4 个合格样本逐像素取平均，随后用权重 1/4 的指数移动平均跟踪漂移。这会改变 `centered` 图像的像素值，实际识别效果待真机对照。
+- **录入模板**：[PR #7](https://github.com/cosct/libfprint-egis0575/pull/7) 在新录入定稿时过滤越界坐标与无效角度，丢弃不足 5 个有效特征的组。旧模板不会被改写。
+- **离线回放**：`make -C tools check` 仅用合成数据自测。`egis0575-replay` 不包含 NBIS Stage-2，背景平均需显式指定 `--bg-avg`；结果仅用于离线比较。请勿上传原始帧、模板或会话记录。
+- **离线 180×91 几何与混合尺寸防护**：离线引擎可分别验证 308×154 与直接输入 180×91，提取/匹配/定稿均拒绝混合尺寸，
+  并提供独立反相与垂直翻转步骤，不改变既有 308×154 运行时模板。
+- **独立离线前处理模块群（均不被默认驱动调用）**：
+  - `egis0575-preprocess.c`：三帧坏点 mask 基础门、`85D0` 6 字节 `0x26` 检测网格坏点避让搜索
+    （`egis0575_p_adjust_detect_grid`）、显式 mask/`fill_mean` 统计与减最小值、整数 offset/Otsu/gain/contrast 与反相。
+  - `egis0575-preprocess-corners.c`：独立 160×80 coherence 角区归一链（不以六类质量模型替代）。
+  - `egis0575-preprocess-repair.c`：方向、插值与逐点即时更新修复（5357B 完整 mask 与只读 5356B 校准 host 包装，
+    显式 padding，不冒充未初始化的 B848 原入口）。
+  - `egis0575-preprocess-quality.c`：144×80 `AD80` 质量模型（18/18 DLL/C 对拍一致）与 `78B4` VDM 手指在位门（`quality > 185`）。
+  - `egis0575-preprocess-select.c`：`154E8` 脊线/占比检测（36/36 DLL/C 对拍一致）与 `A55C`/`A30C` 离线多帧选帧状态机。
+  - `egis0575-preprocess-profile.c`：区分 `CAPTURE_SELECTED` 与 `BOOT` 的离线单帧变换（支持外供质量与自包含 AD80 双入口）。
+- **离线验证汇总**：普通与 ASan/UBSan 完整 `unit-tests` 均 **13/13**（含 10 组 EH575 单测及显式泄漏检测）通过；
+  3.7.2.1 UMDF DLL 真实机器码差分对拍累计通过 **789 组基础/角区/修复 DLL 夹具（769 个 C 目标）**、
+  **18/18 AD80**、**36/36 154E8** 与 **24/24 混合 profile**（含 3/3 自包含 measured 控制）。
+  旧模板、默认输入、实时特征下限 11 与 `660/5` 匹配门保持不变。详见 [适配边界](docs/optimization-plan.md#本地适配基础开发分支未发布)。
 
 ## 安装
 
@@ -128,8 +124,8 @@ sh packaging/deb/test-ubuntu-install.sh \
 `libgusb2a` 安装来源、`fprintd`/PAM 包及版本保留、PAM 配置摘要不变，以及
 `ldd -r`、`RTLD_NOW` 基本装载和 `LD_BIND_NOW=1 fprintd --help`；失败保留诊断输出，
 不会启动验证或采集。上述原生包检查已通过安装、fprintd/PAM 保留和动态链接。
-该轮原生单测 6 组通过，`fpi-assembling` 因缺少可选 Cairo 开发依赖跳过；四组 EH575
-测试均执行。以上结果仍不是完整 ABI、实机 USB 或安全验收。
+该 0.2.5 发版 CI 中原生单测 6 组通过，`fpi-assembling` 因缺少可选 Cairo 开发依赖跳过；
+当时四组 EH575 测试均执行。以上结果仍不是完整 ABI、实机 USB 或安全验收。
 [Issue #4](https://github.com/cosct/libfprint-egis0575/issues/4) 中混装旧库后能采集但
 随后 USB 消失，仍是独立的、尚未归因或修复的问题；不能把该故障归因于上述 ABI
 失配，也不能宣称原生构建或依赖修正已解决 USB 故障。
@@ -155,17 +151,12 @@ sh packaging/deb/test-ubuntu-install.sh \
 - **历史优化**：v0.2.1 同点拒绝阈值 650、230/500ms 空闲轮询；后续加入
   120ms 活跃轮询、250ms 稳定窗、内嵌校准恢复副本及 USB 自动挂起防护。
   旧跨 close 校准快路径已改为恢复 fallback；电源管理细节见故障排除。
-- **当前本机体验（0.2.4-2）**：用户已系统安装并反馈体验不错；成功/未命中日志
-  没有逐次身份标签，仅是有限体验检查，不是 FAR/FRR 或安全验收。
-- **0.2.5-1 实现**：改动见上方[更新摘要](#025-更新摘要)。有合成回归覆盖与
-  通过记录，但尚无此版系统安装后的独立硬件/安全验收，不能借用 0.2.4-2 的
-  体验宣称新版验收通过。rescue、shadow/native 与两项选帧/自适应实验默认关闭。
-- **此前 0.2.3 / build-check（历史记录）**：互为唯一最近邻、特征数门、默认关闭
-  feedback/second chance、录入重试上限、背景门、v3 边界及 Windows 提取链/v5
-  payload 已有实现与合成回归记录。当时测试主机安装 `0.2.2-10`、`0.2.3` 尚未
-  系统安装，系统库与 PAM 未改动；独立 `build-check` + 新 v5 模板的有限本机
-  检查另见 [Local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)。
-  这些是历史范围，不是当前安装状态，不外推到 legacy/v3、其他机型或 Windows parity。
+- **0.2.5-1 与历史本机观测**：0.2.5-1 实现改动见上方[更新摘要](#025-更新摘要)，
+  具有完整合成回归覆盖，但尚无系统安装后的独立硬件/安全 FAR/FRR 验收。
+  此前有限单机检查（含历史 `build-check`、shadow/rescue 局部观测与限制范围）统一保留在
+  [Local hardware checks](docs/windows-engine-pipeline.md#8-local-hardware-checks)，
+  不外推到 legacy/v3、其他机型或完整 Windows parity。rescue、shadow/native、AGC、
+  feedback、second chance 与两项选帧/自适应实验默认关闭。
 
 ### 已有加固与 0.2.5 实现边界（尚无安装后独立硬件验收）
 
@@ -209,12 +200,12 @@ sh packaging/deb/test-ubuntu-install.sh \
   从不序列化，与现有 v5 payload 兼容。Windows 的完整 WinBio `REDUNDANT_*`、总尝试
   状态以及 AE/反馈持久化仍未完整移植；v5 日志中的 `attempts`/`pooled` 只是 Linux
   诊断计数，不是 Windows `MAX_ENROLL_TRY`/`CurrentEnrollNum` 的等价实现。
-- **合成回归结果**：驱动 `egis0575`、legacy matcher `egis0575-matcher`、engine
-  提取/匹配/rescue `egis0575-engine`、原生质量 `egis0575-quality`、离线工具
-  `--self-test` 及 Python `egis_matcher.py --self-test` 策略套件通过，单测套件
-  也有 ASan/UBSan 通过记录。测试只使用合成特征/帧，不是真机按压、用户模板或
-  FAR 证明。历史真实帧离线对拍不属于当前真机验收，其分数尺度也未作安全标定。
-  250ms 稳定窗、AGC 默认关不变。
+- **合成回归结果**：当前分支共 10 组 EH575 单测（`egis0575`、`egis0575-matcher`、
+  `egis0575-engine`、`egis0575-quality` 及 6 组离线前处理 `egis0575-preprocess*`；
+  0.2.5 发布包为前 4 组），配合离线工具 `make -C tools check` 与 Python
+  `egis_matcher.py --self-test` 策略套件，均通过普通与 ASan/UBSan + 显式泄漏检测。
+  测试只使用合成特征/帧，不是真机按压、用户模板或 FAR 证明。历史真实帧离线对拍不属于
+  当前真机验收，其分数尺度也未作安全标定。250ms 稳定窗、AGC 默认关不变。
 
 ## 文档导航
 
@@ -226,7 +217,7 @@ sh packaging/deb/test-ubuntu-install.sh \
 | USB 通信协议与命令语义（CET300 命令集、初始化序列、未解项） | [protocol §2 命令与响应格式](docs/protocol.md#2-命令与响应格式) · [§4 初始化序列](docs/protocol.md#4-初始化序列) · [§10 尚未逆向的部分](docs/protocol.md#10-尚未逆向的部分) |
 | 为什么 swipe/NCC/Bozorth3/SigFM 全不行 | [comparison §5 匹配器实验史：七个方案为何全败](docs/comparison.md#5-匹配器实验史七个方案为何全败2026-09-12) |
 | 匹配器从哪来、系数提取与验证数字 | [windows-engine-tables](docs/windows-engine-tables.md) · [comparison §6 Windows 引擎移植](docs/comparison.md#6-windows-引擎移植终局方案) |
-| DLL 真实管线的逐函数移植与对拍 | [windows-engine-pipeline](docs/windows-engine-pipeline.md) |
+| Windows 引擎与离线前处理移植及对拍证据 | [windows-engine-pipeline](docs/windows-engine-pipeline.md) |
 | Windows 怎么做录入（同点拒绝的出处） | [windows-enrollment](docs/windows-enrollment.md) |
 | Windows 实际怎么用传感器（校准缓存、占空比） | protocol §4C 会话实际序列 · §7 在线行为实证（[docs/protocol.md](docs/protocol.md)） |
 | 稳定性：陷阱清单、看门狗、挂死恢复 | [protocol §8 已知陷阱](docs/protocol.md#8-已知陷阱历史真机观测新修复待验收) · [comparison §7 稳定性工程](docs/comparison.md#7-稳定性工程历史真机观测新修复待验收) |
@@ -257,10 +248,10 @@ sh packaging/deb/test-ubuntu-install.sh \
 #    （需要 meson≥0.62 + ninja，以及 glib2/libusb/libgusb/pixman/openssl/
 #     libgudev 的开发包；Arch 上再加 gobject-introspection、gtk-doc、glib2-devel）
 git clone https://github.com/cosct/libfprint-egis0575 && cd libfprint-egis0575
-meson setup libfprint/builddir libfprint
-meson compile -C libfprint/builddir
-# 正常开发环境下运行驱动单元测试
-meson test -C libfprint/builddir egis0575 --print-errorlogs
+meson setup build-check libfprint
+meson compile -C build-check
+# 正常开发环境下运行全部单元测试（含 10 组 EH575）
+meson test -C build-check --no-rebuild --suite=unit-tests --print-errorlogs
 
 # 1) 一次性：装临时 udev 规则获得设备直连权限（要 sudo 密码）
 ./scripts/setup-access.sh
@@ -353,12 +344,12 @@ egis_matcher.py 的特征提取与 eval_sigfm 需 OpenCV，hwpoll 另需 pyusb�
 
 ## 故障排除
 
-- **指纹传感器从 USB 总线消失（lsusb 找不到）/ 指纹完全无响应**：
-  固件挂起-唤醒路径脆弱的已知事故形态（2026-10-11 实证，见
-  [protocol §8 第 7 条](docs/protocol.md)）。恢复 = **彻底冷启动**：
-  关机 → 拔掉电源适配器 → 长按电源键 15–30 秒放电 → 开机
-  （普通重启无效，热重启不切 USB 供电）。枚举失败风暴期间同一 xHCI
-  控制器上的其他 USB 设备（如罗技接收器）可能跟着失灵，冷启动后同愈。
+- **指纹传感器从 USB 总线消失（`lsusb` 找不到）或完全无响应**：
+  先保存工作并重启，再用 `lsusb -d 1c7a:0575` 检查。SF314-510G 用户在
+  [Issue #4](https://github.com/cosct/libfprint-egis0575/issues/4#issuecomment-7912823129)
+  报告普通重启即可恢复。如果仍找不到设备，可按机型说明彻底断电后冷启动。
+  [protocol §8 第 7 条](docs/protocol.md) 记录的机器需要关机、拔掉适配器、长按电源键
+  15–30 秒放电后再开机。该次故障还影响了同一 xHCI 控制器上的罗技接收器。
   复发防护自 v0.2.3-3 起内置（本包不再为 0575 标记 ID_AUTOSUSPEND）；
   另建议主机侧加 TLP `USB_DENYLIST="1c7a:0575"`（装了 TLP 的话，
   /etc/tlp.d/*.conf）与 /etc/udev/hwdb.d/ 覆盖条目（应对 systemd ≥262
@@ -371,8 +362,8 @@ egis_matcher.py 的特征提取与 eval_sigfm 需 OpenCV，hwpoll 另需 pyusb�
 
 ```
 docs/     文档索引见 docs/README.md（中英双语，按板块组织）
-libfprint/ 驱动源码（git subtree：upstream libfprint 完整历史 + egis0575
-          驱动，LGPL-2.1+）；构建目录 builddir/ 不入库
+libfprint/ 驱动源码（git subtree：upstream libfprint 完整历史 + drivers/egis0575/
+          驱动与离线前处理模块，LGPL-2.1+）；构建目录 build-*/、builddir/ 不入库
 scripts/  测试与数据采集工具（probe / 采集 / 分析 / 标定）
 tools/    评测与对拍工具（egis0575-matcher-test / egis0575-feedback-eval /
           eval_bz3 三个 C 工具 make 构建；hwpoll.py、egis0575-engine-oracle.py、

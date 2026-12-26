@@ -3,19 +3,18 @@
 > 中文版：[windows-enrollment.md](windows-enrollment.md)
 >
 > Sources: static analysis of acerdrv v3.7.1.1 (EgisTouchFPEngine0575.dll),
-> cross-checked against the 2021-era Ghidra dump in refs/EgisTec-EH575 and
+> cross-checked against the 2021-era Ghidra dump in external reference repo
+> `refs/EgisTec-EH575` (not distributed with this repo) and
 > the on-hardware EngineAdapter/SensorAdapter traces. Every claim carries
 > its evidence; items marked "inferred" are decompilation interpretation,
 > not instruction-level verification.
 >
-> The Linux comparison describes **release version `0.2.5-1` (tag
-> `egis0575-v0.2.5`)**. Independent hardware/security acceptance after system
-> installation of this version is not available. The user has
-> `0.2.4-2` installed and reports a good experience, but success/no-match logs lack
-> per-attempt identity labels: this is a limited local experience check, not
-> FAR/FRR or security acceptance. Windows evidence remains limited to the recorded
-> v3.7.1.1/2021 material; this is neither complete parity nor a new Windows-driver
-> investigation.
+> The Linux comparison describes published release **`0.2.5-1` (tag
+> `egis0575-v0.2.5`)**. Independent post-install hardware and FAR/FRR security
+> acceptance remain incomplete (historical local checks live in
+> [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)).
+> Windows evidence remains limited to the recorded v3.7.1.1/2021 material and
+> does not establish complete parity.
 
 ## 1. Architectural position: the WBF engine adapter
 
@@ -76,7 +75,9 @@ For each press:
    `ProcessIdToSessionId` to succeed and the current process session to equal
    `WTSGetActiveConsoleSessionId()` before applying
    `count_image_type_identifier() != 3` → RejectDetail 5 (BAD_CAPTURE).
-   This caller predicate alone is not a proven cause of real-input divergence.
+   This caller predicate alone is not a proven cause of real-input divergence;
+   for the v5 native class-3 applicability gap and limited local observations,
+   see [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks).
 3. **UpdateEnrollment verdict** (engine core; return code decides fate):
    - `1 = IMAGE_OK`: feature pooled, CurrentEnrollNum+1;
    - `3 = HIGHLY_SIMILARITY`: similar to a pooled frame. A ten-sample deterministic
@@ -157,12 +158,7 @@ pass engine extraction and serialization even when the DLL-derived placement
 helper labels them highly similar, and finalizes the accepted pool into merged
 feature groups. Explicit `EGIS0575_ENGINE_QUALITY=native` replaces Stage-2 with
 native model-5 class 3 for v5 only; `shadow` observes without changing admission.
-Both default off. Earlier independent v5 build-check shadow checks included
-successful matches with classes other than 3, exposing a known applicability gap for strict native gating;
-the Windows caller predicate in §3 is not a proven explanation of real-input
-divergence. See [local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)
-for the scope and outcomes, not a shadow accuracy or Windows-parity claim.
-Finalization uses the DLL-derived directed pool/merge path.
+Both default off. Finalization uses the DLL-derived directed pool/merge path.
 
 Live engine candidates/probes still require **11** features. Valid stored v5/v6
 gallery groups parse with **5** or more feature records to support valid merged
@@ -195,7 +191,7 @@ on hardware remain unmeasured for this policy.
 The independent `EGIS0575_ADAPTIVE_SETTLE=1` experiment also defaults off and
 applies **only to v5 verify**, not enrollment selection. Any nonempty fixed
 `EGIS0575_FINGER_SETTLE_MS` takes precedence. Neither experiment lowers live
-quality or the 660/5 gate, and the limited 0.2.4-2 experience does not prove benefit.
+quality or the 660/5 gate, and neither has hardware latency or FAR/FRR acceptance.
 
 - **Legacy / v3**: compares against enrolled frames with `egis0575_m_score`,
   using a default similarity gate of 650. `EGIS0575_ENROLL_SIM_THRESHOLD`
@@ -234,7 +230,7 @@ old legacy dataset of 23 presses / 130 frames: same-press p10=1889 over
 dataset-local observations, not real FAR/FRR, proof of current matcher
 security or coverage gains, or calibration of the v5 overlap score.
 
-### 6.2 New main-implementation diagnostics (observation only)
+### 6.2 Main-implementation enrollment diagnostics (observation only)
 
 With selection enabled, `selected=i/n` in `Enroll selection:` identifies frame
 i in a window of n frames. A zero index means no usable frame. `cells`,

@@ -1,25 +1,28 @@
 # libfprint-egis0575
 
-This repository is upstream [libfprint](https://gitlab.freedesktop.org/libfprint/libfprint)
-plus **`egis0575`**, an experimental driver for the **EgisTec EH575 (LighTuning,
-USB 1c7a:0575)** swipe/capacitive-press fingerprint sensor found in several
+This directory is the in-tree `libfprint/` subtree of
+[cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575),
+carrying upstream [libfprint](https://gitlab.freedesktop.org/libfprint/libfprint)
+plus the **`egis0575`** driver for the **EgisTec EH575 (LighTuning,
+USB 1c7a:0575)** capacitive press fingerprint sensor found in several
 Acer/Wortmann machines.
 
-- Driver branch: **`egis0575`** (default branch here); `master` tracks upstream untouched.
-- Architecture: press-snapshot capture (103×52 frames, warm-background
-  subtraction, quality gate) ported from the EH577 driver, with topni1's
-  calibration init (required on EH575) and a host-side matcher ported from
-  the vendor Windows engine (11-orientation ridge matched-filter bank,
-  512-bit descriptors, Hamming/RANSAC scoring; coefficients extracted from
-  EgisTouchFPEngine0575.dll). See `libfprint/drivers/egis0575/egis0575.c` header
-  comment for details and the
-  [fprintdriver research repo](https://github.com/cosct/libfprint-egis0575)
-  for the full protocol analysis and matcher validation.
-- Status: works for KDE lock-screen / `fprintd` unlock on the developer's
-  machine; tuning thresholds and feedback from other EH575 owners welcome
-  (open a GitHub issue).
-- Arch Linux users: install **`libfprint-egis0575`** from the AUR.
-- License: LGPL-2.1-or-later, same as upstream. Contributions upstream are
+- **Security notice**: a historical local build (`0.2.2-1.1`) had a reported
+  false acceptance (`fprintd verify-match` with a different finger), and
+  independent security / FAR / FRR acceptance is not complete. Retain a
+  password or another authentication method. See the repository root
+  [README.md](../README.md) / [README.en.md](../README.en.md) for current
+  boundaries and installation instructions.
+- **Architecture**: press-snapshot capture (103×52 frames, warm-background
+  subtraction, calibration init required on EH575, Stage-2 NBIS quality gate)
+  with a function-level port of the Windows model-5 extraction/matching engine
+  (`libfprint/drivers/egis0575/egis0575-engine.c`, default for new v6
+  enrollments; `egis0575-matcher.c` retained for legacy v3 compatibility).
+  Offline Windows 3.7.2.1 preprocessing modules live alongside the driver under
+  `libfprint/drivers/egis0575/` and are not called by default runtime paths.
+- **Packaging**: Arch Linux (`libfprint-egis0575` on AUR), plus Debian /
+  Ubuntu 26.04 native `.deb` and Fedora `.rpm` via GitHub Releases.
+- **License**: LGPL-2.1-or-later, same as upstream. Contributions upstream are
   the long-term goal.
 
 ---

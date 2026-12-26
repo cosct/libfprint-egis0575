@@ -1,28 +1,18 @@
 # 四份实现对比与 EH575 驱动架构决策
 
-> **安全 / SECURITY：实际误接受报告优先于旧结论。** 用户报告历史本地版本
-> `0.2.2-1.1` 对不同/未录入手指也返回 `fprintd verify-match`；确切根因未证实，
-> 该历史版本不安全，不应依赖其认证。本警告取代“研究收官/KDE 级/安全已验证”
-> 等全局结论。**当前用户已安装 `0.2.4-2`，反馈体验不错**；成功/未命中日志
-> 没有逐次身份标签，仅属本机有限体验检查，不是 FAR/FRR 或安全验收。
-> **本次发布版本为 `0.2.5-1`（tag `egis0575-v0.2.5`）；尚无此版系统安装后的
-> 独立硬件/安全验收。**
-> 此前独立 `build-check` + 新 v5 模板检查时主机为 `0.2.2-10`，`0.2.3` 尚未
-> 系统安装且系统库/PAM 未改动；这些只是历史快照，不是当前状态，也不是上述
-> 误接受报告的版本。安全验收未完成；历史统计不适用于新预处理/匹配器，
-> 重录本身不能证明安全。
+> **安全 / SECURITY：历史误接受报告优先于旧结论。** 历史本地版本 `0.2.2-1.1`
+> 曾报告不同/未录入手指返回 `fprintd verify-match`；确切根因未证实，不应依赖旧版
+> 或未经安全验收的构建作为唯一认证方式，请保留密码备用。本警告取代旧版“研究收官/KDE 级/安全已验证”
+> 等全局结论；当前已发布版本为 `0.2.5-1`（开发分支另含未发布的 Windows 3.7.2.1 离线前处理适配），
+> 尚无系统安装后的独立硬件/安全 FAR/FRR 验收。历史本机检查记录统一保留在
+> [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)。
 >
-> **当前边界**：matcher、录入/背景门、legacy/v3 策略及 v5 engine payload 已实现；
-> 驱动、legacy matcher、engine 提取/matcher/rescue、原生质量、离线工具及 Python
-> 合成策略自检通过，单测套件也有 ASan/UBSan 通过记录。本机 v5 检查及限制统一见
-> [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)，不构成
-> FAR/FRR、Windows parity、其他机型或 legacy/v3 验收。legacy/v3 的 335/150/650
-> 保留、不降阈值，但未对新策略重标定；v5 保持 5/660。图像重算 rescue 仅使用
-> 验证期实时 probe 图像，不改变模板；rescue、shadow/native、AGC、feedback、second
-> chance 均默认关闭。两项已包含的 Linux 实验（仅新录入的选帧、仅 v5 verify 的
-> adaptive settle）也默认关闭；固定非空 settle 设置优先。默认 250ms 不变。
-> 本文保留 [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575)
-> （`libfprint/` 子树）的历史决策链，不把旧发布状态当成本轮验收。
+> **当前边界**：默认新录入为 model-5 engine（v6 模板、`centered` 输入、`660/5` 判决门）；
+> legacy/v3（`335/150/650`）保留兼容读取；离线前处理与全部实验开关
+> （rescue、shadow/native、AGC、feedback、second chance、enroll-select、adaptive-settle）
+> 均默认关闭，默认 NBIS Stage-2 与 250ms 稳定窗不变。本文保留
+> [cosct/libfprint-egis0575](https://github.com/cosct/libfprint-egis0575)
+> （`libfprint/` 子树）的历史决策链，不构成安全或完整 Windows parity 验收。
 > [English version](comparison.en.md)
 
 ## 1. 架构总览
@@ -165,7 +155,7 @@ EH575 协议表 + Windows 引擎 matcher 移植（§6）。
 时间线（历史）：反编译架构还原（2026-09-13 从 Animeshz Ghidra 档案）→ 系数表
 提取（EgisTouchFPEngine0575.dll，签名扫描定位，见
 windows-engine-tables.md）→ Python 复刻迭代（离线数据集完美分离）→
-C 移植入驱动（`egis0575-matcher.c`，纯 C 无 GLib，独立可测）。
+C 移植入驱动（`libfprint/libfprint/drivers/egis0575/egis0575-matcher.c`，纯 C 无 GLib，独立可测）。
 
 ### legacy/v3 系数方案与本地加固（不是 v5 DLL 管线）
 1. 平场归一化 → **11 取向脊线匹配 FIR 滤波器组**（抽头提取自 DLL）
@@ -277,11 +267,10 @@ engine 候选/probe 仍须至少 11，验证同一 pair 的 660 分/5 票门不�
 
 ## 9. 遗留问题
 
-1. 当前 `0.2.4-2` 已系统安装且用户反馈体验不错，但成功/未命中日志没有逐次身份
-   标签，不是 FAR/FRR 或完整安全验收。本次 `0.2.5-1` 尚无系统安装后的独立
-   硬件/安全验收；此前独立 v5 build-check 也不替代新版或 legacy/v3 验收。升级不要求重录
-   已有可读模板；后续扩样本检查须另获用户授权。不能宣称误接受根因全解或
-   修复安全，identify（1:N）的安全性与模板库上限仍未测。
+1. 尚无 0.2.5-1 或当前开发分支系统安装后的独立硬件与带身份标签的 FAR/FRR 安全验收
+   （历史本机检查记录见 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)）。
+   升级不要求重录已有可读模板；后续扩样本检查须另获用户授权。不能宣称误接受根因全解，
+   identify（1:N）的安全性与模板库上限仍未测。
 2. **历史标定待替代**：旧 47 分余量（288 vs 335）及存疑运行
    verify-run-154913-1(299)、194308-4(307)、195936-2(321)、195936-4(316)、
    20260916-112953-2(311) 保留供追溯，标签待补。2026-09-26 的 36 运行/

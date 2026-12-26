@@ -40,7 +40,15 @@ jobs:
         run: |
           # synthetic inputs only; neither step touches datasets or templates
           make -C tools check
+          make -C tools BUILD="$PWD/build" egis0575-replay-nbis
+          ./tools/egis0575-replay-nbis --self-test
           python3 scripts/egis_matcher.py --self-test
+
+      - name: EH575 and virtual-device lifecycle
+        run: |
+          meson setup build-eh575 libfprint -Ddrivers=egis0575,virtual_image \
+            -Dintrospection=false -Ddoc=false -Dinstalled-tests=false -Dgtk-examples=false
+          meson test -C build-eh575 --suite unit-tests --print-errorlogs egis0575 fp-context
 
       - name: Smoke-test driver registration
         run: |

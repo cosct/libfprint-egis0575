@@ -2,19 +2,22 @@
  * Offline unlock-session replay & A/B policy evaluator for EgisTec EH575.
  *
  * Replays local 103x52 sessions (session.tsv and referenced frames;
- * see write_synth_session for an example) against a v5/v6 enrolled template
+ * see write_synth_session for an example) against a v5/v6/v7 enrolled template
  * (raw fprintd "FP3" print file or examples' test-storage.variant),
- * directly compiling and linking the driver's real pure-C modules:
+ * directly compiling and linking the driver's modules:
+ *   - egis0575-template.c       (stored policy, group parsing and VDM tail)
+ *   - egis0575-profile.c        (experimental v7 idle mask and selected image)
  *   - egis0575-engine.c         (Windows model-5 extractor + matcher + rescue)
  *   - egis0575-quality.c        (Windows 6-class quality classifier)
  *   - egis0575-preprocess*.c    (Windows 3.7.2.1 AD80, 154E8, A55C/A30C, profile)
  *
- * Note: standalone build does not link libnbis.a (Stage-2 NBIS gate); it
+ * Note: only the replay-nbis target links the v7 Stage-2 NBIS gate. Replay
  * evaluates presence, warm background, settle timing, engine extraction
  * (live floor >=11 features), optional native/AD80 quality gates, rescue,
  * and the immutable 660/5 match verdict.
  *
  * Usage:
+ *   egis0575-replay --compare-geometry <sessions-dir> [--settle-ms 150]
  *   egis0575-replay --print template.fp3 <sessions-dir> [--compare]
  *   egis0575-replay --print template.fp3 <sessions-dir> [--input centered|raw|profile]
  *                   [--rescue] [--adaptive-settle] [--settle-ms 250]
@@ -36,34 +39,36 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 
-#include "../libfprint/libfprint/drivers/egis0575/egis0575-engine.h"
-#include "../libfprint/libfprint/drivers/egis0575/egis0575-preprocess.h"
-#include "../libfprint/libfprint/drivers/egis0575/egis0575-quality.h"
+#include "egis0575-template.h"
+#include "egis0575-profile.h"
+#include "egis0575-quality.h"
+#ifdef EGIS0575_REPLAY_NBIS
+#include "egis0575-stage2.h"
+#define V7_NBIS "enabled"
+#else
+#define V7_NBIS "omitted"
+#endif
 
-#define IMG_W 103
-#define IMG_H 52
-#define IMG_SIZE (IMG_W * IMG_H)
+#define IMG_W EGIS0575_SENSOR_STRIDE_X
+#define IMG_H EGIS0575_SENSOR_STRIDE_Y
+#define IMG_SIZE EGIS0575_IMGSIZE
 
-/* Driver constants mirrored from egis0575.h / egis0575.c / egis0575-template.h. */
-#define TEMPLATE_V5_LEGACY 5
-#define TEMPLATE_V6        6
-#define STORED_MIN_FEATS   5
-#define LIVE_MIN_FEATS     11
-#define MAX_PROBES         6
-#define MATCH_SCORE_GATE   660
-#define MATCH_VOTES_GATE   5
+#define LIVE_MIN_FEATS     EGIS0575_M_MIN_FEATURES
+#define MAX_PROBES         EGIS0575_VERIFY_PROBE_FRAMES
+#define MATCH_SCORE_GATE   EGIS0575_ENGINE_MATCH_SCORE
+#define MATCH_VOTES_GATE   EGIS0575_ENGINE_MIN_VOTES
 
-#define PRESENCE_MIN_COV   18
-#define PRESENCE_MIN_INT   10
-#define PRESENCE_MIN_RAWFP 800
-#define BG_MAX_STD         10.0
-#define WARMUP_FRAMES      3
-#define BG_AVG_WINDOW      4
-#define SETTLE_DEFAULT_MS  250
-#define EARLY_VERIFY_MS    150
-#define STABLE_SPAN_MS     80
-#define STABLE_FRAMES      3
-#define TURN_TIMEOUT_MS    1400
+#define PRESENCE_MIN_COV   EGIS0575_PRESENCE_MIN_COVERAGE_PCT
+#define PRESENCE_MIN_INT   EGIS0575_PRESENCE_MIN_INTENSITY
+#define PRESENCE_MIN_RAWFP EGIS0575_PRESENCE_MIN_RAW_FINGER_PIXELS
+#define BG_MAX_STD         EGIS0575_BG_UPDATE_MAX_STD
+#define WARMUP_FRAMES      EGIS0575_BACKGROUND_WARMUP_FRAMES
+#define BG_AVG_WINDOW      EGIS0575_BG_AVG_WINDOW
+#define SETTLE_DEFAULT_MS  EGIS0575_FINGER_SETTLE_MS_DEFAULT
+#define EARLY_VERIFY_MS    EGIS0575_EARLY_VERIFY_MS
+#define STABLE_SPAN_MS     EGIS0575_STABLE_SPAN_MS
+#define STABLE_FRAMES      EGIS0575_STABLE_FRAMES
+#define TURN_TIMEOUT_MS    EGIS0575_TURN_TIMEOUT_MS
 
 typedef enum
 {
@@ -110,6 +115,7 @@ typedef struct
   Egis0575EFeatureSet *groups;
   guint                n_groups;
   InputMode            tagged_input;
+  Egis0575EngineInput policy;
   char                 source[256];
 } Gallery;
 
@@ -129,6 +135,7 @@ typedef struct
   uint8_t       bg[IMG_SIZE];
   int           has_fill_mean;
   uint8_t       fill_mean;
+  int           incomplete;
   int           n_frames;
   SessionFrame *frames;
 } SessionData;
@@ -156,34 +163,8 @@ typedef struct
 
 /* ----------------------------------------------------------- memory safety */
 
-static void
-secure_wipe (void *p, size_t len)
-{
-  volatile uint8_t *v = p;
-
-  while (len--)
-    *v++ = 0;
-}
-
-static void
-engine_set_clear (Egis0575EFeatureSet *set)
-{
-  if (!set)
-    return;
-  if (set->features)
-    {
-      secure_wipe (set->features, (size_t) (set->count > 0 ? set->count : 0) * sizeof (*set->features));
-      free (set->features);
-    }
-  if (set->match_image.data)
-    {
-      secure_wipe (set->match_image.data,
-                   (size_t) (set->match_image.width > 0 ? set->match_image.width : 0) *
-                   (size_t) (set->match_image.height > 0 ? set->match_image.height : 0));
-      egis0575_e_image_free (&set->match_image);
-    }
-  memset (set, 0, sizeof (*set));
-}
+#define secure_wipe egis0575_secure_wipe
+#define engine_set_clear egis0575_engine_set_clear
 
 static void
 gallery_clear (Gallery *g)
@@ -194,7 +175,7 @@ gallery_clear (Gallery *g)
     {
       for (guint i = 0; i < g->n_groups; i++)
         engine_set_clear (&g->groups[i]);
-      free (g->groups);
+      g_free (g->groups);
     }
   memset (g, 0, sizeof (*g));
 }
@@ -216,109 +197,15 @@ session_clear (SessionData *s)
 /* ------------------------------------------------------- template parsing */
 
 static gboolean
-parse_engine_payload (const guint8 *payload, gsize len, Egis0575EFeatureSet *set)
-{
-  guint count, width, height;
-
-  memset (set, 0, sizeof (*set));
-  if (!payload || len < 11 || payload[0] != 0x47 || payload[1] != 0x01)
-    return FALSE;
-  count = payload[2] | (payload[3] << 8);
-  width = payload[4] | (payload[5] << 8);
-  height = payload[6] | (payload[7] << 8);
-  if (count < STORED_MIN_FEATS || count > EGIS0575_E_ENROLL_MAX_FEATURES ||
-      width != 308 || height != 154 || payload[8] != EGIS0575_E_CHANNELS ||
-      len != 11 + (gsize) count * 69)
-    return FALSE;
-
-  set->count = (int) count;
-  set->width = (int) width;
-  set->height = (int) height;
-  set->binarize_status = payload[9];
-  set->features = calloc (count, sizeof (Egis0575EFeature));
-  if (!set->features)
-    {
-      memset (set, 0, sizeof (*set));
-      return FALSE;
-    }
-
-  for (guint i = 0; i < count; i++)
-    {
-      const guint8 *rec = payload + 11 + (gsize) i * 69;
-      guint32 packed = (guint32) rec[3] | ((guint32) rec[4] << 8) |
-                       ((guint32) rec[5] << 16) | ((guint32) rec[6] << 24);
-
-      set->features[i].x = rec[0] | ((int32_t) ((packed >> 18) & 7) << 8);
-      set->features[i].y = rec[1] | ((int32_t) ((packed >> 14) & 7) << 8);
-      set->features[i].angle = (int16_t) (rec[2] | (((packed >> 13) & 1) << 8));
-      set->features[i].value = (int32_t) (packed & 0x1fff);
-      set->features[i].flag = (uint8_t) ((packed >> 22) & 1);
-      set->features[i].priority = (int8_t) rec[7];
-      if (set->features[i].x >= set->width || set->features[i].y >= set->height ||
-          set->features[i].angle >= 360)
-        {
-          engine_set_clear (set);
-          return FALSE;
-        }
-      memcpy (set->features[i].desc, rec + 8, EGIS0575_E_DESC_BYTES);
-    }
-  return TRUE;
-}
-
-static gboolean
 unpack_engine_fpi_data (GVariant *fpi, Gallery *out)
 {
-  g_autoptr(GVariant) frames = NULL;
-  gboolean tagged = FALSE;
-  guint8 version = 0, input_byte = 0;
-  guint n;
+  Egis0575EngineInput policy;
 
-  if (!fpi)
+  if (!egis0575_unpack_engine_frames (fpi, &out->groups, &out->n_groups, &policy))
     return FALSE;
-
-  if (g_variant_is_of_type (fpi, G_VARIANT_TYPE ("(yyaay)")))
-    {
-      tagged = TRUE;
-      g_variant_get (fpi, "(yy@aay)", &version, &input_byte, &frames);
-    }
-  else if (g_variant_is_of_type (fpi, G_VARIANT_TYPE ("(yaay)")))
-    {
-      g_variant_get (fpi, "(y@aay)", &version, &frames);
-      input_byte = 0;
-    }
-  else
-    return FALSE;
-
-  if ((tagged && version != TEMPLATE_V6) || (!tagged && version != TEMPLATE_V5_LEGACY) ||
-      (input_byte != 0 && input_byte != 1))
-    return FALSE;
-
-  n = (guint) g_variant_n_children (frames);
-  if (n == 0 || n > 64)
-    return FALSE;
-
-  Egis0575EFeatureSet *groups = calloc (n, sizeof (*groups));
-  if (!groups)
-    return FALSE;
-
-  for (guint i = 0; i < n; i++)
-    {
-      g_autoptr(GVariant) payload = g_variant_get_child_value (frames, i);
-      gsize len = 0;
-      const guint8 *bytes = g_variant_get_fixed_array (payload, &len, 1);
-
-      if (!parse_engine_payload (bytes, len, &groups[i]))
-        {
-          for (guint k = 0; k <= i; k++)
-            engine_set_clear (&groups[k]);
-          free (groups);
-          return FALSE;
-        }
-    }
-
-  out->groups = groups;
-  out->n_groups = n;
-  out->tagged_input = (input_byte == 1) ? INPUT_CENTERED : INPUT_RAW;
+  out->policy = policy;
+  out->tagged_input = egis0575_is_profile (policy) ? INPUT_PROFILE :
+                      policy == EGIS0575_ENGINE_INPUT_CENTERED ? INPUT_CENTERED : INPUT_RAW;
   return TRUE;
 }
 
@@ -457,8 +344,12 @@ parse_meta_fill_mean (const char *meta_path, SessionData *s)
             p++;
           if (*p >= '0' && *p <= '9')
             {
-              long v = strtol (p, NULL, 10);
-              if (v >= 0 && v <= 255)
+              char *end;
+              long v = strtol (p, &end, 10);
+              while (g_ascii_isspace (*end))
+                end++;
+              if (v >= 0 && v <= 255 && (*end == ',' || *end == '}') &&
+                  !strstr (end, "\"fill_mean\""))
                 {
                   s->has_fill_mean = 1;
                   s->fill_mean = (uint8_t) v;
@@ -526,10 +417,12 @@ load_session_dir (const char *dir_path, SessionData *s)
       long long t_ms = 0;
       char role[32] = { 0 };
       char fname[128] = { 0 };
-      if (sscanf (line, "%d\t%lld\t%31[^\t]\t%127[^\t\r\n]", &seq, &t_ms, role, fname) != 4)
-        continue;
-      if (!is_safe_basename (fname))
-        continue;
+      if (sscanf (line, "%d\t%lld\t%31[^\t]\t%127[^\t\r\n]", &seq, &t_ms, role, fname) != 4 ||
+          !is_safe_basename (fname))
+        {
+          s->incomplete = 1;
+          continue;
+        }
 
       g_autofree gchar *fpath = g_build_filename (dir_path, fname, NULL);
       if (s->n_frames >= cap)
@@ -549,7 +442,10 @@ load_session_dir (const char *dir_path, SessionData *s)
       SessionFrame *fr = &s->frames[s->n_frames];
       memset (fr, 0, sizeof (*fr));
       if (!read_exact_bin (fpath, fr->pixels, IMG_SIZE))
-        continue;
+        {
+          s->incomplete = 1;
+          continue;
+        }
       fr->seq = seq;
       fr->t_ms = (int64_t) t_ms;
       g_strlcpy (fr->role, role, sizeof (fr->role));
@@ -770,6 +666,155 @@ bg_avg_fold (uint16_t bg_sum[IMG_SIZE], uint32_t *bg_count,
       bg_sum[k] = (uint16_t) next_sum;
       bg[k] = (uint8_t) ((next_sum + (BG_AVG_WINDOW / 2)) / BG_AVG_WINDOW);
     }
+}
+
+/* v7: use the real three-frame mask and selector. Offline data cannot prove
+ * upload completion, so never count this as acceptance. */
+typedef enum
+{
+  PROFILE_MISSING, PROFILE_VDM, PROFILE_MASK, PROFILE_NO_PRESS,
+  PROFILE_INCOMPLETE, PROFILE_DOWN, PROFILE_NBIS, PROFILE_REPAIR, PROFILE_SELECTED, PROFILE_N
+} ProfileStage;
+
+static ProfileStage
+select_profile (const SessionData *s, const char *dir, int settle_ms,
+                uint8_t *selected, int64_t *elapsed, uint32_t *bad_count)
+{
+  Egis0575Profile profile = { 0 };
+  g_autofree gchar *path = g_build_filename (dir, "cal_read.bin", NULL);
+  uint8_t cal[IMG_SIZE], bg[IMG_SIZE];
+  uint16_t sums[IMG_SIZE] = { 0 };
+  uint32_t count = 0;
+  Egis0575EImage vdm = { IMG_W, IMG_H, cal };
+  ProfileStage stage = PROFILE_MISSING;
+  int present;
+  int64_t first = -1;
+
+  *elapsed = -1;
+  *bad_count = 0;
+  if (!s->has_fill_mean || s->incomplete || s->n_frames <= WARMUP_FRAMES ||
+      s->frames[0].t_ms < 0 || s->frames[0].seq < 0 ||
+      !read_exact_bin (path, cal, IMG_SIZE))
+    goto out;
+  /* The recorder may omit idle polls between warmup and first touch. A
+   * gap inside warmup or an active selection window is not recoverable. */
+  for (int i = 1; i < s->n_frames; i++)
+    if (s->frames[i].t_ms < s->frames[i - 1].t_ms ||
+        s->frames[i].seq <= s->frames[i - 1].seq ||
+        (i < WARMUP_FRAMES && s->frames[i].seq - s->frames[i - 1].seq != 1))
+      goto out;
+  stage = PROFILE_VDM;
+  if (egis0575_calibration_block_is_broken (cal) ||
+      egis0575_p_vdm_finger_check (&vdm, NULL, &present) != EGIS0575_P_OK || present)
+    goto out;
+  stage = PROFILE_MASK;
+  for (int i = 0; i < WARMUP_FRAMES; i++)
+    {
+      const SessionFrame *fr = &s->frames[i];
+      if (strcmp (fr->role, "warmup") || frame_is_uniform (fr->pixels) ||
+          frame_pixel_std (fr->pixels) >= BG_MAX_STD ||
+          egis0575_profile_sample (&profile, fr->pixels, 1, s->fill_mean) != EGIS0575_P_OK)
+        goto out;
+      bg_avg_fold (sums, &count, bg, fr->pixels);
+    }
+  *bad_count = profile.bad_count;
+  stage = PROFILE_NO_PRESS;
+  for (int i = WARMUP_FRAMES; i < s->n_frames; i++)
+    {
+      const SessionFrame *fr = &s->frames[i];
+      Egis0575PSelectOutcome outcome;
+      gboolean idle = !frame_is_uniform (fr->pixels) && frame_pixel_std (fr->pixels) < BG_MAX_STD;
+
+      if (first >= 0)
+        {
+          *elapsed = fr->t_ms - first;
+          if (*elapsed > TURN_TIMEOUT_MS || fr->seq - s->frames[i - 1].seq != 1)
+            goto out;
+        }
+      if (frame_is_uniform (fr->pixels) || !finger_detected_driver (fr->pixels, bg))
+        {
+          if (first < 0)
+            {
+              if (idle)
+                bg_avg_fold (sums, &count, bg, fr->pixels);
+              continue;
+            }
+          if (!idle || !profile.press.select.has_best)
+            goto out;
+        }
+      else
+        {
+          if (first < 0)
+            {
+              first = fr->t_ms;
+              *elapsed = 0;
+            }
+          stage = PROFILE_INCOMPLETE;
+          if (*elapsed < settle_ms)
+            continue;
+          if (egis0575_profile_step (&profile, fr->pixels, &outcome) != EGIS0575_P_OK ||
+              outcome == EGIS0575_P_SELECT_DOWN_FAILED)
+            {
+              stage = PROFILE_DOWN;
+              goto out;
+            }
+          if (outcome != EGIS0575_P_SELECT_COMPLETE)
+            continue;
+        }
+#ifdef EGIS0575_REPLAY_NBIS
+      g_autoptr(FpImage) image = egis0575_background_snapshot (profile.press.winner, bg,
+                                                             IMG_W, (IMG_W + 3) & ~3);
+      g_autoptr(FpImage) resized = image ? fpi_image_resize (image, EGIS0575_RESIZE, EGIS0575_RESIZE) : NULL;
+      if (!resized || !egis0575_stage2_snapshot_quality_ok (resized, NULL, NULL, NULL, NULL, NULL))
+        {
+          stage = PROFILE_NBIS;
+          goto out;
+        }
+#endif
+      stage = egis0575_profile_finish (&profile, selected) == EGIS0575_P_OK ?
+              PROFILE_SELECTED : PROFILE_REPAIR;
+      break;
+    }
+out:
+  secure_wipe (cal, sizeof cal);
+  secure_wipe (&profile, sizeof profile);
+  secure_wipe (bg, sizeof bg);
+  secure_wipe (sums, sizeof sums);
+  return stage;
+}
+
+static PolicyResult
+replay_v7 (const Gallery *gallery, const SessionData *s, const char *dir, int settle_ms)
+{
+  PolicyResult result = { .verdict = VERDICT_RETRY, .latency_ms = -1 };
+  Egis0575EFeatureSet probe = { 0 };
+  uint8_t selected[IMG_SIZE];
+  uint32_t bad;
+
+  if (select_profile (s, dir, settle_ms, selected, &result.latency_ms, &bad) != PROFILE_SELECTED ||
+      egis0575_e_extract_geometry (selected, &probe, egis0575_input_geometry (gallery->policy), 0) ||
+      probe.count < LIVE_MIN_FEATS)
+    goto out;
+  result.probes = 1;
+  result.verdict = VERDICT_NO_MATCH;
+  for (guint i = 0; i < gallery->n_groups; i++)
+    {
+      int votes = 0;
+      int score = egis0575_e_match (&gallery->groups[i], &probe, &votes);
+
+      result.max_votes = MAX (votes, result.max_votes);
+      if (score > result.best_score || (score == result.best_score && votes > result.best_votes))
+        {
+          result.best_score = score;
+          result.best_votes = votes;
+        }
+      if (score >= MATCH_SCORE_GATE && votes >= MATCH_VOTES_GATE)
+        result.verdict = VERDICT_MATCH;
+    }
+out:
+  engine_set_clear (&probe);
+  secure_wipe (selected, sizeof selected);
+  return result;
 }
 
 static PolicyResult
@@ -1124,27 +1169,20 @@ synth_noise_frame (uint8_t *raw, uint32_t seed)
 }
 
 static gboolean
-write_synth_fp3 (const char *path, const uint8_t *centered_frame)
+write_synth_fp3 (const char *path, const uint8_t *pixels, Egis0575EngineInput input)
 {
   Egis0575EFeatureSet set = { 0 };
-  uint8_t buf[65536];
-  int size;
+  g_autoptr(GBytes) payload = NULL;
+  g_autoptr(GVariant) fpi = NULL;
 
-  if (egis0575_e_extract (centered_frame, &set) != 0)
+  if (egis0575_e_extract_geometry (pixels, &set, egis0575_input_geometry (input), 0) != 0)
     return FALSE;
-  size = egis0575_e_serialize (&set, buf, sizeof (buf));
+  payload = egis0575_engine_set_pack (&set);
   engine_set_clear (&set);
-  if (size <= 5)
+  fpi = egis0575_pack_engine_frames (&payload, 1, input);
+  if (!fpi)
     return FALSE;
-
-  GVariantBuilder aay;
-  g_variant_builder_init (&aay, G_VARIANT_TYPE ("aay"));
-  g_variant_builder_add (&aay, "@ay",
-                         g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
-                                                    buf + 5, (gsize) (size - 5), 1));
-  g_autoptr(GVariant) fpi = g_variant_ref_sink (
-      g_variant_new ("(yy@aay)", (guint8) TEMPLATE_V6, (guint8) 1,
-                     g_variant_builder_end (&aay)));
+  g_variant_ref_sink (fpi);
 
   GVariantBuilder props;
   g_variant_builder_init (&props, G_VARIANT_TYPE ("a{sv}"));
@@ -1205,6 +1243,75 @@ write_synth_session (const char *dir, const uint8_t *bg, const uint8_t *press, c
   return ok;
 }
 
+static gboolean
+test_v7_replay (const char *dir, const char *fp3_path)
+{
+  g_autofree gchar *cal_path = g_build_filename (dir, "cal_read.bin", NULL);
+  g_autofree SessionFrame *frames = g_new0 (SessionFrame, 6);
+  SessionData session = { .frames = frames, .n_frames = 6, .has_fill_mean = 1, .fill_mean = 120 };
+  uint8_t cal[IMG_SIZE] = { 0 }, selected[IMG_SIZE];
+  int64_t elapsed;
+  uint32_t bad;
+
+  cal[IMG_SIZE - 1] = 1;
+  if (!g_file_set_contents (cal_path, (const gchar *) cal, IMG_SIZE, NULL))
+    return FALSE;
+  for (int i = 0; i < 6; i++)
+    {
+      frames[i].seq = i;
+      frames[i].t_ms = 150 * i;
+      g_strlcpy (frames[i].role, i < 3 ? "warmup" : i == 5 ? "lift" : "finger", sizeof frames[i].role);
+      for (int k = 0; k < IMG_SIZE; k++)
+        {
+          int x = k % IMG_W, y = k / IMG_W;
+          int ridge = y * 9 + x + (x - 51) * (x - 51) / 30 +
+                      ((x >= 36 && x < 68 && y >= 21 && y < 31) ? 8 : 0);
+          frames[i].pixels[k] = i < 3 || i == 5 ? 119 + k % 3 :
+            (ridge % 32 < 16 ? 210 : 40) + k % 3 - 1 +
+            (x * 17 + y * 29 + (x * y % 31) * 3) % 61 - 30;
+        }
+    }
+  if (select_profile (&session, dir, 150, selected, &elapsed, &bad) != PROFILE_SELECTED ||
+      elapsed != 300 || bad != 0)
+    return FALSE;
+  for (int i = 0; i < 2; i++)
+    {
+      Egis0575EngineInput input = i ? EGIS0575_ENGINE_INPUT_PROFILE_SENSOR : EGIS0575_ENGINE_INPUT_PROFILE_LOCAL;
+      Gallery gallery = { 0 };
+      if (!write_synth_fp3 (fp3_path, selected, input) || !load_gallery (fp3_path, &gallery))
+        return FALSE;
+      PolicyResult hit = replay_v7 (&gallery, &session, dir, 150);
+      PolicyResult short_turn = replay_v7 (&gallery, &session, dir, 250);
+      gboolean valid = gallery.policy == input && hit.verdict == VERDICT_MATCH && hit.probes == 1 &&
+                       short_turn.verdict == VERDICT_RETRY && short_turn.probes == 0;
+      gallery_clear (&gallery);
+      if (!valid)
+        return FALSE;
+    }
+  session.has_fill_mean = 0;
+  if (select_profile (&session, dir, 150, selected, &elapsed, &bad) != PROFILE_MISSING)
+    return FALSE;
+  session.has_fill_mean = 1;
+  frames[5].seq++;
+  if (select_profile (&session, dir, 150, selected, &elapsed, &bad) != PROFILE_INCOMPLETE)
+    return FALSE;
+  frames[5].seq--;
+  memset (frames[5].pixels, 60, IMG_SIZE);
+  if (select_profile (&session, dir, 150, selected, &elapsed, &bad) != PROFILE_INCOMPLETE)
+    return FALSE;
+  memcpy (frames[5].pixels, frames[0].pixels, IMG_SIZE);
+  frames[2].seq = frames[1].seq;
+  if (select_profile (&session, dir, 150, selected, &elapsed, &bad) != PROFILE_MISSING)
+    return FALSE;
+  frames[2].seq = 2;
+  memset (frames[2].pixels, 0, IMG_SIZE);
+  if (select_profile (&session, dir, 150, selected, &elapsed, &bad) != PROFILE_MASK)
+    return FALSE;
+  cal[IMG_SIZE - 1] = 0;
+  return g_file_set_contents (cal_path, (const gchar *) cal, IMG_SIZE, NULL) &&
+         select_profile (&session, dir, 150, selected, &elapsed, &bad) == PROFILE_VDM;
+}
+
 static int
 run_self_test (void)
 {
@@ -1227,7 +1334,7 @@ run_self_test (void)
   g_autofree gchar *other_dir = g_build_filename (tmp, "sess-0002-other", NULL);
 
   int failed = 0;
-  if (!write_synth_fp3 (fp3_path, pat_centered))
+  if (!write_synth_fp3 (fp3_path, pat_centered, EGIS0575_ENGINE_INPUT_CENTERED))
     {
       fprintf (stderr, "FAIL: write_synth_fp3\n");
       failed = 1;
@@ -1317,6 +1424,12 @@ run_self_test (void)
   session_clear (&s_same);
   session_clear (&s_other);
 
+  if (!failed && !test_v7_replay (same_dir, fp3_path))
+    {
+      fprintf (stderr, "FAIL: v7 profile replay\n");
+      failed = 1;
+    }
+
   /* Clean temp files. */
   const char *sub[2] = { same_dir, other_dir };
   for (int d = 0; d < 2; d++)
@@ -1339,7 +1452,7 @@ run_self_test (void)
 
   if (failed)
     return 1;
-  printf ("PASS: egis0575-replay self-test (FP3 v6 load, settle/adaptive/rescue, impostor reject, shadow 3.7.2.1)\n");
+  printf ("PASS: egis0575-replay self-test (FP3 v6/v7, both geometries, settle/adaptive/rescue, impostor reject, shadow 3.7.2.1)\n");
   return 0;
 }
 
@@ -1351,6 +1464,7 @@ usage (const char *prog)
   fprintf (stderr,
            "Usage:\n"
            "  %s --print <template.fp3|storage.variant> <sessions-dir> [options]\n"
+           "  %s --compare-geometry <sessions-dir> [--settle-ms N]\n"
            "  %s --self-test\n\n"
            "Options:\n"
            "  --compare                 Compare 5 policies side-by-side + diff list\n"
@@ -1362,7 +1476,7 @@ usage (const char *prog)
            "  --bg-avg                  Average low-spread warmup + idle background frames\n"
            "  --bad-mask FILE           Optional 5356-byte bad-pixel mask for 3.7.2.1 stages\n"
            "  --self-test               Run synthetic-only regression self-test\n",
-           prog, prog);
+           prog, prog, prog);
 }
 
 static char **
@@ -1405,13 +1519,75 @@ collect_session_dirs (const char *root, int *out_n)
   return list;
 }
 
+/* Same selected pixels, two independent extractions, no template and no
+ * cross-geometry match. Publish aggregate counts only. */
+static int
+compare_geometry (const char *root, int settle_ms)
+{
+  int n = 0, stages[PROFILE_N] = { 0 }, usable[2] = { 0 }, extracted[2] = { 0 };
+  int masks = 0, nonempty = 0;
+  uint64_t totals[2] = { 0 };
+  char **dirs = collect_session_dirs (root, &n);
+  if (!n)
+    {
+      free (dirs);
+      fprintf (stderr, "No sessions available\n");
+      return 1;
+    }
+  for (int i = 0; i < n; i++)
+    {
+      SessionData s = { 0 };
+      uint8_t pixels[IMG_SIZE];
+      uint32_t bad = 0;
+      int64_t elapsed;
+      ProfileStage stage = PROFILE_MISSING;
+
+      if (load_session_dir (dirs[i], &s))
+        stage = select_profile (&s, dirs[i], settle_ms, pixels, &elapsed, &bad);
+      stages[stage]++;
+      masks += stage > PROFILE_MASK;
+      nonempty += bad > 0;
+      if (stage == PROFILE_SELECTED)
+        for (int j = 0; j < 2; j++)
+          {
+            Egis0575EFeatureSet set = { 0 };
+            if (!egis0575_e_extract_geometry (pixels, &set, j ? EGIS0575_E_GEOMETRY_SENSOR :
+                                               EGIS0575_E_GEOMETRY_LOCAL, 0))
+              {
+                extracted[j]++;
+                totals[j] += set.count;
+                usable[j] += set.count >= LIVE_MIN_FEATS;
+              }
+            engine_set_clear (&set);
+          }
+      secure_wipe (pixels, sizeof pixels);
+      session_clear (&s);
+      g_free (dirs[i]);
+    }
+  free (dirs);
+  printf ("Offline only: no upload ACK, gallery or identity inference. NBIS=" V7_NBIS " settle=%dms\n"
+          "sessions=%d missing=%d vdm_reject=%d mask_reject=%d masks=%d nonempty=%d "
+          "no_press=%d incomplete=%d down_failed=%d nbis_reject=%d repair_failed=%d selected=%d\n",
+          settle_ms, n, stages[PROFILE_MISSING], stages[PROFILE_VDM], stages[PROFILE_MASK],
+          masks, nonempty, stages[PROFILE_NO_PRESS], stages[PROFILE_INCOMPLETE],
+          stages[PROFILE_DOWN], stages[PROFILE_NBIS], stages[PROFILE_REPAIR], stages[PROFILE_SELECTED]);
+  for (int j = 0; j < 2; j++)
+    printf ("%s extracted=%d live_min_11=%d mean_features=%.2f\n", j ? "180x91" : "308x154",
+            extracted[j], usable[j], extracted[j] ? (double) totals[j] / extracted[j] : 0.0);
+  return extracted[0] && extracted[1] ? 0 : 1;
+}
+
 int
 main (int argc, char **argv)
 {
+#ifdef EGIS0575_REPLAY_NBIS
+  g_unsetenv ("EGIS0575_DISABLE_STRETCH");
+#endif
   const char *print_path = NULL;
   const char *sessions_path = NULL;
   const char *bad_mask_path = NULL;
   int compare_mode = 0;
+  int geometry_mode = 0;
   int self_test = 0;
   Policy single = {
     .input_mode = INPUT_AUTO,
@@ -1429,6 +1605,8 @@ main (int argc, char **argv)
         self_test = 1;
       else if (strcmp (argv[i], "--compare") == 0)
         compare_mode = 1;
+      else if (strcmp (argv[i], "--compare-geometry") == 0)
+        geometry_mode = 1;
       else if (strcmp (argv[i], "--rescue") == 0)
         single.rescue = 1;
       else if (strcmp (argv[i], "--adaptive-settle") == 0)
@@ -1440,7 +1618,12 @@ main (int argc, char **argv)
       else if (strcmp (argv[i], "--bad-mask") == 0 && i + 1 < argc)
         bad_mask_path = argv[++i];
       else if (strcmp (argv[i], "--settle-ms") == 0 && i + 1 < argc)
-        single.settle_ms = atoi (argv[++i]);
+        {
+          guint64 value;
+          if (!g_ascii_string_to_unsigned (argv[++i], 10, 0, TURN_TIMEOUT_MS, &value, NULL))
+            return 2;
+          single.settle_ms = (int) value;
+        }
       else if (strcmp (argv[i], "--input") == 0 && i + 1 < argc)
         {
           const char *v = argv[++i];
@@ -1474,7 +1657,7 @@ main (int argc, char **argv)
 
   if (self_test)
     {
-      if (print_path || sessions_path)
+      if (argc != 2)
         {
           fprintf (stderr, "--self-test refuses --print or real session paths\n");
           return 2;
@@ -1482,7 +1665,11 @@ main (int argc, char **argv)
       return run_self_test ();
     }
 
-  if (!print_path || !sessions_path)
+  if (geometry_mode && sessions_path && !print_path && !bad_mask_path && !compare_mode &&
+      single.input_mode == INPUT_AUTO && single.quality_mode == QUALITY_NONE &&
+      !single.rescue && !single.adaptive_settle && !single.bg_avg)
+    return compare_geometry (sessions_path, single.settle_ms);
+  if (geometry_mode || !print_path || !sessions_path)
     {
       usage (argv[0]);
       return 2;
@@ -1491,8 +1678,17 @@ main (int argc, char **argv)
   Gallery gal = { 0 };
   if (!load_gallery (print_path, &gal))
     {
-      fprintf (stderr, "Failed to load v5/v6 gallery from %s\n", print_path);
+      fprintf (stderr, "Failed to load v5/v6/v7 gallery from %s\n", print_path);
       return 1;
+    }
+
+  if (egis0575_is_profile (gal.policy) &&
+      (compare_mode || bad_mask_path || single.input_mode != INPUT_AUTO ||
+       single.quality_mode != QUALITY_NONE || single.rescue || single.adaptive_settle))
+    {
+      fprintf (stderr, "v7 requires its stored profile, recorded idle frames and fixed settling\n");
+      gallery_clear (&gal);
+      return 2;
     }
 
   uint8_t bad_mask_buf[IMG_SIZE];
@@ -1520,8 +1716,14 @@ main (int argc, char **argv)
 
   printf ("Gallery: %s (%u groups, tagged_input=%s)\n",
           gal.source, gal.n_groups,
+          gal.policy == EGIS0575_ENGINE_INPUT_PROFILE_SENSOR ? "profile-180" :
+          gal.policy == EGIS0575_ENGINE_INPUT_PROFILE_LOCAL ? "profile-308" :
           gal.tagged_input == INPUT_CENTERED ? "centered" : "raw");
   printf ("Sessions: %d (from %s)\n\n", n_dirs, sessions_path);
+  if (egis0575_is_profile (gal.policy))
+    printf ("v7 offline only: no upload ACK, NBIS=" V7_NBIS "; shadow columns use a separate diagnostic transform.\n");
+  else
+    printf ("v5/v6 offline only: NBIS omitted.\n");
 
   Policy compare_policies[5] = {
     { INPUT_AUTO,     QUALITY_NONE,   0, 0, SETTLE_DEFAULT_MS, 0, "base" },
@@ -1564,7 +1766,8 @@ main (int argc, char **argv)
       PolicyResult pr[5];
       for (int p = 0; p < n_pols; p++)
         {
-          pr[p] = replay_session (&gal, &s, &pols[p], bad_mask);
+          pr[p] = egis0575_is_profile (gal.policy) ? replay_v7 (&gal, &s, dirs[i], single.settle_ms) :
+                  replay_session (&gal, &s, &pols[p], bad_mask);
           int lb = (int) s.label;
           if (pr[p].verdict == VERDICT_MATCH)
             {

@@ -33,6 +33,7 @@ __pycache__/
 tools/egis0575-matcher-test
 tools/egis0575-feedback-eval
 tools/egis0575-replay
+tools/egis0575-replay-nbis
 tools/eval_bz3
 
 # ZCode/会话状态文件（本机工具产物）

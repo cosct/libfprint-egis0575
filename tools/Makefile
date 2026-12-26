@@ -12,13 +12,18 @@ DRV     := ../libfprint/libfprint/drivers/egis0575
 NBISINC := ../libfprint/libfprint/nbis/include \
            ../libfprint/libfprint/nbis/libfprint-include \
            ../libfprint/libfprint
-NBISLIB := ../libfprint/builddir/libfprint/libnbis.a
+BUILD   ?= ../libfprint/builddir
+FPLIB   := $(abspath $(BUILD))/libfprint
+NBISLIB := $(FPLIB)/libnbis.a
 GLIBCF  := $(shell pkg-config --cflags glib-2.0)
 GLIBLD  := $(shell pkg-config --libs glib-2.0)
 
 .PHONY: all clean check
 
 REPLAY_SRCS := $(DRV)/egis0575-engine.c \
+               $(DRV)/egis0575-matcher.c \
+               $(DRV)/egis0575-template.c \
+               $(DRV)/egis0575-profile.c \
                $(DRV)/egis0575-quality.c \
                $(DRV)/egis0575-preprocess.c \
                $(DRV)/egis0575-preprocess-corners.c \
@@ -33,6 +38,8 @@ all: egis0575-matcher-test egis0575-feedback-eval egis0575-replay
 check: egis0575-feedback-eval egis0575-replay
 	./egis0575-feedback-eval --self-test
 	./egis0575-replay --self-test
+	python3 ./egis0575-acceptance.py --self-test
+	python3 -I -B ./eh575-calibration-evidence.py
 
 egis0575-matcher-test: egis0575-matcher-test.c \
                        $(DRV)/egis0575-matcher.c $(DRV)/egis0575-matcher.h
@@ -46,9 +53,19 @@ egis0575-feedback-eval: egis0575-feedback-eval.c \
 
 egis0575-replay: egis0575-replay.c $(REPLAY_SRCS) \
                  $(DRV)/egis0575-engine.h $(DRV)/egis0575-quality.h \
+                 $(DRV)/egis0575-engine-format.h $(DRV)/egis0575-profile.h \
+                 $(DRV)/egis0575-matcher.h $(DRV)/egis0575-template.h $(DRV)/egis0575.h \
                  $(DRV)/egis0575-preprocess.h $(DRV)/egis0575-preprocess-internal.h
-	$(CC) $(CFLAGS) -I$(DRV) $(GLIBCF) -o $@ egis0575-replay.c \
+	$(CC) $(CFLAGS) -I$(DRV) -I$(DRV)/../.. $(GLIBCF) -o $@ egis0575-replay.c \
 	      $(REPLAY_SRCS) $(GLIBLD) -lm
+
+# Optional v7 replay with the build tree's real NBIS gate and pixman resize.
+# Link only the needed objects from the static archives. No installed driver.
+egis0575-replay-nbis: egis0575-replay.c $(FPLIB)/libfprint-drivers.a \
+                      $(FPLIB)/libfprint-private.a $(NBISLIB) $(FPLIB)/libfprint-2.so
+	$(CC) $(CFLAGS) -DEGIS0575_REPLAY_NBIS -I$(DRV) -I$(FPLIB) -I$(BUILD) \
+	      $(addprefix -I,$(NBISINC)) $(shell pkg-config --cflags gio-unix-2.0 gusb pixman-1) \
+	      -o $@ $^ -Wl,-rpath,$(FPLIB) $(shell pkg-config --libs gio-unix-2.0 gusb pixman-1) -lm
 
 $(NBISLIB):
 	@echo "缺少 $(NBISLIB)——先构建 libfprint（见文件头注释）" >&2; exit 1
@@ -58,4 +75,4 @@ eval_bz3: eval_bz3.c $(NBISLIB)
 	      $(NBISLIB) $(GLIBLD) -lm
 
 clean:
-	rm -f egis0575-matcher-test egis0575-feedback-eval egis0575-replay eval_bz3
+	rm -f egis0575-matcher-test egis0575-feedback-eval egis0575-replay egis0575-replay-nbis eval_bz3

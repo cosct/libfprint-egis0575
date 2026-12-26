@@ -2127,9 +2127,21 @@ egis0575_e_enroll_decide (const Egis0575EFeatureSet *gallery,
                          const Egis0575EFeatureSet *candidate,
                          Egis0575EMatchResult *best_match_out)
 {
-  Egis0575EMatchResult best = { 0 }, best_similar = { 0 };
-  int similar = 0, have_best = 0, have_similar = 0;
+  return egis0575_e_enroll_decide_indexed (gallery, gallery_count, candidate, best_match_out, NULL);
+}
 
+Egis0575EEnrollDecision
+egis0575_e_enroll_decide_indexed (const Egis0575EFeatureSet *gallery,
+                                 int gallery_count,
+                                 const Egis0575EFeatureSet *candidate,
+                                 Egis0575EMatchResult *best_match_out,
+                                 unsigned *same_stage_out)
+{
+  Egis0575EMatchResult best = { 0 }, best_similar = { 0 };
+  unsigned same_stage = 0;
+
+  if (same_stage_out)
+    *same_stage_out = 0;
   if (best_match_out)
     memset (best_match_out, 0, sizeof (*best_match_out));
   if (gallery_count < 0 || (gallery_count > 0 && !gallery) || !candidate)
@@ -2142,24 +2154,19 @@ egis0575_e_enroll_decide (const Egis0575EFeatureSet *gallery,
 
       if (same < 0)
         return EGIS0575_E_ENROLL_MATCH_FAILED;
-      if (!have_best || match.score > best.score)
+      if (!i || match.score > best.score)
+        best = match;
+      if (same && (!same_stage || match.score > best_similar.score))
         {
-          best = match;
-          have_best = 1;
-        }
-      if (same)
-        {
-          similar = 1;
-          if (!have_similar || match.score > best_similar.score)
-            {
-              best_similar = match;
-              have_similar = 1;
-            }
+          best_similar = match;
+          same_stage = i + 1;
         }
     }
+  if (same_stage_out)
+    *same_stage_out = same_stage;
   if (best_match_out)
-    *best_match_out = have_similar ? best_similar : best;
-  return similar ? EGIS0575_E_ENROLL_HIGHLY_SIMILAR_POOLED : EGIS0575_E_ENROLL_ACCEPT;
+    *best_match_out = same_stage ? best_similar : best;
+  return same_stage ? EGIS0575_E_ENROLL_HIGHLY_SIMILAR_POOLED : EGIS0575_E_ENROLL_ACCEPT;
 }
 
 /* Directed enrollment edges retain correspondences and the probe priority

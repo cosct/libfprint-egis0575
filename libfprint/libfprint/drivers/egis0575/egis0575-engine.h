@@ -40,7 +40,7 @@
 #define EGIS0575_E_SCALE 1792                    /* cfg[5]: x/1024 */
 
 /* Algorithm geometry only, not a Windows preprocessing or template policy.
- * The driver continues to use LOCAL; SENSOR is for offline native comparisons. */
+ * SENSOR is reserved for explicitly tagged experiments and offline comparisons. */
 typedef enum
 {
   EGIS0575_E_GEOMETRY_LOCAL,
@@ -191,6 +191,14 @@ Egis0575EEnrollDecision egis0575_e_enroll_decide (
                                      int gallery_count,
                                      const Egis0575EFeatureSet *candidate,
                                      Egis0575EMatchResult *best_match_out);
+/* Also identify the first highest-scoring same-placement frame (1-based,
+ * zero for no such placement or a failed comparison). */
+Egis0575EEnrollDecision egis0575_e_enroll_decide_indexed (
+                                     const Egis0575EFeatureSet *gallery,
+                                     int gallery_count,
+                                     const Egis0575EFeatureSet *candidate,
+                                     Egis0575EMatchResult *best_match_out,
+                                     unsigned *same_stage_out);
 
 /* Model-5 enrollment uses ten samples by default. The Windows registry can
  * raise or lower the accepted sample count within 8..20; the port keeps the

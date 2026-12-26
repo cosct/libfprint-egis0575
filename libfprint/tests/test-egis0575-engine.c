@@ -490,6 +490,22 @@ test_enroll_decide (void)
   g_assert_cmpint (egis0575_e_enroll_decide (&gallery, 1, NULL, &result), ==,
                    EGIS0575_E_ENROLL_MATCH_FAILED);
 
+  {
+    Egis0575EFeatureSet sets[] = { gallery, candidate, candidate, { 0 } };
+    unsigned stage = 42;
+
+    g_assert_cmpint (egis0575_e_enroll_decide_indexed (sets, 1, &candidate, &result, &stage), ==,
+                     EGIS0575_E_ENROLL_ACCEPT);
+    g_assert_cmpuint (stage, ==, 0);
+    g_assert_cmpint (egis0575_e_enroll_decide_indexed (sets, 3, &candidate, &result, &stage), ==,
+                     EGIS0575_E_ENROLL_HIGHLY_SIMILAR_POOLED);
+    g_assert_cmpuint (stage, ==, 2);
+    g_assert_cmpint (egis0575_e_enroll_decide_indexed (sets, 4, &candidate, &result, &stage), ==,
+                     EGIS0575_E_ENROLL_MATCH_FAILED);
+    g_assert_cmpuint (stage, ==, 0);
+    g_assert_cmpint (result.score, ==, 0);
+  }
+
   match_set_clear (&gallery);
   match_set_clear (&candidate);
 }

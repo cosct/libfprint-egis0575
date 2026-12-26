@@ -1135,6 +1135,31 @@ test_sensor_allocation_failure (gconstpointer data)
     }
 }
 
+static void
+test_match_rejects_mixed_geometry (void)
+{
+  guint8 raw[103 * 52];
+  Egis0575EFeatureSet local_set = { 0 }, sensor_set = { 0 };
+  Egis0575EMatchResult result;
+  int votes = -1;
+
+  sensor_frame (raw, TRUE);
+  g_assert_cmpint (egis0575_e_extract (raw, &local_set), ==, 0);
+  g_assert_cmpint (egis0575_e_extract_geometry (raw, &sensor_set, EGIS0575_E_GEOMETRY_SENSOR, 0), ==, 0);
+  g_assert_cmpint (local_set.width, ==, 308);
+  g_assert_cmpint (sensor_set.width, ==, 180);
+
+  memset (&result, 0xa5, sizeof result);
+  g_assert_cmpint (egis0575_e_match_full (&local_set, &sensor_set, &result), ==, -1);
+  g_assert_cmpint (result.score, ==, 0);
+  g_assert_cmpint (result.votes, ==, 0);
+  g_assert_cmpint (egis0575_e_match (&sensor_set, &local_set, &votes), ==, 0);
+  g_assert_cmpint (votes, ==, 0);
+
+  match_set_clear (&local_set);
+  match_set_clear (&sensor_set);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -1145,6 +1170,7 @@ main (int argc, char **argv)
   g_test_add_func ("/egis0575/engine/deterministic", test_deterministic);
   g_test_add_func ("/egis0575/engine/matcher-filter-boundaries", test_matcher_filter_boundaries);
   g_test_add_func ("/egis0575/engine/matcher-boundaries", test_matcher_boundaries);
+  g_test_add_func ("/egis0575/engine/match-mixed-geometry", test_match_rejects_mixed_geometry);
   g_test_add_func ("/egis0575/engine/enroll-same-placement", test_enroll_same_placement);
   g_test_add_func ("/egis0575/engine/enroll-decide", test_enroll_decide);
   g_test_add_func ("/egis0575/engine/enroll-finalize", test_enroll_finalize);

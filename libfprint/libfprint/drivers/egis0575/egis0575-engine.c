@@ -1905,7 +1905,8 @@ engine_match (const Egis0575EFeatureSet *gallery,
   Egis0575EFeatureSet working = { 0 };
   int n = 0, status = 0;
 
-  if (!engine_match_input_valid (gallery) || !engine_match_input_valid (probe))
+  if (!engine_match_input_valid (gallery) || !engine_match_input_valid (probe) ||
+      gallery->width != probe->width || gallery->height != probe->height)
     {
       status = -1;
       goto done;

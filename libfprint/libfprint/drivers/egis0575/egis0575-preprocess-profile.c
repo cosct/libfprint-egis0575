@@ -32,25 +32,12 @@
  */
 
 #include "egis0575-preprocess.h"
+#include "egis0575-preprocess-internal.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 #define PROFILE_CONTRAST_TARGET 140
-
-static int
-profile_span_valid (const void *pointer, size_t size)
-{
-  return pointer && size && (uintptr_t) pointer <= UINTPTR_MAX - (size - 1);
-}
-
-static int
-profile_overlap (const void *a, size_t a_size, const void *b, size_t b_size)
-{
-  uintptr_t aa = (uintptr_t) a, bb = (uintptr_t) b;
-
-  return aa <= bb ? bb - aa < a_size : aa - bb < b_size;
-}
 
 static int
 profile_arguments_valid (const Egis0575EImage *image,
@@ -66,18 +53,18 @@ profile_arguments_valid (const Egis0575EImage *image,
   };
   size_t count = quality_out ? 6 : 5;
 
-  if (!profile_span_valid (image, sizeof *image) ||
-      !profile_span_valid (inputs, sizeof *inputs) ||
-      !profile_span_valid (result, sizeof *result) ||
-      profile_overlap (image, sizeof *image, inputs, sizeof *inputs) ||
-      profile_overlap (image, sizeof *image, result, sizeof *result) ||
-      profile_overlap (inputs, sizeof *inputs, result, sizeof *result))
+  if (!egis0575_p_span_valid (image, sizeof *image) ||
+      !egis0575_p_span_valid (inputs, sizeof *inputs) ||
+      !egis0575_p_span_valid (result, sizeof *result) ||
+      egis0575_p_overlap (image, sizeof *image, inputs, sizeof *inputs) ||
+      egis0575_p_overlap (image, sizeof *image, result, sizeof *result) ||
+      egis0575_p_overlap (inputs, sizeof *inputs, result, sizeof *result))
     return 0;
   if (quality_out &&
-      (!profile_span_valid (quality_out, sizeof *quality_out) ||
-       profile_overlap (quality_out, sizeof *quality_out, image, sizeof *image) ||
-       profile_overlap (quality_out, sizeof *quality_out, inputs, sizeof *inputs) ||
-       profile_overlap (quality_out, sizeof *quality_out, result, sizeof *result)))
+      (!egis0575_p_span_valid (quality_out, sizeof *quality_out) ||
+       egis0575_p_overlap (quality_out, sizeof *quality_out, image, sizeof *image) ||
+       egis0575_p_overlap (quality_out, sizeof *quality_out, inputs, sizeof *inputs) ||
+       egis0575_p_overlap (quality_out, sizeof *quality_out, result, sizeof *result)))
     return 0;
   if (image->width != EGIS0575_P_WIDTH || image->height != EGIS0575_P_HEIGHT ||
       (inputs->profile != EGIS0575_P_PROFILE_CAPTURE_SELECTED &&
@@ -85,8 +72,8 @@ profile_arguments_valid (const Egis0575EImage *image,
       inputs->cal_length != EGIS0575_P_PIXELS ||
       (compute_quality ? inputs->quality != 0 :
        (inputs->quality < 0 || inputs->quality > EGIS0575_P_PROFILE_QUALITY_MAX)) ||
-      !profile_span_valid (image->data, EGIS0575_P_PIXELS) ||
-      !profile_span_valid (inputs->cal_mask, EGIS0575_P_PIXELS))
+      !egis0575_p_span_valid (image->data, EGIS0575_P_PIXELS) ||
+      !egis0575_p_span_valid (inputs->cal_mask, EGIS0575_P_PIXELS))
     return 0;
 
   /* Fixed spans and pairwise guards precede every write/allocation. Read-only
@@ -100,18 +87,9 @@ profile_arguments_valid (const Egis0575EImage *image,
   storage[5] = quality_out;
   for (size_t i = 0; i < count; i++)
     for (size_t j = i + 1; j < count; j++)
-      if (profile_overlap (storage[i], sizes[i], storage[j], sizes[j]))
+      if (egis0575_p_overlap (storage[i], sizes[i], storage[j], sizes[j]))
         return 0;
   return 1;
-}
-
-static void
-profile_erase (void *buffer, size_t size)
-{
-  volatile uint8_t *bytes = buffer;
-
-  while (size--)
-    *bytes++ = 0;
 }
 
 /* A204 A234..A25F: full-image minimum, then byte subtraction. This stage
@@ -129,8 +107,8 @@ profile_boot_minimum (Egis0575EImage *image)
   return minimum;
 }
 
-/* 4C74 is 4C40(gain from Otsu) then 5B4C. The separate threshold observation
- * supplies diagnostics without substituting a new gain/contrast formula. */
+/* 4C74 is 4C40(gain from Otsu) then 5B4C. Compute Otsu once for both diagnostics
+ * and gain without substituting a new gain/contrast formula. */
 static int
 profile_contrast (Egis0575EImage *image, Egis0575PProfileResult *result)
 {
@@ -139,9 +117,7 @@ profile_contrast (Egis0575EImage *image, Egis0575PProfileResult *result)
 
   if (status != EGIS0575_P_OK)
     return status;
-  status = egis0575_p_gain (image, PROFILE_CONTRAST_TARGET, &result->gain16);
-  if (status != EGIS0575_P_OK)
-    return status;
+  result->gain16 = egis0575_p_gain_from_threshold (threshold, PROFILE_CONTRAST_TARGET);
   status = egis0575_p_contrast_gain (image, result->gain16);
   if (status == EGIS0575_P_OK)
     result->otsu = threshold;
@@ -235,11 +211,11 @@ profile_apply_internal (Egis0575EImage *image,
   memcpy (result, &computed, sizeof computed);
 
 out:
-  profile_erase (working.data, EGIS0575_P_PIXELS);
+  egis0575_p_erase (working.data, EGIS0575_P_PIXELS);
   free (working.data);
-  profile_erase (&measured_quality, sizeof measured_quality);
-  profile_erase (&computed, sizeof computed);
-  profile_erase (&working, sizeof working);
+  egis0575_p_erase (&measured_quality, sizeof measured_quality);
+  egis0575_p_erase (&computed, sizeof computed);
+  egis0575_p_erase (&working, sizeof working);
   return status;
 }
 

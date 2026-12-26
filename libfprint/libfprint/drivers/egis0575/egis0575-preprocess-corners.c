@@ -15,6 +15,7 @@
  */
 
 #include "egis0575-preprocess.h"
+#include "egis0575-preprocess-internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -36,62 +37,10 @@ typedef struct
 } CornerWorkspace;
 
 static int
-c_min (int a, int b)
-{
-  return a < b ? a : b;
-}
-
-static int
-c_max (int a, int b)
-{
-  return a > b ? a : b;
-}
-
-static int32_t
-c_i32 (uint32_t value)
-{
-  if (value <= INT32_MAX)
-    return (int32_t) value;
-  return -1 - (int32_t) (UINT32_MAX - value);
-}
-
-/* Portable equivalent of the DLL's arithmetic SAR 2, including negative /36
- * quotients. Signed C division alone would instead truncate toward zero. */
-static int32_t
-c_sar2 (int32_t value)
-{
-  return value >= 0 ? value / 4 : -1 - (-(value + 1) / 4);
-}
-
-static int
 c_native_image (const Egis0575EImage *image)
 {
   return image && image->data && image->width == EGIS0575_P_WIDTH &&
          image->height == EGIS0575_P_HEIGHT;
-}
-
-static int
-c_span_valid (const void *pointer, size_t size)
-{
-  return pointer && size && (uintptr_t) pointer <= UINTPTR_MAX - (size - 1);
-}
-
-static int
-c_overlap (const void *a, size_t a_size, const void *b, size_t b_size)
-{
-  uintptr_t aa = (uintptr_t) a;
-  uintptr_t bb = (uintptr_t) b;
-
-  return aa <= bb ? bb - aa < a_size : aa - bb < b_size;
-}
-
-static void
-c_erase (void *buffer, size_t size)
-{
-  volatile uint8_t *bytes = buffer;
-
-  while (size--)
-    *bytes++ = 0;
 }
 
 /* Reject output and descriptor/data aliases instead of corrupting the image or
@@ -99,199 +48,26 @@ c_erase (void *buffer, size_t size)
 static int
 c_arguments_valid (const Egis0575EImage *image, const void *output, size_t size)
 {
-  if (!c_span_valid (image, sizeof *image) || !c_span_valid (output, size) ||
-      c_overlap (output, size, image, sizeof *image))
+  if (!egis0575_p_span_valid (image, sizeof *image) || !egis0575_p_span_valid (output, size) ||
+      egis0575_p_overlap (output, size, image, sizeof *image))
     return 0;
   return c_native_image (image) &&
-         c_span_valid (image->data, EGIS0575_P_PIXELS) &&
-         !c_overlap (image, sizeof *image, image->data, EGIS0575_P_PIXELS) &&
-         !c_overlap (output, size, image->data, EGIS0575_P_PIXELS);
+         egis0575_p_span_valid (image->data, EGIS0575_P_PIXELS) &&
+         !egis0575_p_overlap (image, sizeof *image, image->data, EGIS0575_P_PIXELS) &&
+         !egis0575_p_overlap (output, size, image->data, EGIS0575_P_PIXELS);
 }
 
-static void
-c_integral (CornerWorkspace *work, const uint8_t *src)
-{
-  memset (work->integral, 0, C_IW * sizeof work->integral[0]);
-  for (int y = 0; y < C_H; y++)
-    {
-      uint32_t row_sum = 0;
-      int current = (y + 1) * C_IW;
-      int previous = y * C_IW;
-
-      work->integral[current] = 0;
-      for (int x = 0; x < C_W; x++)
-        {
-          row_sum += src[y * C_W + x];
-          work->integral[current + x + 1] = work->integral[previous + x + 1] + row_sum;
-        }
-    }
-}
-
-static uint32_t
-c_rectangle (const CornerWorkspace *work, int x0, int y0, int x1, int y1)
-{
-  return work->integral[y1 * C_IW + x1] - work->integral[y0 * C_IW + x1] -
-         work->integral[y1 * C_IW + x0] + work->integral[y0 * C_IW + x0];
-}
-
-/* RVAs 14A6C (radius 1) and 14C04 (radius 4). Their sliding sums perform one
- * full two-dimensional division, including the smaller clipped border areas.
- * Do not replace this with two separately quantized one-dimensional blurs. */
-static void
-c_box (CornerWorkspace *work, const uint8_t *src, uint8_t *dst, int radius)
-{
-  c_integral (work, src);
-  for (int y = 0; y < C_H; y++)
-    {
-      int y0 = c_max (0, y - radius);
-      int y1 = c_min (C_H, y + radius + 1);
-
-      for (int x = 0; x < C_W; x++)
-        {
-          int x0 = c_max (0, x - radius);
-          int x1 = c_min (C_W, x + radius + 1);
-          uint32_t count = (uint32_t) ((x1 - x0) * (y1 - y0));
-
-          dst[y * C_W + x] = (uint8_t) (c_rectangle (work, x0, y0, x1, y1) / count);
-        }
-    }
-}
-
-/* RVA 1466C, radius 64. A is the radius-1 image and B its radius-4 average.
- * The mean absolute difference is pooled before B is overwritten, preserving
- * the DLL's original-B center byte and its single final division. */
-static void
-c_local_normalize (CornerWorkspace *work)
-{
-  const uint8_t *a = work->plane[1];
-  uint8_t *b = work->plane[2];
-  uint8_t *difference = work->plane[0];
-
-  for (int i = 0; i < C_N; i++)
-    difference[i] = (uint8_t) abs ((int) a[i] - b[i]);
-  c_integral (work, difference);
-  for (int y = 0; y < C_H; y++)
-    {
-      int y0 = c_max (0, y - 64);
-      int y1 = c_min (C_H, y + 65);
-
-      for (int x = 0; x < C_W; x++)
-        {
-          int x0 = c_max (0, x - 64);
-          int x1 = c_min (C_W, x + 65);
-          int index = y * C_W + x;
-          uint32_t count = (uint32_t) ((x1 - x0) * (y1 - y0));
-          int mean = (int) (c_rectangle (work, x0, y0, x1, y1) / count);
-          int lo = c_max (0, b[index] - mean);
-          int hi = c_min (255, b[index] + mean);
-          int value = a[index];
-
-          if (hi != lo)
-            {
-              if (value <= lo)
-                value = 0;
-              else if (value >= hi)
-                value = 255;
-              else
-                value = 255 * (value - lo) / (hi - lo);
-            }
-          b[index] = (uint8_t) value;
-        }
-    }
-}
-
-/* The 13DAC lookup chain at 1450C..145A0, based at 34F40, was checked over
- * every q in [0,65024]: it is exactly nearest integer sqrt. Strict '<' keeps
- * the lower root on a tie. Values >=65025 take the DLL's saturated branch. */
-static uint8_t
-c_coherence_root (uint32_t value)
-{
-  uint32_t lo = 0, hi = 255;
-
-  if (value >= 65025)
-    return 255;
-  while (lo < hi)
-    {
-      uint32_t mid = (lo + hi + 1) / 2;
-
-      if (mid * mid <= value)
-        lo = mid;
-      else
-        hi = mid - 1;
-    }
-  if ((lo + 1) * (lo + 1) - value < value - lo * lo)
-    lo++;
-  return (uint8_t) lo;
-}
-
-/* RVA 13DAC: [1,4,1] gradient tensors in complete 16x16 tiles, followed by
- * clipped 3x3 tile sums. Even border tiles use the fixed divisor 2304.
- * All tensor additions and the +1152 round term retain 32-bit wrap. */
 static void
 c_coherence (const uint8_t *src, uint8_t scores[4])
 {
-  uint32_t tensor[3][C_BN] = { { 0 } };
   uint8_t coherence[C_BN];
 
-  for (int by = 0; by < C_BH; by++)
-    for (int bx = 0; bx < C_BW; bx++)
-      for (int y = c_max (1, by * 16); y < c_min (C_H - 1, (by + 1) * 16); y++)
-        for (int x = c_max (1, bx * 16); x < c_min (C_W - 1, (bx + 1) * 16); x++)
-          {
-            int p = y * C_W + x;
-            int diagonal = src[p + C_W + 1] - src[p - C_W - 1];
-            int cross_diagonal = src[p - C_W + 1] - src[p + C_W - 1];
-            int gx = diagonal + 4 * (src[p + 1] - src[p - 1]) + cross_diagonal;
-            int gy = diagonal + 4 * (src[p + C_W] - src[p - C_W]) - cross_diagonal;
-            int block = by * C_BW + bx;
-
-            tensor[0][block] += (uint32_t) (gx * gx);
-            tensor[1][block] += (uint32_t) (gy * gy);
-            tensor[2][block] += (uint32_t) (gx * gy);
-          }
-
-  for (int by = 0; by < C_BH; by++)
-    for (int bx = 0; bx < C_BW; bx++)
-      {
-        uint32_t sum[3] = { 0 };
-        int32_t a, b, c, a36, b36, delta, total, cross, denominator;
-        uint32_t value = 0;
-
-        for (int y = c_max (0, by - 1); y <= c_min (C_BH - 1, by + 1); y++)
-          for (int x = c_max (0, bx - 1); x <= c_min (C_BW - 1, bx + 1); x++)
-            for (int k = 0; k < 3; k++)
-              sum[k] += tensor[k][y * C_BW + x];
-        a = c_i32 (sum[0] + 1152u) / 2304;
-        b = c_i32 (sum[1] + 1152u) / 2304;
-        c = c_i32 (sum[2] + 1152u) / 2304;
-        a36 = a / 36;
-        b36 = b / 36;
-        delta = c_sar2 (a36) - c_sar2 (b36);
-        total = c_sar2 (a36) + c_sar2 (b36);
-        cross = 2 * c_sar2 (c / 36);
-        denominator = c_i32 ((uint32_t) total * (uint32_t) total) / 65025;
-
-        /* Even with arbitrary wrapped tensors, |a,b,c|<=932067 and their
-         * /36 quotients lie in [-25890,25890]. SAR2 is [-6473,6472], so
-         * delta^2+cross^2<=335171941<INT32_MAX. minEnergy=50 gives total>=624
-         * whenever the 2500 gate passes: denominator>=5 and q cannot be
-         * negative. The DLL's unchecked negative LUT index is unreachable. */
-        if (a36 + b36 >= 2500 && denominator != 0)
-          {
-            uint32_t numerator = (uint32_t) delta * (uint32_t) delta +
-                                 (uint32_t) cross * (uint32_t) cross;
-
-            value = (uint32_t) (c_i32 (numerator) / denominator);
-          }
-        coherence[by * C_BW + bx] = c_coherence_root (value);
-      }
-
+  egis0575_p_tile_coherence (src, C_W, C_H, NULL, coherence);
   scores[0] = coherence[0];
   scores[1] = coherence[C_BW - 1];
   scores[2] = coherence[(C_BH - 1) * C_BW];
   scores[3] = coherence[C_BN - 1];
-  c_erase (tensor, sizeof tensor);
-  c_erase (coherence, sizeof coherence);
+  egis0575_p_erase (coherence, sizeof coherence);
 }
 
 int
@@ -316,7 +92,7 @@ egis0575_p_corner_scores (const Egis0575EImage *image, uint8_t scores[4])
   if (egis0575_e_area_resample (work->plane[0], EGIS0575_P_WIDTH, EGIS0575_P_HEIGHT,
                               C_W, C_H) < 0)
     {
-      c_erase (work, sizeof *work);
+      egis0575_p_erase (work, sizeof *work);
       free (work);
       return EGIS0575_P_ERROR_ALLOCATION;
     }
@@ -334,13 +110,14 @@ egis0575_p_corner_scores (const Egis0575EImage *image, uint8_t scores[4])
     }
   else
     {
-      c_box (work, work->plane[0], work->plane[1], 1);
-      c_box (work, work->plane[1], work->plane[2], 4);
-      c_local_normalize (work);
-      c_box (work, work->plane[2], work->plane[0], 1);
+      egis0575_p_box (work->integral, work->plane[0], work->plane[1], C_W, C_H, 1);
+      egis0575_p_box (work->integral, work->plane[1], work->plane[2], C_W, C_H, 4);
+      egis0575_p_local_normalize (work->integral, work->plane[1], work->plane[2],
+                                  work->plane[0], C_W, C_H);
+      egis0575_p_box (work->integral, work->plane[2], work->plane[0], C_W, C_H, 1);
       c_coherence (work->plane[0], result);
     }
-  c_erase (work, sizeof *work);
+  egis0575_p_erase (work, sizeof *work);
   free (work);
   memcpy (scores, result, sizeof result);
   return EGIS0575_P_OK;

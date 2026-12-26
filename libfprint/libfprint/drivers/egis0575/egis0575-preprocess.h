@@ -21,6 +21,9 @@
 #define EGIS0575_P_NO_PIXEL -1
 #define EGIS0575_P_BAD_CENTER 2626
 #define EGIS0575_P_MAX_BAD_PIXELS 2678
+#define EGIS0575_P_DETECT_GRID_BYTES 6
+#define EGIS0575_P_VDM_FINGER_THRESHOLD 185
+#define EGIS0575_P_VDM_FINGER_PRESENT 29
 
 #define EGIS0575_P_OK 0
 #define EGIS0575_P_REJECT_MASK 1
@@ -40,6 +43,14 @@ typedef struct
  * a rejected basic mask is still returned. This is not the hardware 85D0 ABI. */
 int egis0575_p_build_bad_mask (const Egis0575EImage frames[EGIS0575_P_CAL_FRAMES],
                              uint8_t *mask, size_t mask_length, uint32_t *bad_count);
+
+/* Pure 0x26 6-byte detect-grid bad-pixel avoidance extracted from 85D0
+ * ([x_start, x_end, x_step, y_start, y_end, y_step]). Shifts y then x with
+ * alternating 0, +1, -1, +2, -2... within 103x52 to avoid mask[y*103+x] == 1;
+ * falls back to {6, 96, 5, 5, 47, 6} when step is 0 or no shift succeeds. */
+int egis0575_p_adjust_detect_grid (const uint8_t *mask, size_t mask_length,
+                                  uint8_t grid[EGIS0575_P_DETECT_GRID_BYTES],
+                                  uint32_t *used_fallback);
 
 /* Explicit host inputs replace the DLL's TLS dependency. Only mask byte 1 is
  * excluded. All-bad input is rejected instead of reproducing division by zero.
@@ -173,6 +184,13 @@ typedef struct
 
 int egis0575_p_quality (const Egis0575EImage *image,
                        Egis0575PQualityResult *result);
+
+/* Offline UMDF 3.7.2.1 78B4 (vdm_finger_check_get): evaluates AD80 directly on
+ * a 103x52 VDM frame and sets *finger_present to 1 when quality > 185 (matching
+ * DLL status 29). quality_out is optional; failure leaves caller data unchanged. */
+int egis0575_p_vdm_finger_check (const Egis0575EImage *vdm,
+                                Egis0575PQualityResult *quality_out,
+                                int *finger_present);
 
 /* Self-contained variant of egis0575_p_profile_apply that computes AD80 via
  * egis0575_p_quality after minimum/invert/optional-corners rather than reading

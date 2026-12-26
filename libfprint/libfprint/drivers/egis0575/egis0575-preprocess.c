@@ -7,45 +7,23 @@
  */
 
 #include "egis0575-preprocess.h"
+#include "egis0575-preprocess-internal.h"
 
 #include <limits.h>
 #include <string.h>
-
-static int
-span_valid (const void *pointer, size_t size)
-{
-  return pointer && size && (uintptr_t) pointer <= UINTPTR_MAX - (size - 1);
-}
-
-static int
-bytes_overlap (const void *a, size_t a_size, const void *b, size_t b_size)
-{
-  uintptr_t aa = (uintptr_t) a, bb = (uintptr_t) b;
-
-  return aa <= bb ? bb - aa < a_size : aa - bb < b_size;
-}
-
-static void
-erase_bytes (void *buffer, size_t size)
-{
-  volatile uint8_t *bytes = buffer;
-
-  while (size--)
-    *bytes++ = 0;
-}
 
 static int
 image_valid (const Egis0575EImage *image)
 {
   size_t bytes;
 
-  if (!span_valid (image, sizeof *image) || !image->data ||
+  if (!egis0575_p_span_valid (image, sizeof *image) || !image->data ||
       image->width <= 0 || image->height <= 0 ||
       image->width > INT_MAX / image->height)
     return 0;
   bytes = (size_t) image->width * (size_t) image->height;
-  return span_valid (image->data, bytes) &&
-         !bytes_overlap (image, sizeof *image, image->data, bytes);
+  return egis0575_p_span_valid (image->data, bytes) &&
+         !egis0575_p_overlap (image, sizeof *image, image->data, bytes);
 }
 
 static int
@@ -53,19 +31,6 @@ sensor_image_valid (const Egis0575EImage *image)
 {
   return image_valid (image) && image->width == EGIS0575_P_WIDTH &&
          image->height == EGIS0575_P_HEIGHT;
-}
-
-static int32_t
-wrapped_i32 (uint32_t value)
-{
-  return value <= INT32_MAX ? (int32_t) value :
-         -1 - (int32_t) (UINT32_MAX - value);
-}
-
-static uint8_t
-saturated_byte (int32_t value)
-{
-  return value <= 0 ? 0 : value >= 255 ? 255 : (uint8_t) value;
 }
 
 /* Pure steps extracted from 85D0; not its hardware return value. */
@@ -77,20 +42,20 @@ egis0575_p_build_bad_mask (const Egis0575EImage frames[EGIS0575_P_CAL_FRAMES],
   uint32_t count = 0;
   size_t frames_bytes = sizeof (Egis0575EImage) * EGIS0575_P_CAL_FRAMES;
 
-  if (!span_valid (frames, frames_bytes) || mask_length != EGIS0575_P_PIXELS ||
-      !span_valid (mask, mask_length) ||
-      bytes_overlap (mask, mask_length, frames, frames_bytes))
+  if (!egis0575_p_span_valid (frames, frames_bytes) || mask_length != EGIS0575_P_PIXELS ||
+      !egis0575_p_span_valid (mask, mask_length) ||
+      egis0575_p_overlap (mask, mask_length, frames, frames_bytes))
     return EGIS0575_P_ERROR_ARGUMENT;
   if (bad_count &&
-      (!span_valid (bad_count, sizeof *bad_count) ||
-       bytes_overlap (bad_count, sizeof *bad_count, mask, mask_length) ||
-       bytes_overlap (bad_count, sizeof *bad_count, frames, frames_bytes)))
+      (!egis0575_p_span_valid (bad_count, sizeof *bad_count) ||
+       egis0575_p_overlap (bad_count, sizeof *bad_count, mask, mask_length) ||
+       egis0575_p_overlap (bad_count, sizeof *bad_count, frames, frames_bytes)))
     return EGIS0575_P_ERROR_ARGUMENT;
   for (int t = 0; t < EGIS0575_P_CAL_FRAMES; t++)
     {
       if (!sensor_image_valid (&frames[t]) ||
-          bytes_overlap (mask, mask_length, frames[t].data, EGIS0575_P_PIXELS) ||
-          (bad_count && bytes_overlap (bad_count, sizeof *bad_count, frames[t].data, EGIS0575_P_PIXELS)))
+          egis0575_p_overlap (mask, mask_length, frames[t].data, EGIS0575_P_PIXELS) ||
+          (bad_count && egis0575_p_overlap (bad_count, sizeof *bad_count, frames[t].data, EGIS0575_P_PIXELS)))
         return EGIS0575_P_ERROR_ARGUMENT;
     }
 
@@ -118,11 +83,96 @@ egis0575_p_build_bad_mask (const Egis0575EImage frames[EGIS0575_P_CAL_FRAMES],
       mask[i] = raw[i] || (i > 0 && raw[i - 1]);
       count += mask[i];
     }
-  erase_bytes (raw, sizeof raw);
+  egis0575_p_erase (raw, sizeof raw);
   if (bad_count)
     *bad_count = count;
   return mask[EGIS0575_P_BAD_CENTER] == 1 || count > EGIS0575_P_MAX_BAD_PIXELS ?
          EGIS0575_P_REJECT_MASK : EGIS0575_P_OK;
+}
+
+/* Pure 0x26 6-byte detect-grid bad-pixel avoidance extracted from 85D0. */
+int
+egis0575_p_adjust_detect_grid (const uint8_t *mask, size_t mask_length,
+                               uint8_t grid[EGIS0575_P_DETECT_GRID_BYTES],
+                               uint32_t *used_fallback)
+{
+  static const uint8_t fallback[EGIS0575_P_DETECT_GRID_BYTES] = {
+    0x06, 0x60, 0x05, 0x05, 0x2F, 0x06,
+  };
+  uint8_t out[EGIS0575_P_DETECT_GRID_BYTES];
+  int x_step, y_step, found = 0;
+
+  if (mask_length != EGIS0575_P_PIXELS ||
+      !egis0575_p_span_valid (mask, mask_length) ||
+      !egis0575_p_span_valid (grid, EGIS0575_P_DETECT_GRID_BYTES) ||
+      egis0575_p_overlap (mask, mask_length, grid, EGIS0575_P_DETECT_GRID_BYTES))
+    return EGIS0575_P_ERROR_ARGUMENT;
+  if (used_fallback &&
+      (!egis0575_p_span_valid (used_fallback, sizeof *used_fallback) ||
+       egis0575_p_overlap (used_fallback, sizeof *used_fallback, mask, mask_length) ||
+       egis0575_p_overlap (used_fallback, sizeof *used_fallback, grid, EGIS0575_P_DETECT_GRID_BYTES)))
+    return EGIS0575_P_ERROR_ARGUMENT;
+
+  memcpy (out, grid, sizeof out);
+  x_step = out[2];
+  y_step = out[5];
+
+  if (x_step != 0 && y_step != 0)
+    {
+      int dx = 0;
+      int x0 = out[0];
+      int x1 = out[1];
+
+      while (x1 < EGIS0575_P_WIDTH && x0 >= 0)
+        {
+          int dy = 0;
+          int y0 = out[3];
+          int y1 = out[4];
+
+          while (y1 < EGIS0575_P_HEIGHT && y0 >= 0)
+            {
+              int collision = 0;
+
+              for (int y = y0; y <= y1; y += y_step)
+                {
+                  const uint8_t *row = mask + (size_t) y * EGIS0575_P_WIDTH;
+
+                  for (int x = x0; x <= x1; x += x_step)
+                    if (row[x] == 1)
+                      {
+                        collision = 1;
+                        break;
+                      }
+                  if (collision)
+                    break;
+                }
+              if (!collision)
+                {
+                  out[0] = (uint8_t) x0;
+                  out[1] = (uint8_t) x1;
+                  out[3] = (uint8_t) y0;
+                  out[4] = (uint8_t) y1;
+                  found = 1;
+                  break;
+                }
+              dy = dy == 0 ? 1 : (dy <= 0 ? -dy + 1 : -dy);
+              y0 = (int) grid[3] + dy;
+              y1 = (int) grid[4] + dy;
+            }
+          if (found)
+            break;
+          dx = dx == 0 ? 1 : (dx <= 0 ? -dx + 1 : -dx);
+          x0 = (int) grid[0] + dx;
+          x1 = (int) grid[1] + dx;
+        }
+    }
+
+  if (!found)
+    memcpy (out, fallback, sizeof out);
+  memcpy (grid, out, sizeof out);
+  if (used_fallback)
+    *used_fallback = found ? 0u : 1u;
+  return EGIS0575_P_OK;
 }
 
 /* Supplied-frame 7D04 logic with explicit native mask/VDM inputs. */
@@ -134,14 +184,14 @@ egis0575_p_statistics (Egis0575EImage *image, const uint8_t *mask,
   Egis0575PStatistics result;
   uint32_t sum = 0;
 
-  if (!span_valid (image, sizeof *image) || !span_valid (statistics, sizeof *statistics) ||
-      mask_length != EGIS0575_P_PIXELS || !span_valid (mask, mask_length) ||
-      bytes_overlap (image, sizeof *image, statistics, sizeof *statistics) ||
-      bytes_overlap (image, sizeof *image, mask, mask_length) ||
-      bytes_overlap (statistics, sizeof *statistics, mask, mask_length) ||
+  if (!egis0575_p_span_valid (image, sizeof *image) || !egis0575_p_span_valid (statistics, sizeof *statistics) ||
+      mask_length != EGIS0575_P_PIXELS || !egis0575_p_span_valid (mask, mask_length) ||
+      egis0575_p_overlap (image, sizeof *image, statistics, sizeof *statistics) ||
+      egis0575_p_overlap (image, sizeof *image, mask, mask_length) ||
+      egis0575_p_overlap (statistics, sizeof *statistics, mask, mask_length) ||
       !sensor_image_valid (image) ||
-      bytes_overlap (image->data, EGIS0575_P_PIXELS, mask, mask_length) ||
-      bytes_overlap (image->data, EGIS0575_P_PIXELS, statistics, sizeof *statistics))
+      egis0575_p_overlap (image->data, EGIS0575_P_PIXELS, mask, mask_length) ||
+      egis0575_p_overlap (image->data, EGIS0575_P_PIXELS, statistics, sizeof *statistics))
     return EGIS0575_P_ERROR_ARGUMENT;
 
   memset (&result, 0, sizeof result);
@@ -196,8 +246,8 @@ egis0575_p_add_offset (Egis0575EImage *image, int32_t offset)
   if (!image_valid (image))
     return EGIS0575_P_ERROR_ARGUMENT;
   for (int i = 0; i < image->width * image->height; i++)
-    image->data[i] = saturated_byte (wrapped_i32 ((uint32_t) image->data[i] +
-                                                  (uint32_t) offset));
+    image->data[i] = egis0575_p_sat_u8 (egis0575_p_i32 ((uint32_t) image->data[i] +
+                                                        (uint32_t) offset));
   return EGIS0575_P_OK;
 }
 
@@ -209,9 +259,9 @@ egis0575_p_contrast_gain (Egis0575EImage *image, int32_t gain16)
     return EGIS0575_P_ERROR_ARGUMENT;
   for (int i = 0; i < image->width * image->height; i++)
     {
-      int32_t value = wrapped_i32 ((uint32_t) gain16 * (255 - image->data[i]) + 8u);
+      int32_t value = egis0575_p_i32 ((uint32_t) gain16 * (255 - image->data[i]) + 8u);
 
-      image->data[i] = 255 - saturated_byte (value / 16);
+      image->data[i] = 255 - egis0575_p_sat_u8 (value / 16);
     }
   return EGIS0575_P_OK;
 }
@@ -220,49 +270,17 @@ egis0575_p_contrast_gain (Egis0575EImage *image, int32_t gain16)
 int
 egis0575_p_otsu (const Egis0575EImage *image, uint8_t *threshold)
 {
-  uint32_t histogram[256] = { 0 };
-  uint32_t count = 0, sum = 0, left_count = 0, left_sum = 0;
-  uint64_t best = 0;
-  uint8_t result = 0;
+  size_t pixels;
 
-  if (!span_valid (image, sizeof *image) || !span_valid (threshold, sizeof *threshold) ||
-      bytes_overlap (image, sizeof *image, threshold, sizeof *threshold) ||
-      !image_valid (image) ||
-      bytes_overlap (image->data, (size_t) image->width * (size_t) image->height,
-                     threshold, sizeof *threshold))
+  if (!egis0575_p_span_valid (image, sizeof *image) ||
+      !egis0575_p_span_valid (threshold, sizeof *threshold) ||
+      egis0575_p_overlap (image, sizeof *image, threshold, sizeof *threshold) ||
+      !image_valid (image))
     return EGIS0575_P_ERROR_ARGUMENT;
-  for (int i = 0; i < image->width * image->height; i++)
-    if (image->data[i] < 240)
-      {
-        uint8_t value = image->data[i];
-
-        histogram[value]++;
-        count++;
-        sum += value;
-      }
-
-  for (int i = 0; i < 256; i++)
-    if (histogram[i])
-      {
-        uint64_t l, r, s, q, score;
-
-        left_count += histogram[i];
-        left_sum += (uint32_t) i * histogram[i];
-        if (!left_count || count == left_count)
-          continue;
-
-        l = (uint64_t) (int64_t) wrapped_i32 (left_count);
-        r = (uint64_t) (int64_t) wrapped_i32 (count - left_count);
-        s = (uint64_t) (int64_t) wrapped_i32 (left_sum);
-        q = (uint64_t) (int64_t) wrapped_i32 (sum - left_sum);
-        score = (s * s * r) / l + (q * q * l) / r - 2u * s * q;
-        if (score > best)
-          {
-            best = score;
-            result = i;
-          }
-      }
-  *threshold = result;
+  pixels = (size_t) image->width * (size_t) image->height;
+  if (egis0575_p_overlap (image->data, pixels, threshold, sizeof *threshold))
+    return EGIS0575_P_ERROR_ARGUMENT;
+  *threshold = egis0575_p_otsu_core (image->data, pixels, 1, NULL, NULL);
   return EGIS0575_P_OK;
 }
 
@@ -273,17 +291,17 @@ egis0575_p_gain (const Egis0575EImage *image, int32_t target, int32_t *gain16)
   uint8_t threshold;
   int status;
 
-  if (!span_valid (image, sizeof *image) || !span_valid (gain16, sizeof *gain16) ||
-      bytes_overlap (image, sizeof *image, gain16, sizeof *gain16) ||
+  if (!egis0575_p_span_valid (image, sizeof *image) ||
+      !egis0575_p_span_valid (gain16, sizeof *gain16) ||
+      egis0575_p_overlap (image, sizeof *image, gain16, sizeof *gain16) ||
       !image_valid (image) ||
-      bytes_overlap (image->data, (size_t) image->width * (size_t) image->height,
-                     gain16, sizeof *gain16))
+      egis0575_p_overlap (image->data, (size_t) image->width * (size_t) image->height,
+                          gain16, sizeof *gain16))
     return EGIS0575_P_ERROR_ARGUMENT;
   status = egis0575_p_otsu (image, &threshold);
   if (status != EGIS0575_P_OK)
     return status;
-  *gain16 = threshold == 255 ? 16 :
-            wrapped_i32 ((255u - (uint32_t) target) << 4) / (255 - threshold);
+  *gain16 = egis0575_p_gain_from_threshold (threshold, target);
   return EGIS0575_P_OK;
 }
 

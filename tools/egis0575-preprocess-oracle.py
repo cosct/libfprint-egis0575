@@ -1951,6 +1951,7 @@ def build_native(source, work, corners=False, repair=False, profiles=False, qual
     repair = repair or profiles
     quality = quality or profiles or select
     paths = {"source": source, "header": source.with_suffix(".h"),
+             "internal_header": source.parent / "egis0575-preprocess-internal.h",
              "engine_source": source.parent / "egis0575-engine.c",
              "engine_header": source.parent / "egis0575-engine.h"}
     if corners:

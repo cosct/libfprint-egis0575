@@ -15,6 +15,7 @@
  */
 
 #include "egis0575-preprocess.h"
+#include "egis0575-preprocess-internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -28,92 +29,6 @@ typedef struct
   uint8_t primary[S_N];
   uint8_t scratch[S_N];
 } FingerWorkspace;
-
-static int32_t
-s_i32 (uint32_t value)
-{
-  if (value <= INT32_MAX)
-    return (int32_t) value;
-  return -1 - (int32_t) (UINT32_MAX - value);
-}
-
-static int
-s_span_valid (const void *pointer, size_t size)
-{
-  return pointer && size && (uintptr_t) pointer <= UINTPTR_MAX - (size - 1);
-}
-
-static int
-s_overlap (const void *a, size_t a_size, const void *b, size_t b_size)
-{
-  uintptr_t aa = (uintptr_t) a, bb = (uintptr_t) b;
-
-  return aa <= bb ? bb - aa < a_size : aa - bb < b_size;
-}
-
-static void
-s_erase (void *buffer, size_t size)
-{
-  volatile uint8_t *bytes = buffer;
-
-  while (size--)
-    *bytes++ = 0;
-}
-
-/* RVA 55CC(a6=1): integer Otsu excluding intensities >= 240, returning
- * threshold and both class means (0 if no split updates the best score). */
-static uint8_t
-s_otsu_below240 (const uint8_t *pixels, uint8_t *high_mean_out, uint8_t *low_mean_out)
-{
-  uint32_t histogram[256] = { 0 };
-  uint32_t total_count = 0, total_sum = 0, left_count = 0, left_sum = 0;
-  uint32_t best_right_sum = 0, best_right_count = 1;
-  uint32_t best_left_sum = 0, best_left_count = 1;
-  uint64_t best = 0;
-  uint8_t threshold = 0;
-
-  for (int i = 0; i < S_N; i++)
-    if (pixels[i] < 240)
-      {
-        histogram[pixels[i]]++;
-        total_count++;
-        total_sum += pixels[i];
-      }
-  for (int i = 0; i < 256; i++)
-    if (histogram[i])
-      {
-        uint32_t right_count, right_sum;
-        uint64_t l, r, s, q, score;
-
-        left_count += histogram[i];
-        left_sum += (uint32_t) i * histogram[i];
-        right_count = total_count - left_count;
-        right_sum = total_sum - left_sum;
-        if (!left_count || !right_count)
-          continue;
-
-        l = (uint64_t) (int64_t) s_i32 (left_count);
-        r = (uint64_t) (int64_t) s_i32 (right_count);
-        s = (uint64_t) (int64_t) s_i32 (left_sum);
-        q = (uint64_t) (int64_t) s_i32 (right_sum);
-        score = (s * s * r) / l + (q * q * l) / r - 2u * s * q;
-        if (score > best)
-          {
-            best = score;
-            threshold = (uint8_t) i;
-            best_right_sum = right_sum;
-            best_right_count = right_count;
-            best_left_sum = left_sum;
-            best_left_count = left_count;
-          }
-      }
-  if (high_mean_out)
-    *high_mean_out = (uint8_t) (best_right_sum / best_right_count);
-  if (low_mean_out)
-    *low_mean_out = (uint8_t) (best_left_sum / best_left_count);
-  s_erase (histogram, sizeof histogram);
-  return threshold;
-}
 
 /* RVA 5358: 3x3 median filter on interior pixels; border pixels unchanged. */
 static void
@@ -189,10 +104,10 @@ s_detect_percentage (const uint8_t *pixels, int32_t *percentage_out)
   if (!work)
     return EGIS0575_P_ERROR_ALLOCATION;
   s_median3x3 (pixels, work->primary);
-  threshold = s_otsu_below240 (work->primary, &high_mean, &low_mean);
+  threshold = egis0575_p_otsu_core (work->primary, S_N, 1, &high_mean, &low_mean);
   if (threshold == 0)
     {
-      s_erase (work, sizeof *work);
+      egis0575_p_erase (work, sizeof *work);
       free (work);
       *percentage_out = EGIS0575_P_DETECT_PCT_NO_SPLIT;
       return EGIS0575_P_OK;
@@ -210,7 +125,7 @@ s_detect_percentage (const uint8_t *pixels, int32_t *percentage_out)
     if (work->primary[i] < threshold)
       count++;
 
-  s_erase (work, sizeof *work);
+  egis0575_p_erase (work, sizeof *work);
   free (work);
   *percentage_out = 100 * count / S_N;
   return EGIS0575_P_OK;
@@ -316,7 +231,7 @@ s_ridge_bands (const uint8_t *pixels)
   int32_t total = 0;
   int thresholds[2];
 
-  (void) s_otsu_below240 (pixels, &high_mean, &low_mean);
+  (void) egis0575_p_otsu_core (pixels, S_N, 1, &high_mean, &low_mean);
   spread = (uint8_t) (high_mean - low_mean);
   t1 = 18;
   if (spread != 0)
@@ -351,14 +266,14 @@ egis0575_p_finger_check (const Egis0575EImage *image,
   Egis0575PFingerCheck computed;
   int status;
 
-  if (!s_span_valid (image, sizeof *image) || !s_span_valid (result, sizeof *result) ||
-      s_overlap (image, sizeof *image, result, sizeof *result) ||
+  if (!egis0575_p_span_valid (image, sizeof *image) || !egis0575_p_span_valid (result, sizeof *result) ||
+      egis0575_p_overlap (image, sizeof *image, result, sizeof *result) ||
       (compute_percentage != 0 && compute_percentage != 1))
     return EGIS0575_P_ERROR_ARGUMENT;
   if (image->width != S_W || image->height != S_H ||
-      !s_span_valid (image->data, S_N) ||
-      s_overlap (image, sizeof *image, image->data, S_N) ||
-      s_overlap (result, sizeof *result, image->data, S_N))
+      !egis0575_p_span_valid (image->data, S_N) ||
+      egis0575_p_overlap (image, sizeof *image, image->data, S_N) ||
+      egis0575_p_overlap (result, sizeof *result, image->data, S_N))
     return EGIS0575_P_ERROR_ARGUMENT;
 
   memset (&computed, 0, sizeof computed);
@@ -370,7 +285,7 @@ egis0575_p_finger_check (const Egis0575EImage *image,
     }
   computed.ridge_bands = s_ridge_bands (image->data);
   memcpy (result, &computed, sizeof computed);
-  s_erase (&computed, sizeof computed);
+  egis0575_p_erase (&computed, sizeof computed);
   return EGIS0575_P_OK;
 }
 
@@ -388,7 +303,7 @@ egis0575_p_select_clear (Egis0575PSelectState *state)
 {
   if (!state)
     return;
-  s_erase (state, sizeof *state);
+  egis0575_p_erase (state, sizeof *state);
 }
 
 static int
@@ -399,17 +314,17 @@ s_select_arguments_valid (const Egis0575PSelectState *state,
   const void *storage[4];
   const size_t sizes[4] = { sizeof *state, sizeof *frame, sizeof *outcome, S_N };
 
-  if (!s_span_valid (state, sizeof *state) ||
-      !s_span_valid (frame, sizeof *frame) ||
-      !s_span_valid (outcome, sizeof *outcome) ||
-      s_overlap (state, sizeof *state, frame, sizeof *frame) ||
-      s_overlap (state, sizeof *state, outcome, sizeof *outcome) ||
-      s_overlap (frame, sizeof *frame, outcome, sizeof *outcome))
+  if (!egis0575_p_span_valid (state, sizeof *state) ||
+      !egis0575_p_span_valid (frame, sizeof *frame) ||
+      !egis0575_p_span_valid (outcome, sizeof *outcome) ||
+      egis0575_p_overlap (state, sizeof *state, frame, sizeof *frame) ||
+      egis0575_p_overlap (state, sizeof *state, outcome, sizeof *outcome) ||
+      egis0575_p_overlap (frame, sizeof *frame, outcome, sizeof *outcome))
     return 0;
   if ((state->stage != EGIS0575_P_SELECT_STAGE_DOWN &&
        state->stage != EGIS0575_P_SELECT_STAGE_BEST) ||
       frame->width != S_W || frame->height != S_H ||
-      !s_span_valid (frame->data, S_N))
+      !egis0575_p_span_valid (frame->data, S_N))
     return 0;
 
   storage[0] = state;
@@ -418,7 +333,7 @@ s_select_arguments_valid (const Egis0575PSelectState *state,
   storage[3] = frame->data;
   for (size_t i = 0; i < 4; i++)
     for (size_t j = i + 1; j < 4; j++)
-      if (s_overlap (storage[i], sizes[i], storage[j], sizes[j]))
+      if (egis0575_p_overlap (storage[i], sizes[i], storage[j], sizes[j]))
         return 0;
   return 1;
 }
@@ -555,10 +470,10 @@ egis0575_p_select_step (Egis0575PSelectState *state,
   *outcome = result_outcome;
 
 out:
-  s_erase (working.data, S_N);
+  egis0575_p_erase (working.data, S_N);
   free (working.data);
-  s_erase (&next, sizeof next);
-  s_erase (&quality, sizeof quality);
-  s_erase (&working, sizeof working);
+  egis0575_p_erase (&next, sizeof next);
+  egis0575_p_erase (&quality, sizeof quality);
+  egis0575_p_erase (&working, sizeof working);
   return status;
 }

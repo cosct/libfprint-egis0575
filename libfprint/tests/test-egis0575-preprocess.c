@@ -517,6 +517,79 @@ test_dll_bands (void)
   g_assert_cmpuint (threshold, ==, 64);
 }
 
+static void
+test_detect_grid_adjust (void)
+{
+  static const uint8_t fallback[EGIS0575_P_DETECT_GRID_BYTES] = {
+    0x06, 0x60, 0x05, 0x05, 0x2F, 0x06,
+  };
+  uint8_t mask[EGIS0575_P_PIXELS];
+  uint8_t grid[EGIS0575_P_DETECT_GRID_BYTES];
+  uint32_t used_fallback = 99;
+
+  /* Clean mask leaves the grid unchanged. */
+  memset (mask, 0, sizeof mask);
+  memcpy (grid, (uint8_t[]){ 6, 96, 6, 5, 47, 6 }, sizeof grid);
+  g_assert_cmpint (egis0575_p_adjust_detect_grid (mask, sizeof mask, grid, &used_fallback), ==,
+                   EGIS0575_P_OK);
+  g_assert_cmpuint (used_fallback, ==, 0);
+  g_assert_cmpmem (grid, sizeof grid, ((uint8_t[]){ 6, 96, 6, 5, 47, 6 }), sizeof grid);
+
+  /* Single bad pixel at (6, 5) forces y shift +1 -> y=6..48. */
+  mask[5 * EGIS0575_P_WIDTH + 6] = 1;
+  g_assert_cmpint (egis0575_p_adjust_detect_grid (mask, sizeof mask, grid, &used_fallback), ==,
+                   EGIS0575_P_OK);
+  g_assert_cmpuint (used_fallback, ==, 0);
+  g_assert_cmpmem (grid, sizeof grid, ((uint8_t[]){ 6, 96, 6, 6, 48, 6 }), sizeof grid);
+
+  /* Blocking y=5 and y=6 at x=6 forces alternating y shift -1 -> y=4..46. */
+  mask[6 * EGIS0575_P_WIDTH + 6] = 1;
+  memcpy (grid, (uint8_t[]){ 6, 96, 6, 5, 47, 6 }, sizeof grid);
+  g_assert_cmpint (egis0575_p_adjust_detect_grid (mask, sizeof mask, grid, &used_fallback), ==,
+                   EGIS0575_P_OK);
+  g_assert_cmpuint (used_fallback, ==, 0);
+  g_assert_cmpmem (grid, sizeof grid, ((uint8_t[]){ 6, 96, 6, 4, 46, 6 }), sizeof grid);
+
+  /* Blocking all rows at x=6 forces outer x shift +1 -> x=7..97, y=5..47. */
+  for (int y = 0; y < EGIS0575_P_HEIGHT; y++)
+    mask[y * EGIS0575_P_WIDTH + 6] = 1;
+  memcpy (grid, (uint8_t[]){ 6, 96, 6, 5, 47, 6 }, sizeof grid);
+  g_assert_cmpint (egis0575_p_adjust_detect_grid (mask, sizeof mask, grid, &used_fallback), ==,
+                   EGIS0575_P_OK);
+  g_assert_cmpuint (used_fallback, ==, 0);
+  g_assert_cmpmem (grid, sizeof grid, ((uint8_t[]){ 7, 97, 6, 5, 47, 6 }), sizeof grid);
+
+  /* Zero x_step or y_step triggers DLL fallback {6, 96, 5, 5, 47, 6}. */
+  memset (mask, 0, sizeof mask);
+  memcpy (grid, (uint8_t[]){ 10, 80, 0, 5, 47, 6 }, sizeof grid);
+  g_assert_cmpint (egis0575_p_adjust_detect_grid (mask, sizeof mask, grid, &used_fallback), ==,
+                   EGIS0575_P_OK);
+  g_assert_cmpuint (used_fallback, ==, 1);
+  g_assert_cmpmem (grid, sizeof grid, fallback, sizeof fallback);
+
+  /* All-bad mask exhausts search and writes fallback; used_fallback==NULL is allowed. */
+  memset (mask, 1, sizeof mask);
+  memcpy (grid, (uint8_t[]){ 6, 96, 6, 5, 47, 6 }, sizeof grid);
+  g_assert_cmpint (egis0575_p_adjust_detect_grid (mask, sizeof mask, grid, NULL), ==, EGIS0575_P_OK);
+  g_assert_cmpmem (grid, sizeof grid, fallback, sizeof fallback);
+
+  /* Invalid arguments / overlap leave caller storage untouched. */
+  memcpy (grid, (uint8_t[]){ 1, 2, 3, 4, 5, 6 }, sizeof grid);
+  used_fallback = 77;
+  g_assert_cmpint (egis0575_p_adjust_detect_grid (NULL, sizeof mask, grid, &used_fallback), ==,
+                   EGIS0575_P_ERROR_ARGUMENT);
+  g_assert_cmpint (egis0575_p_adjust_detect_grid (mask, sizeof mask - 1, grid, &used_fallback), ==,
+                   EGIS0575_P_ERROR_ARGUMENT);
+  g_assert_cmpint (egis0575_p_adjust_detect_grid (mask, sizeof mask, NULL, &used_fallback), ==,
+                   EGIS0575_P_ERROR_ARGUMENT);
+  g_assert_cmpint (egis0575_p_adjust_detect_grid (mask, sizeof mask, mask, &used_fallback), ==,
+                   EGIS0575_P_ERROR_ARGUMENT);
+  g_assert_cmpint (egis0575_p_adjust_detect_grid (mask, sizeof mask, grid, (uint32_t *) grid), ==,
+                   EGIS0575_P_ERROR_ARGUMENT);
+  g_assert_cmpmem (grid, sizeof grid, ((uint8_t[]){ 1, 2, 3, 4, 5, 6 }), sizeof grid);
+  g_assert_cmpuint (used_fallback, ==, 77);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -533,6 +606,7 @@ main (int argc, char **argv)
   g_test_add_func ("/egis0575/preprocess/mask/count-boundary", test_mask_count_boundary);
   g_test_add_func ("/egis0575/preprocess/mask/all-bad", test_mask_all_bad);
   g_test_add_func ("/egis0575/preprocess/mask/arguments", test_mask_arguments);
+  g_test_add_func ("/egis0575/preprocess/mask/detect-grid", test_detect_grid_adjust);
   g_test_add_data_func ("/egis0575/preprocess/statistics/fill", GINT_TO_POINTER (0), test_statistics);
   g_test_add_data_func ("/egis0575/preprocess/statistics/subtract", GINT_TO_POINTER (1), test_statistics);
   g_test_add_func ("/egis0575/preprocess/statistics/wrap", test_statistics_wrap);

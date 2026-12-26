@@ -542,6 +542,58 @@ test_profile_measured_composition (void)
     }
 }
 
+static void
+test_vdm_finger_check (void)
+{
+  GuardedFrame frame;
+  Egis0575EImage image = { W, H, frame.data };
+  Egis0575PQualityResult q, q_before;
+  int present = -1;
+
+  /* Clean/flat VDM (quality == 0 <= 185) reports no finger present. */
+  frame_init (&frame, 128);
+  memset (&q, 0xa5, sizeof q);
+  g_assert_cmpint (egis0575_p_vdm_finger_check (&image, &q, &present), ==, EGIS0575_P_OK);
+  g_assert_cmpint (present, ==, 0);
+  g_assert_cmpint (q.quality, <=, EGIS0575_P_VDM_FINGER_THRESHOLD);
+  assert_frame_guards (&frame);
+
+  /* High-coherence textured frame (quality == 256 > 185) reports finger present. */
+  fill_corner_contrast (frame.data);
+  present = -1;
+  g_assert_cmpint (egis0575_p_vdm_finger_check (&image, &q, &present), ==, EGIS0575_P_OK);
+  g_assert_cmpint (present, ==, 1);
+  g_assert_cmpint (q.quality, >, EGIS0575_P_VDM_FINGER_THRESHOLD);
+  /* quality_out == NULL is accepted. */
+  present = -1;
+  g_assert_cmpint (egis0575_p_vdm_finger_check (&image, NULL, &present), ==, EGIS0575_P_OK);
+  g_assert_cmpint (present, ==, 1);
+  assert_frame_guards (&frame);
+
+  /* Invalid arguments / aliases leave caller outputs untouched. */
+  memset (&q, 0x5a, sizeof q);
+  memcpy (&q_before, &q, sizeof q_before);
+  present = 77;
+  g_assert_cmpint (egis0575_p_vdm_finger_check (NULL, &q, &present), ==, EGIS0575_P_ERROR_ARGUMENT);
+  g_assert_cmpint (egis0575_p_vdm_finger_check (&image, &q, NULL), ==, EGIS0575_P_ERROR_ARGUMENT);
+  g_assert_cmpint (egis0575_p_vdm_finger_check (&image, (void *) &present, &present), ==,
+                   EGIS0575_P_ERROR_ARGUMENT);
+  g_assert_cmpint (egis0575_p_vdm_finger_check (&image, &q, (int *) frame.data), ==,
+                   EGIS0575_P_ERROR_ARGUMENT);
+  g_assert_cmpmem (&q, sizeof q, &q_before, sizeof q_before);
+  g_assert_cmpint (present, ==, 77);
+
+  /* Allocation failure leaves caller outputs untouched and leaks nothing. */
+  allocation_count = 0;
+  allocation_fail_at = 1;
+  g_assert_cmpint (egis0575_p_vdm_finger_check (&image, &q, &present), ==,
+                   EGIS0575_P_ERROR_ALLOCATION);
+  allocation_fail_at = 0;
+  g_assert_cmpmem (&q, sizeof q, &q_before, sizeof q_before);
+  g_assert_cmpint (present, ==, 77);
+  g_assert_cmpuint (live_allocations, ==, 0);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -569,5 +621,7 @@ main (int argc, char **argv)
                    test_allocation_failures);
   g_test_add_func ("/egis0575/preprocess/quality/profile-measured-composition",
                    test_profile_measured_composition);
+  g_test_add_func ("/egis0575/preprocess/quality/vdm-finger-check",
+                   test_vdm_finger_check);
   return g_test_run ();
 }

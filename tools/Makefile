@@ -60,7 +60,9 @@ egis0575-replay: egis0575-replay.c $(REPLAY_SRCS) \
 	      $(REPLAY_SRCS) $(GLIBLD) -lm
 
 # Optional v7 replay with the build tree's real NBIS gate and pixman resize.
-# Link only the needed objects from the static archives. No installed driver.
+# Relink on each request: changing BUILD can select older archives and a
+# different runtime library path without changing any source timestamps.
+.PHONY: egis0575-replay-nbis
 egis0575-replay-nbis: egis0575-replay.c $(FPLIB)/libfprint-drivers.a \
                       $(FPLIB)/libfprint-private.a $(NBISLIB) $(FPLIB)/libfprint-2.so
 	$(CC) $(CFLAGS) -DEGIS0575_REPLAY_NBIS -I$(DRV) -I$(FPLIB) -I$(BUILD) \
@@ -68,7 +70,7 @@ egis0575-replay-nbis: egis0575-replay.c $(FPLIB)/libfprint-drivers.a \
 	      -o $@ $^ -Wl,-rpath,$(FPLIB) $(shell pkg-config --libs gio-unix-2.0 gusb pixman-1) -lm
 
 $(NBISLIB):
-	@echo "缺少 $(NBISLIB)——先构建 libfprint（见文件头注释）" >&2; exit 1
+	@test -f "$@" || { echo "缺少 $@——先构建 libfprint（见文件头注释）" >&2; exit 1; }
 
 eval_bz3: eval_bz3.c $(NBISLIB)
 	$(CC) $(CFLAGS) $(addprefix -I,$(NBISINC)) $(GLIBCF) -o $@ eval_bz3.c \

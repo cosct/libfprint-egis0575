@@ -185,14 +185,16 @@ typedef enum
   EGIS0575_CAL_VALID_VDM_ONLY,
 } Egis0575CalibrationValidity;
 
-/* Local VDM provenance, not a full Windows calibration cache: neither its
- * scalar parameters nor bad-pixel mask are available. Generations identify
- * host-side blocks and successful uploads, not firmware revisions. */
+/* Local VDM provenance plus the verified 62 67 03 fill_mean scalar (calib[0x14FA]),
+ * not a full Windows calibration cache: the remaining 12 scalars and bad-pixel mask
+ * are not collected here. Generations identify host-side blocks and successful uploads. */
 typedef struct
 {
   Egis0575CalibrationSource   source;
   Egis0575CalibrationValidity validity;
   guint64                     generation;
+  guint8                      fill_mean;
+  gboolean                    fill_mean_valid;
 } Egis0575CalibrationBlockState;
 
 typedef struct
@@ -202,6 +204,8 @@ typedef struct
   guint64                       data_generation;
   guint64                       upload_generation;
   guint64                       uploaded_data_generation; /* zero after release, before a valid 73 ACK */
+  guint8                        pending_fill_mean;
+  gboolean                      pending_fill_mean_valid;
 } Egis0575CalibrationState;
 
 /* Struct to share data across lifecycle */
@@ -227,6 +231,8 @@ struct _FpDeviceEgis0575
   gint64        pgm_debug_last_capture_time;
 
   guint8       *background;
+  guint16      *background_sum;              /* Q-scaled idle sum (up to EGIS0575_BG_AVG_WINDOW frames) */
+  guint         background_samples;          /* accumulated idle frames in background_sum (0..WINDOW) */
   guint         background_warmup_remaining; /* idle frames still to grab as baseline */
   gint64        background_warmup_started_at; /* bounded wait for a trustworthy idle baseline */
 
@@ -505,9 +511,17 @@ calibration_clear_active (FpDeviceEgis0575 *self)
 }
 
 static void
+calibration_clear_pending_fill_mean (FpDeviceEgis0575 *self)
+{
+  self->cal_state.pending_fill_mean = 0;
+  self->cal_state.pending_fill_mean_valid = FALSE;
+}
+
+static void
 calibration_clear_cached (FpDeviceEgis0575 *self)
 {
   calibration_clear_active (self);
+  calibration_clear_pending_fill_mean (self);
   calibration_block_clear (&self->last_session_cal);
   memset (&self->cal_state.last_good, 0, sizeof (self->cal_state.last_good));
 }
@@ -538,6 +552,7 @@ stash_calibration (FpDeviceEgis0575 *self)
       self->cal_state.last_good = self->cal_state.active;
     }
   calibration_clear_active (self);
+  calibration_clear_pending_fill_mean (self);
 }
 
 /* Watchdog check + full recovery path. Called from the idle (no-finger)
@@ -612,6 +627,11 @@ sensor_health_watchdog (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer, FpiSsm
  * arming detection. A client can request verify with a finger already down;
  * initial frames are not automatically trustworthy background samples. */
 #define EGIS0575_BACKGROUND_WARMUP_FRAMES            3
+
+/* Average consecutive idle frames up to this window, then track slow thermal
+ * drift with a 1/WINDOW fixed-point EMA to suppress per-frame thermal noise
+ * while preserving fixed-pattern background subtraction. */
+#define EGIS0575_BG_AVG_WINDOW                       4
 
 /* Background refresh heuristic: historical samples had idle std < 10
  * (max 9.9) and structured press std >= 10.1 (p50 ~42). Reuse that gate at
@@ -1002,9 +1022,17 @@ feedback_teach (FpDeviceEgis0575 *self, GBytes *enrolled_id,
 }
 
 static void
-clear_background (FpDeviceEgis0575 *self)
+clear_background_samples (FpDeviceEgis0575 *self)
 {
   g_clear_pointer (&self->background, g_free);
+  g_clear_pointer (&self->background_sum, g_free);
+  self->background_samples = 0;
+}
+
+static void
+clear_background (FpDeviceEgis0575 *self)
+{
+  clear_background_samples (self);
   self->background_warmup_started_at = 0;
 }
 
@@ -1084,9 +1112,15 @@ press_settled (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer, gint64 elapsed)
 
 /* Every refresh, including startup and stuck-presence recovery, must satisfy
  * the same idle gate. Never subtract a held finger's structure from later
- * probes: the resulting negative ridge ghost is not independent evidence. */
+ * probes: the resulting negative ridge ghost is not independent evidence.
+ * Average consecutive low-spread idle frames up to EGIS0575_BG_AVG_WINDOW and
+ * then smooth with a 1/WINDOW fixed-point EMA to reduce single-frame thermal
+ * noise; stuck-presence recovery passes replace=TRUE to snap immediately to
+ * the new drifted baseline. */
 static gboolean
-update_warm_background (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer)
+update_warm_background_mode (FpDeviceEgis0575 *self,
+                             FpiUsbTransfer   *transfer,
+                             gboolean          replace)
 {
   if (transfer->actual_length != EGIS0575_IMGSIZE || frame_is_uniform (transfer) ||
       !(frame_pixel_std (transfer) < EGIS0575_BG_UPDATE_MAX_STD))
@@ -1094,8 +1128,45 @@ update_warm_background (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer)
 
   if (!self->background)
     self->background = g_malloc (EGIS0575_IMGSIZE);
-  memcpy (self->background, transfer->buffer, EGIS0575_IMGSIZE);
+  if (!self->background_sum)
+    self->background_sum = g_malloc (EGIS0575_IMGSIZE * sizeof (*self->background_sum));
+
+  if (replace || self->background_samples == 0)
+    {
+      for (guint i = 0; i < EGIS0575_IMGSIZE; i++)
+        self->background_sum[i] = transfer->buffer[i];
+      self->background_samples = 1;
+      memcpy (self->background, transfer->buffer, EGIS0575_IMGSIZE);
+      return TRUE;
+    }
+
+  if (self->background_samples < EGIS0575_BG_AVG_WINDOW)
+    {
+      guint n = ++self->background_samples;
+
+      for (guint i = 0; i < EGIS0575_IMGSIZE; i++)
+        {
+          self->background_sum[i] += transfer->buffer[i];
+          self->background[i] = (guint8) ((self->background_sum[i] + n / 2) / n);
+        }
+      return TRUE;
+    }
+
+  for (guint i = 0; i < EGIS0575_IMGSIZE; i++)
+    {
+      guint prev = (self->background_sum[i] + (EGIS0575_BG_AVG_WINDOW / 2)) / EGIS0575_BG_AVG_WINDOW;
+      guint next_sum = (guint) self->background_sum[i] - prev + transfer->buffer[i];
+
+      self->background_sum[i] = (guint16) next_sum;
+      self->background[i] = (guint8) ((next_sum + (EGIS0575_BG_AVG_WINDOW / 2)) / EGIS0575_BG_AVG_WINDOW);
+    }
   return TRUE;
+}
+
+static gboolean
+update_warm_background (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer)
+{
+  return update_warm_background_mode (self, transfer, FALSE);
 }
 
 static void
@@ -2534,7 +2605,7 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
         }
       else
         {
-          g_clear_pointer (&self->background, g_free);
+          clear_background_samples (self);
           self->background_warmup_remaining = EGIS0575_BACKGROUND_WARMUP_FRAMES;
           fp_dbg ("Background warmup: waiting for nonuniform idle frames; remove the finger");
         }
@@ -2629,7 +2700,7 @@ save_img (FpiUsbTransfer *transfer, FpDevice *dev)
        * a drifted baseline; time alone cannot authorize a background refresh. */
       if (g_get_monotonic_time () - self->waiting_for_lift_since >
           EGIS0575_PHANTOM_LIFT_TIMEOUT_MS * 1000 &&
-          update_warm_background (self, transfer))
+          update_warm_background_mode (self, transfer, TRUE))
         {
           fp_warn ("Finger reported present for >%d ms; refreshing from low-spread idle data",
                    EGIS0575_PHANTOM_LIFT_TIMEOUT_MS);
@@ -3234,6 +3305,16 @@ cal_packet_ssm_resp_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_d
       return;
     }
 
+  /* UMDF 3.7.2.1 76EC -> 9108 -> 8100: calib[0x14FA] (fill_mean) is resp[9]
+   * of the validated 10-byte 62 67 03 read in CAL_PHASE_3[0]. Stage it here
+   * and commit to cal_state.active only when SM_CAL_CHECK accepts the read. */
+  if (self->cal_pkt_array == EGIS0575_CAL_PHASE_3_PACKETS &&
+      self->cal_pkt_index == 0 && transfer->actual_length >= 10)
+    {
+      self->cal_state.pending_fill_mean = transfer->buffer[9];
+      self->cal_state.pending_fill_mean_valid = TRUE;
+    }
+
   self->cal_pkt_index++;
   fpi_ssm_next_state (transfer->ssm);
 }
@@ -3425,7 +3506,10 @@ cal_block_read_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, 
     {
       if (error || !packet_response_is_valid (&EGIS0575_CAL_READ_REQ_PACKET,
                                               transfer->buffer, transfer->actual_length))
-        calibration_clear_active (self);
+        {
+          calibration_clear_active (self);
+          calibration_clear_pending_fill_mean (self);
+        }
       g_clear_error (&error);
       fpi_ssm_jump_to_state (transfer->ssm, SM_DONE);
       return;
@@ -3437,7 +3521,10 @@ cal_block_read_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, 
   /* The transfer does not own this buffer. A near-complete partial read can
    * pass the tail heuristic, but must never replace the previous fallback. */
   if (error)
-    calibration_clear_active (self);
+    {
+      calibration_clear_active (self);
+      calibration_clear_pending_fill_mean (self);
+    }
 
   fpi_ssm_usb_transfer_cb (transfer, dev, user_data, error);
 }
@@ -3809,6 +3896,7 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
     {
     case SM_CAL_START:
       agc_reset_state (self);
+      calibration_clear_pending_fill_mean (self);
       if (self->stop)
         {
           fpi_ssm_jump_to_state (ssm, SM_DONE);
@@ -3905,6 +3993,7 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
        * and continue with the 97 reset + upload half of the chain. */
       if (self->cal_recovery_adopted)
         {
+          calibration_clear_pending_fill_mean (self);
           fpi_ssm_jump_to_state (ssm, SM_PRE_RESET);
           break;
         }
@@ -3953,6 +4042,7 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
                      self->calibration[0], self->calibration[1], self->calibration[2],
                      self->calibration[3], self->calibration[4], self->calibration[5]);
             calibration_clear_active (self);
+            calibration_clear_pending_fill_mean (self);
 
             /* Same stop rule as cal_status_poll_cb: never arm delayed
              * re-reads while winding down. */
@@ -4030,6 +4120,12 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
           }
 
         self->cal_state.active.source = EGIS0575_CAL_SOURCE_SENSOR;
+        if (self->cal_state.pending_fill_mean_valid)
+          {
+            self->cal_state.active.fill_mean = self->cal_state.pending_fill_mean;
+            self->cal_state.active.fill_mean_valid = TRUE;
+          }
+        calibration_clear_pending_fill_mean (self);
         calibration_mark_vdm_valid (self);
         fp_dbg ("Calibration block read OK");
         fpi_ssm_next_state (ssm);

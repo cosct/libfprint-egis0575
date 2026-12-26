@@ -1545,6 +1545,91 @@ test_cal_packet_stop_priority (gconstpointer data)
   g_assert_no_error (result.error);
 }
 
+static void
+test_cal_phase3_fill_mean_lifecycle (void)
+{
+  g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  ResponseResult result = { 0 };
+  FpiSsm *ssm = new_response_ssm (self, PACKET_SSM_RESP, &result);
+  guchar resp10[10] = { 'S', 'I', 'G', 'E', 0x00, 0x11, 0x01, 0x22, 0x33, 0x7A };
+
+  reset_test_usb ();
+  self->cal_pkt_array = EGIS0575_CAL_PHASE_3_PACKETS;
+  self->cal_pkt_len = EGIS0575_CAL_PHASE_3_PACKETS_LENGTH;
+  self->cal_pkt_index = 0;
+  cal_packet_ssm_run_state (ssm, FP_DEVICE (self));
+  g_assert_nonnull (usb.pending);
+  g_assert_cmpint (usb.pending->length, ==, 10);
+  memcpy (usb.pending->buffer, resp10, sizeof resp10);
+  complete_test_transfer_length (sizeof resp10, NULL);
+  g_assert_true (self->cal_state.pending_fill_mean_valid);
+  g_assert_cmpuint (self->cal_state.pending_fill_mean, ==, 0x7A);
+  g_assert_false (self->cal_state.active.fill_mean_valid);
+
+  /* SM_CAL_READ_RESP clears active but must preserve pending_fill_mean for SM_CAL_CHECK. */
+  calibration_clear_active (self);
+  g_assert_true (self->cal_state.pending_fill_mean_valid);
+  g_assert_cmpuint (self->cal_state.pending_fill_mean, ==, 0x7A);
+
+  /* Valid SM_CAL_CHECK commits pending_fill_mean into active and clears pending. */
+  self->calibration = g_malloc0 (EGIS0575_IMGSIZE);
+  for (int i = 0; i < EGIS0575_IMGSIZE; i++)
+    self->calibration[i] = (guint8) ((i * 7 + 3) & 0xff);
+  {
+    ResponseResult check_result = { 0 };
+    FpiSsm *check_ssm = new_response_ssm (self, SM_CAL_CHECK, &check_result);
+
+    ssm_run_state (check_ssm, FP_DEVICE (self));
+    g_assert_no_error (check_result.error);
+    g_assert_true (self->cal_state.active.fill_mean_valid);
+    g_assert_cmpuint (self->cal_state.active.fill_mean, ==, 0x7A);
+    g_assert_false (self->cal_state.pending_fill_mean_valid);
+    fpi_ssm_free (check_ssm);
+  }
+
+  /* stash_calibration moves active.fill_mean into last_good and clears active. */
+  stash_calibration (self);
+  g_assert_false (self->cal_state.active.fill_mean_valid);
+  g_assert_true (self->cal_state.last_good.fill_mean_valid);
+  g_assert_cmpuint (self->cal_state.last_good.fill_mean, ==, 0x7A);
+
+  /* Broken calibration block clears pending_fill_mean instead of committing it. */
+  self->cal_state.pending_fill_mean = 0x55;
+  self->cal_state.pending_fill_mean_valid = TRUE;
+  self->calibration = g_malloc (EGIS0575_IMGSIZE);
+  memset (self->calibration, 0x3f, EGIS0575_IMGSIZE);
+  self->stop = FALSE;
+  self->cal_read_recoveries = 0;
+  {
+    ResponseResult broken_result = { 0 };
+    FpiSsm *broken_ssm = new_response_ssm (self, SM_CAL_CHECK, &broken_result);
+
+    g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_WARNING, "*Calibration block broken*");
+    g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_WARNING, "*Recovering: immediate re-read*");
+    ssm_run_state (broken_ssm, FP_DEVICE (self));
+    g_test_assert_expected_messages ();
+    g_assert_false (self->cal_state.pending_fill_mean_valid);
+    g_assert_false (self->cal_state.active.fill_mean_valid);
+    fpi_ssm_cancel_delayed_state_change (broken_ssm);
+    fpi_ssm_free (broken_ssm);
+  }
+
+  /* Stopping mid-calibration also clears any staged fill_mean at reset_action_state. */
+  self->cal_state.pending_fill_mean = 0x33;
+  self->cal_state.pending_fill_mean_valid = TRUE;
+  reset_action_state (self);
+  g_assert_false (self->cal_state.pending_fill_mean_valid);
+
+  /* calibration_clear_cached clears both active, pending and last_good fill_mean. */
+  self->cal_state.pending_fill_mean = 0x44;
+  self->cal_state.pending_fill_mean_valid = TRUE;
+  calibration_clear_cached (self);
+  g_assert_false (self->cal_state.pending_fill_mean_valid);
+  g_assert_false (self->cal_state.active.fill_mean_valid);
+  g_assert_false (self->cal_state.last_good.fill_mean_valid);
+  fpi_ssm_free (ssm);
+}
+
 /* These frames contain deterministic random descriptors, not biometric data. */
 static void
 synthetic_features (Egis0575MFeatureSet *set, guint32 seed)
@@ -1947,6 +2032,75 @@ test_background_refresh_guards (void)
   save_img (&transfer, FP_DEVICE (self));
   g_assert_true (self->waiting_for_lift);
   g_assert_cmpuint (self->background[0], ==, 99);
+}
+
+static void
+test_background_averaging_and_recovery (void)
+{
+  g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  g_autoptr(FpiSsm) ssm = new_test_ssm (self, SM_RESP);
+  guint8 raw[EGIS0575_IMGSIZE];
+  FpiUsbTransfer transfer = { .buffer = raw, .actual_length = sizeof raw, .ssm = ssm };
+
+  /* Frames 1..4 accumulate exact rounded integer means. */
+  const guint8 bases[4] = { 120, 124, 128, 132 };
+  const guint8 expected[4] = { 120, 122, 124, 126 };
+  for (guint step = 0; step < 4; step++)
+    {
+      for (guint i = 0; i < sizeof raw; i++)
+        raw[i] = bases[step] + (guint8) (i % 3);
+      g_assert_true (update_warm_background (self, &transfer));
+      g_assert_cmpuint (self->background_samples, ==, step + 1);
+      g_assert_cmpuint (self->background[0], ==, expected[step]);
+      g_assert_cmpuint (self->background[1], ==, expected[step] + 1);
+      g_assert_cmpuint (self->background[2], ==, expected[step] + 2);
+    }
+
+  /* Frame 5 uses the 1/WINDOW fixed-point EMA (504 - 126 + 134 = 512 -> 128). */
+  for (guint i = 0; i < sizeof raw; i++)
+    raw[i] = 134 + (guint8) (i % 3);
+  g_assert_true (update_warm_background (self, &transfer));
+  g_assert_cmpuint (self->background_samples, ==, EGIS0575_BG_AVG_WINDOW);
+  g_assert_cmpuint (self->background[0], ==, 128);
+  g_assert_cmpuint (self->background[1], ==, 129);
+
+  /* Rejected structured frame leaves background and accumulator untouched. */
+  for (guint i = 0; i < sizeof raw; i++)
+    raw[i] = 60 + (guint8) ((i % 5) * 30);
+  g_assert_false (update_warm_background (self, &transfer));
+  g_assert_cmpuint (self->background_samples, ==, EGIS0575_BG_AVG_WINDOW);
+  g_assert_cmpuint (self->background[0], ==, 128);
+
+  /* Stuck-presence recovery snaps immediately to a drifted low-spread idle frame
+   * (intensity 80..82 stays within raw_finger_pixels while drifting >15 from 128). */
+  for (guint i = 0; i < sizeof raw; i++)
+    raw[i] = 80 + (guint8) (i % 3);
+  self->waiting_for_lift = TRUE;
+  self->waiting_for_lift_since = g_get_monotonic_time () -
+                                 (EGIS0575_PHANTOM_LIFT_TIMEOUT_MS + 1) * 1000;
+  g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_WARNING, "*refreshing from low-spread idle data*");
+  save_img (&transfer, FP_DEVICE (self));
+  g_test_assert_expected_messages ();
+  g_assert_false (self->waiting_for_lift);
+  g_assert_cmpuint (self->background_samples, ==, 1);
+  g_assert_cmpmem (self->background, sizeof raw, raw, sizeof raw);
+
+  /* Warmup failure clears both background and accumulator while preserving start time. */
+  gint64 started = g_get_monotonic_time ();
+  self->background_warmup_remaining = EGIS0575_BACKGROUND_WARMUP_FRAMES;
+  self->background_warmup_started_at = started;
+  memset (raw, 0, sizeof raw);
+  save_img (&transfer, FP_DEVICE (self));
+  g_assert_null (self->background);
+  g_assert_null (self->background_sum);
+  g_assert_cmpuint (self->background_samples, ==, 0);
+  g_assert_cmpint (self->background_warmup_started_at, ==, started);
+
+  clear_background (self);
+  g_assert_null (self->background);
+  g_assert_null (self->background_sum);
+  g_assert_cmpuint (self->background_samples, ==, 0);
+  g_assert_cmpint (self->background_warmup_started_at, ==, 0);
 }
 
 static void
@@ -4817,6 +4971,7 @@ main (int argc, char **argv)
   g_test_add_func ("/egis0575/security/template-v3-roundtrip", test_template_roundtrip);
   g_test_add_func ("/egis0575/security/template-v5-payload", test_engine_payload_validation);
   g_test_add_func ("/egis0575/security/background-refresh", test_background_refresh_guards);
+  g_test_add_func ("/egis0575/security/background-averaging", test_background_averaging_and_recovery);
   g_test_add_func ("/egis0575/security/warmup-consecutive-idle", test_warmup_requires_consecutive_idle);
   g_test_add_func ("/egis0575/security/warmup-timeout", test_warmup_timeout);
   g_test_add_data_func ("/egis0575/capture/ready-after-recovery", GINT_TO_POINTER (FALSE), test_ready_after_recovery);
@@ -4906,6 +5061,7 @@ main (int argc, char **argv)
   g_test_add_data_func ("/egis0575/lifecycle/close-deadline-cancels-drains", GINT_TO_POINTER (TRUE), test_close_lifecycle);
   g_test_add_data_func ("/egis0575/lifecycle/close-bad-ack-best-effort", GUINT_TO_POINTER (2), test_close_lifecycle);
   g_test_add_func ("/egis0575/lifecycle/close-calibration-metadata", test_close_calibration_metadata);
+  g_test_add_func ("/egis0575/calibration/phase3-fill-mean-lifecycle", test_cal_phase3_fill_mean_lifecycle);
   g_test_add_data_func ("/egis0575/lifecycle/old-loop-new-action", GINT_TO_POINTER (FALSE), test_old_loop_new_action);
   g_test_add_data_func ("/egis0575/lifecycle/cancel-waiting-action", GINT_TO_POINTER (TRUE), test_old_loop_new_action);
   g_test_add_func ("/egis0575/lifecycle/cancel-with-delayed-state", test_cancel_delayed_lifecycle);

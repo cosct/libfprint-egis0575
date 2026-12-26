@@ -7,8 +7,9 @@
  * algorithm results use 32 bits. 5254 receives image/mask row pointers, not
  * image bases. Its safe host API below takes an image descriptor instead.
  * Argument/alias guards and explicit padding are host contracts, not DLL gates.
- * B848 copies 5356 bytes into uninitialized 5360-byte scratch; the deterministic
- * calibrated API is not an equivalent implementation of that full entry point.
+ * The 3.7.2.1 stack probe saves R10 before B848 copies 5356 bytes.
+ * Scratch[N] retains bits 32..39 of entry R10 until the pair scan. The host
+ * API makes this byte explicit (docs/eh575-calibration-evidence.md).
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */

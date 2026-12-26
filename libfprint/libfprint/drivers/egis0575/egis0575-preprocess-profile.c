@@ -23,7 +23,7 @@
  * this explicit stage boundary is neither quality computation nor a live gate.
  * Only BOOT gates contrast/repair. CAPTURE_SELECTED's quality is diagnostic.
  *
- * B848's uninitialized scratch is not reproduced. The existing calibrated
+ * B848's caller-dependent scratch byte is explicit here. The calibrated
  * repair wrapper owns an explicit padded mask, runs its pair prepass and two
  * rounds, and preserves the caller's N-byte calibration mask. The private
  * profile pixels and result are erased on every path after allocation.

@@ -119,7 +119,7 @@ REPAIR_WIDTH, REPAIR_HEIGHT = 103, 52
 REPAIR_PIXELS = REPAIR_WIDTH * REPAIR_HEIGHT
 REPAIR_PADS = (0, 1, 2, 255)
 
-# B848 requires uninitialized wrapper state; 85d0 is a hardware entry, and
+# B848 depends on entry R10 (see eh575-calibration-evidence.py); 85d0 is a hardware entry, and
 # 7d04 depends on TLS/hardware and can divide by zero on all-bad masks:
 # none is callable or replaced by this runner.
 # sum/mean fixtures use only (image,103,52,103,0). Invert is fixed at 5356

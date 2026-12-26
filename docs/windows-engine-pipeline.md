@@ -281,7 +281,7 @@ host 字段宽度，也不是线上包格式。
 
 | Host offset | 独立缓存键 | 已确认生成来源（静态） |
 |---|---|---|
-| `0x01` | `sensor_gain` | `8C98` 读取全局 `3B7B0` |
+| `0x01` | `sensor_gain` | `8C98` 读取全局 `3B7B0`，目标 PE 初值 `05` |
 | `0x02` | `sensor_vref_sel` | `8C98` 默认分支写 `0F` |
 | `0x03` | `sensor_dc_p` | 同分支 `WORD(+2)=080F` 的高 byte `08` |
 | `0x04` | `sensor_dc_c` | 同分支写 `20`；另一分支依赖硬件搜索 |
@@ -291,7 +291,7 @@ host 字段宽度，也不是线上包格式。
 | `0x08` | `detect_dc_c` | 同上，随后按测量值递减 |
 | `0x09` | `detect_dc_f_g` | AE44 fresh 默认0；B200可cache覆盖；**非零校准生成来源仍缺** |
 | `0x0A` | `detect_mean` | AE44 fresh 默认0；B200可cache覆盖；**非零校准生成来源仍缺** |
-| `0x0B` | `detect_thh` | 局部测量值加全局 margin，u8 回绕 |
+| `0x0B` | `detect_thh` | 局部测量值加全局 `3B7AC`，目标 PE 初值 `50h`，u8 回绕 |
 | `0x0C` | `detect_thl` | 写 `00`；`+0x0D` 是另一个状态 byte |
 
 默认 sensor 分支不能泛化到硬件搜索分支。`81F4` 日志中的 `detect_mean` 是局部
@@ -389,14 +389,16 @@ mask坐标映射。`A204` boot路径另取全图min、不排mask，不与正常c
 角区静态链路闭合不自动证明机器码或实机一致；新增离线角区模块的实际差分与
 分配失败回归见下述验证结果。默认驱动不调用该模块。
 
-### 10.4 坏点修复：低层离线实现与 B848 缺口
+### 10.4 坏点修复：低层离线实现与 B848 尾字节
 
-B848固定先复制5356 byte到未初始化local[5360]，再成对消耗mask==1的点并可能
+B848固定先复制5356 byte到栈工作区，再成对消耗mask==1的点并可能
 修改线性后一byte，然后才调用4CB0；不能外推4CB0的NULL／negative-rounds检查。
 尾部1可能访问scratch[N]。4E54的packed-mask门在原生右下边界也会读取mask[N]；
-厂商该padding通常未初始化，不能默默补零后宣布B848全域bit-exact。
+**勘误**：原先称 padding 未初始化，漏算了 `20F04` 的栈探测写。目标版初值来自入口
+`R10` 位 32–39，Windows 实际取值未知。单独的 [B848 受控模拟](eh575-calibration-evidence.md)
+已对拍 56/56 组。v7 明确指定 Linux padding 为 0。
 
-已闭合并移植为独立离线API、但未接运行时的细节包括：4CB0以`mask&1`决定修复、成功立即写mask=2，影响
+已移植为独立 API 的细节包括：4CB0以`mask&1`决定修复、成功立即写mask=2，影响
 同轮后续像素；统计仅排`mask==1`，方向gradient门却是三个
 `(LE32(mask+row+x-1)&0xffffff00)`的uint32回绕和为零。实际检查三行x/x+1/x+2，
 不是通常3×3；任意mask编码不能简化成普通布尔邻域。5254插值末列永不作为源，
@@ -422,7 +424,7 @@ API统一要求完整5357-byte mask storage。gradient最后一组可读byte为
 该纠正涉及观测hook而非C算法，不修改寄存器或放宽预算。
 
 校准mask的安全host包装只读原5356 byte，显式padding构成工作5357-byte副本，
-按B848的pure pair scan再做两轮修复。它不执行原未初始化B848，也不是完整
+按B848的pure pair scan再做两轮修复。它不读取寄存器残留，也不是完整
 Windows前处理profile。工作副本完整volatile擦除；固定stack frame5408 byte，
 无heap allocation，因此本实现没有可触发的allocation-error分支。
 
@@ -430,7 +432,7 @@ Windows前处理profile。工作副本完整volatile擦除；固定stack frame54
 逐标量、全部5356-byte image、全部5357-byte mask（含独立显式padding）均比较，
 C API成功与DLL算法返回值分开；每个vendor夹具重复执行并核对记录的DLL-only
 golden。实际观测最大mask读取索引5356，没有修改预算、寄存器、PE初始化或TLS。
-42个参数／alias C负控和20个calibrated C-only组合控制也通过；**B848动态比较为0**。
+42个参数／alias C负控和20个calibrated C-only组合控制也通过；**该组原始 oracle 不含 B848 入口**。
 
 主线程又独立执行合并门禁：789 DLL夹具、769实际C比较目标通过，differences为空；
 旧197/177及默认125/105的原结果SHA精确复现。新结果SHA为
@@ -522,10 +524,10 @@ uv run --no-project --isolated \
 只跑新592项时加`--repair`，并重复指定`--stage`为`repair_pixels`、
 `repair_direction`、`repair_interpolate`；不加repair保留原125/105与197/177及其golden。
 工具的预算未覆盖记录包含all-one/all-255/dense-large-cluster族的1／2轮，不能将
-592项所选通过写成这些极端族也通过。校准host包装只有C控制，不执行B848。
+592项所选通过写成这些极端族也通过。原 oracle 的校准 host 包装只有 C 控制。
 
 上述均为限定合成输入，不是完整WinBio入口、真实Windows采集、Linux硬件兼容性、
-FAR／FRR、活体或解锁速度的验证；没有接通新的运行时输入、v7模板或默认实验。
+FAR／FRR、活体或解锁速度的验证。[后续 v7 运行时实验](eh575-runtime.md)默认关闭。
 
 ## 11. 正常采集与 boot 的单帧管线证据
 
@@ -550,7 +552,7 @@ B078成功后`16EE4–16F58`将行倒序复制到输出，保持行内x顺序。
    不能把这个单帧入口当完整选帧状态机或Linux原生质量门。B078的最终TLS诊断值
    也不保证等于保存best图的AD80结果，离线质量echo不冒充该整回合诊断。
 4. 对选定图执行4C74(target140)、B848(mask=calib+14FB,rounds2)，再由根调用翻转。
-   离线修复只复用显式padding的host包装，不执行未初始化B848。
+   离线修复只复用显式padding的host包装。
 
 boot`165F0@166FB`直接调用B014，B014@B053调用A204。A204的顺序为：
 
@@ -576,12 +578,12 @@ normal的7D04从calib+14FB读取mask；`7F8A`检查exact1，`7F95–7FA1`将该�
 同一 `76EC` 内的 `78B4`（`vdm_finger_check_get`）则直接调用 `AD80` 并在
 `quality > 185` 时判定手指在传感器上（返回 29），其离线纯函数封装已提供为
 `egis0575_p_vdm_finger_check`。`85D0` 的三帧坏点采样硬件序列为：
-写 `0x2C = 0x00`，循环 3 次执行写 `0x2D = 0x13 → BC04(0,1) → B8EC 读 5356 字节 → 写 0x2D = 0x20`，
+写 `0x2C = 0x00`，循环 3 次执行写 `0x2D = 0x13 → BC04(0,1,1) → B8EC 读 5356 字节 → 写 0x2D = 0x20`，
 完成基础 mask 门后通过 `B980(0x26, 6)`／`BA54(0x26, 6)` 读取、避让坏点并回写 6 字节检测网格；
 其中纯 6 字节网格避让算法（`0, +1, -1, ...` 交替平移 + 无解回退 `{0x06, 0x60, 0x05, 0x05, 0x2F, 0x06}`）
 已移植为离线纯函数 `egis0575_p_adjust_detect_grid`。
 Linux 运行时现已在零额外 USB 流量下采集 `CAL_PHASE_3[0]`（`62 67 03`）`resp[9]` 至 `cal_state`，
-但三帧坏点硬件采样与 `0x26` 网格回写尚未在 Linux 运行时启用或真机验证。
+v7 可复用现有三帧 `64` 预热读取建 mask；上述 Windows 专用突发序列与 `0x26` 网格回写仍未启用。详见[采样差异](eh575-calibration-evidence.md)。
 
 calib+E的full VDM blob用于快照／cache及`B404/B40C→9324/BBA4`设备写，没有作为
 上述CPU标量式输入。boot虚方法读payload到host+4630，再把该图传B014→A204；
@@ -685,7 +687,7 @@ D statistics24次、unmasked minimum24次、pair32次、host flip48次。每个�
 `wrapper_dll_comparison_count=0`、完整profile agreement仍为null——这仅表示该24组混合对照
 由oracle注入DLL观测的AD80值给外供质量入口（C侧AD80实现位于独立对拍18/18一致的
 `egis0575_p_quality` 与3/3自测一致的 `egis0575_p_profile_apply_measured`）；7D04、B848
-和完整捕获／boot wrapper没有动态对拍。缺golden的主入口曾实际退出2，补齐reference
+和完整捕获／boot wrapper 未包含在该组动态对拍中。缺golden的主入口曾实际退出2，补齐reference
 记录后通过，没有删掉该保护或空跑报绿。
 
 旧不带profiles的789/769主入口也实际复现，结果SHA仍精确为

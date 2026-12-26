@@ -205,8 +205,9 @@ test_context_remove_device_closing (void)
 }
 
 static void
-test_context_remove_device_open (void)
+test_context_remove_device_open (gconstpointer data)
 {
+  gboolean suspend_first = GPOINTER_TO_INT (data);
   g_autoptr(FptContext) tctx = fpt_context_new_with_virtual_device (FPT_VIRTUAL_DEVICE_IMAGE);
   g_autoptr(GError) error = NULL;
   gboolean removed = FALSE;
@@ -218,8 +219,23 @@ test_context_remove_device_open (void)
   fp_device_open_sync (tctx->device, NULL, &error);
   g_assert_no_error (error);
 
+  if (suspend_first)
+    {
+      g_assert_true (fp_device_suspend_sync (tctx->device, NULL, &error));
+      g_assert_no_error (error);
+      g_assert_false (fp_device_close_sync (tctx->device, NULL, &error));
+      g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
+      g_clear_error (&error);
+    }
+
   /* Triggering remove on open device. */
   fpi_device_remove (tctx->device);
+  if (suspend_first)
+    {
+      g_assert_false (fp_device_resume_sync (tctx->device, NULL, &error));
+      g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
+      g_clear_error (&error);
+    }
 
   g_assert_nonnull (tctx->device);
   g_object_get (tctx->device, "removed", &removed, NULL);
@@ -394,7 +410,8 @@ main (int argc, char *argv[])
   g_test_add_func ("/context/enumerates-new-devices", test_context_enumerates_new_devices);
   g_test_add_func ("/context/remove-device-closed", test_context_remove_device_closed);
   g_test_add_func ("/context/remove-device-closing", test_context_remove_device_closing);
-  g_test_add_func ("/context/remove-device-open", test_context_remove_device_open);
+  g_test_add_data_func ("/context/remove-device-open", NULL, test_context_remove_device_open);
+  g_test_add_data_func ("/context/remove-device-suspended", GINT_TO_POINTER (1), test_context_remove_device_open);
   g_test_add_func ("/context/remove-device-opening", test_context_remove_device_opening);
   g_test_add_func ("/context/remove-device-active", test_context_remove_device_active);
 

@@ -922,7 +922,10 @@ fp_device_close (FpDevice           *device,
       return;
     }
 
-  if (priv->current_task || priv->is_suspended)
+  /* Once removed, resume returns REMOVED without clearing is_suspended.
+   * The application still has to close the device to release its context. */
+  if (priv->current_task ||
+      (priv->is_suspended && (!priv->is_removed || priv->suspend_resume_task)))
     {
       g_task_return_error (task,
                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
@@ -976,7 +979,8 @@ fp_device_close_finish (FpDevice     *device,
  * code of #FP_DEVICE_ERROR_BUSY before the suspend async routine finishes.
  *
  * Any operation started while the device is suspended will fail with
- * #FP_DEVICE_ERROR_BUSY, this includes calls to open or close the device.
+ * #FP_DEVICE_ERROR_BUSY, including calls to open or close the device.
+ * A removed device may still be closed to release its resources.
  */
 void
 fp_device_suspend (FpDevice           *device,

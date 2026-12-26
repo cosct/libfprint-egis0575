@@ -12,6 +12,9 @@ gsize egis0575_count_nonzero_bytes (FpiUsbTransfer *transfer);
 gboolean egis0575_frame_is_uniform (FpiUsbTransfer *transfer);
 double egis0575_frame_pixel_std (FpiUsbTransfer *transfer);
 
+FpImage *egis0575_background_snapshot (const guint8 *pixels, const guint8 *background,
+                                       guint active_width, guint padded_width);
+
 void egis0575_normalize_snapshot_image_for_stage2 (FpImage *img);
 guint egis0575_histogram_percentile_value (const guint histogram[256],
                                            guint       total,

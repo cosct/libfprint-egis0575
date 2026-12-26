@@ -124,6 +124,7 @@ driver_sources = {
         'drivers/egis0575/egis0575-matcher.c',
         'drivers/egis0575/egis0575-engine.c',
         'drivers/egis0575/egis0575-quality.c',
+        'drivers/egis0575/egis0575-profile.c',
         'drivers/egis0575/egis0575-preprocess.c',
         'drivers/egis0575/egis0575-preprocess-corners.c',
         'drivers/egis0575/egis0575-preprocess-repair.c',

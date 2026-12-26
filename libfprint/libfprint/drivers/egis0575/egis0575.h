@@ -58,6 +58,28 @@
 
 #define EGIS0575_RESIZE 2
 
+/* Shared by the driver and offline replay. The legacy engine profile can
+ * collect up to six probes. Profile 1 submits just one selected exposure. */
+#define EGIS0575_VERIFY_PROBE_FRAMES 6
+#define EGIS0575_ENGINE_MIN_VOTES 5
+#define EGIS0575_ENGINE_MATCH_SCORE 660
+
+/* A fixed settle override takes precedence over experimental early
+ * evaluation. The turn deadline stays anchored at first touch. */
+#define EGIS0575_FINGER_SETTLE_MS_DEFAULT 250
+#define EGIS0575_TURN_TIMEOUT_MS 1400
+#define EGIS0575_EARLY_VERIFY_MS 150
+#define EGIS0575_STABLE_SPAN_MS 80
+#define EGIS0575_STABLE_FRAMES 3
+
+/* A finger may already be down at startup. Require consecutive low-spread
+ * idle samples, average up to WINDOW frames, then track drift with an EMA.
+ * Historical idle std <= 9.9, structured presses >= 10.1. Low spread alone
+ * cannot establish that the sensor is empty on every device. */
+#define EGIS0575_BACKGROUND_WARMUP_FRAMES 3
+#define EGIS0575_BG_AVG_WINDOW 4
+#define EGIS0575_BG_UPDATE_MAX_STD 10.0
+
 /*
  * Stage-2 processed-image quality gate (runs on the final resized snapshot
  * geometry).

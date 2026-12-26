@@ -191,6 +191,45 @@ complete_test_transfer (GError *error)
   complete_test_transfer_length (usb.pending->length, error);
 }
 
+/* Complete short reads from fprintd on SFX14-41G, 2026-12-25/26 UTC.
+ * The service log only contains the first seven bytes: exclude every
+ * response longer than that. See docs/eh575-runtime.md for provenance. */
+static void
+test_linux_short_acks (void)
+{
+  static const struct { guint index; guint8 command; guint8 response[7]; } samples[] = {
+    {  0, 0x60, { 0x53, 0x49, 0x47, 0x45, 0x40, 0x00, 0x01 } },
+    {  1, 0x61, { 0x53, 0x49, 0x47, 0x45, 0x0c, 0x22, 0x01 } },
+    {  2, 0x61, { 0x53, 0x49, 0x47, 0x45, 0x0b, 0x03, 0x01 } },
+    {  3, 0x61, { 0x53, 0x49, 0x47, 0x45, 0x0a, 0xfc, 0x01 } },
+    {  4, 0x60, { 0x53, 0x49, 0x47, 0x45, 0x40, 0x00, 0x01 } },
+    {  7, 0x61, { 0x53, 0x49, 0x47, 0x45, 0x23, 0x00, 0x01 } },
+    {  8, 0x61, { 0x53, 0x49, 0x47, 0x45, 0x24, 0x33, 0x01 } },
+    {  9, 0x61, { 0x53, 0x49, 0x47, 0x45, 0x20, 0x00, 0x01 } },
+    { 10, 0x61, { 0x53, 0x49, 0x47, 0x45, 0x21, 0x66, 0x01 } },
+    { 11, 0x60, { 0x53, 0x49, 0x47, 0x45, 0x00, 0xaa, 0x01 } },
+    { 11, 0x60, { 0x53, 0x49, 0x47, 0x45, 0x00, 0xab, 0x01 } },
+    { 12, 0x60, { 0x53, 0x49, 0x47, 0x45, 0x01, 0x00, 0x01 } },
+    { 14, 0x60, { 0x53, 0x49, 0x47, 0x45, 0x2d, 0x47, 0x01 } },
+    { 16, 0x60, { 0x53, 0x49, 0x47, 0x45, 0x0f, 0x20, 0x01 } },
+    { 18, 0x60, { 0x53, 0x49, 0x47, 0x45, 0x00, 0xab, 0x01 } },
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS (samples); i++)
+    {
+      const Packet *pkt = &EGIS0575_POST_CALIBRATION_PACKETS[samples[i].index];
+      guint8 changed[7];
+
+      g_assert_cmpuint (pkt->sequence[4], ==, samples[i].command);
+      g_assert_cmpuint (pkt->sequence[5], ==, samples[i].response[4]);
+      g_assert_true (packet_response_is_valid (pkt, samples[i].response, 7));
+      g_assert_false (packet_response_is_valid (pkt, samples[i].response, 6));
+      memcpy (changed, samples[i].response, 7);
+      changed[6] = 0;
+      g_assert_false (packet_response_is_valid (pkt, changed, 7));
+    }
+}
+
 /* Explicitly synthetic ACKs, not captured hardware responses. Byte 5 remains
  * command data/progress; only byte 6 is the success status. */
 static void
@@ -2251,7 +2290,7 @@ test_enroll_candidate_names (void)
   const char *names[] = {
     "accept", "stage2-reject", "features-low", "features-high",
     "exact-duplicate", "same-spot", "highly-similar-pooled", "engine-extract-failed",
-    "engine-match-failed", "serialize-failed",
+    "engine-match-failed", "serialize-failed", "profile-down-failed", "profile-repair-failed",
   };
 
   for (guint i = 0; i < G_N_ELEMENTS (names); i++)
@@ -2373,6 +2412,17 @@ test_engine_enroll_overlap (void)
   g_assert_cmpint (check.similarity, ==, 128 * stored.count);
   g_assert_cmpuint (check.pairs, ==, stored.count);
   g_assert_cmpuint (check.matched_stage, ==, 1);
+
+  {
+    g_autoptr(GBytes) redundant = NULL;
+
+    self->enroll_diversity = TRUE;
+    check = engine_prepare_enroll_candidate (self, &candidate, TRUE, &redundant);
+    g_assert_cmpint (check.result, ==, EGIS0575_ENROLL_CANDIDATE_SAME_SPOT);
+    g_assert_null (redundant);
+    g_assert_cmpuint (self->enroll_stage, ==, 2);
+    self->enroll_diversity = FALSE;
+  }
 
   /* A high matcher score alone does not establish the same placement. */
   for (int i = 0; i < candidate.count; i++)
@@ -2570,6 +2620,59 @@ test_enroll_observation_payloads (void)
   g_assert_true (g_variant_equal (v3_before, v3_after));
   g_assert_true (g_variant_equal (v5_before, v5_after));
   engine_set_clear (&set);
+}
+
+/* Profile id 1 binds the idle-mask host transform; the next byte is a
+ * geometry tag. Neither tag is valid in the older (yyaay) container. */
+static void
+test_profile_template (void)
+{
+  for (guint geometry = 0; geometry < 2; geometry++)
+    {
+      Egis0575EFeatureSet set = { 0 }, *sets = NULL;
+      Egis0575EngineInput input;
+      guint n = 0;
+      g_autoptr(GBytes) payload = NULL;
+      g_autoptr(GVariant) stored = NULL;
+      g_autoptr(GVariant) frames = NULL;
+
+      synthetic_engine_set (&set, EGIS0575_M_MIN_FEATURES);
+      if (geometry)
+        {
+          set.width = 180;
+          set.height = 91;
+          for (int i = 0; i < set.count; i++)
+            {
+              set.features[i].x = i + 1;
+              set.features[i].y = 90;
+            }
+        }
+      payload = engine_set_pack (&set);
+      stored = pack_engine_frames (&payload, 1, (Egis0575EngineInput) (2 + geometry));
+      g_assert_nonnull (stored);
+      g_variant_ref_sink (stored);
+      g_assert_cmpstr (g_variant_get_type_string (stored), ==, "(yyyaay)");
+      g_assert_true (unpack_engine_frames (stored, &sets, &n, &input));
+      g_assert_cmpuint (n, ==, 1);
+      g_assert_cmpuint (input, ==, 2 + geometry);
+      g_assert_cmpint (sets[0].width, ==, set.width);
+      g_assert_cmpint (sets[0].height, ==, set.height);
+      engine_set_clear (&sets[0]);
+      g_free (sets);
+      frames = g_variant_get_child_value (stored, 3);
+      for (guint i = 0; i < 5; i++)
+        {
+          g_autoptr(GVariant) bad = g_variant_ref_sink (
+            i == 4 ? g_variant_new ("(yy@aay)", 6, 2 + geometry, frames) :
+            g_variant_new ("(yyy@aay)", i == 0 ? 6 : 7, i == 1 ? 0 : 1,
+                           i == 2 ? 1 - geometry : i == 3 ? 2 : geometry, frames));
+          g_assert_false (unpack_engine_frames (bad, &sets, &n, &input));
+          g_assert_null (sets);
+          g_assert_cmpuint (n, ==, 0);
+        }
+      g_assert_null (pack_engine_frames (&payload, 1, (Egis0575EngineInput) (3 - geometry)));
+      engine_set_clear (&set);
+    }
 }
 
 static void
@@ -3402,6 +3505,64 @@ test_enroll_selection (gconstpointer data)
     }
   g_assert_cmpuint (counts.retries, ==, mode == SELECT_EMPTY);
   g_clear_error (&error);
+  g_assert_true (fp_device_close_sync (FP_DEVICE (self), NULL, &error));
+  g_clear_object (&self);
+  *klass = saved;
+  g_type_class_unref (klass);
+}
+
+static void
+mock_enroll_diversity (FpDevice *dev)
+{
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  guint target = self->engine_enroll_samples;
+  guint budget = 2 * target;
+
+  reset_action_state (self);
+  fpi_device_set_nr_enroll_stages (dev, target);
+  submit_synthetic_enroll (self, 1, 0);
+  while (self->engine_enroll_attempts < budget)
+    {
+      guint before = self->enroll_stage;
+      gboolean repeated = self->engine_enroll_attempts % 2 == 1 || before == target - 1;
+
+      g_assert_false (self->stop);
+      submit_synthetic_enroll (self, before + 1, repeated ? 2 : 0);
+      g_assert_cmpuint (self->enroll_stage, ==, before + !repeated);
+      g_assert_cmpuint (self->engine_enroll_pooled, ==, self->enroll_stage);
+      g_assert_null (self->engine_enroll_payloads[self->enroll_stage]);
+    }
+  g_assert_true (self->stop);
+  g_assert_cmpuint (self->engine_enroll_rejects, ==, 3);
+  g_assert_cmpuint (self->engine_enroll_rejects, <, EGIS0575_ENGINE_MAX_REJECTS);
+}
+
+static void
+test_enroll_diversity (void)
+{
+  FpDeviceClass *klass = g_type_class_ref (fpi_device_egis0575_get_type ());
+  FpDeviceClass saved = *klass;
+  g_autoptr(FpDeviceEgis0575) self = NULL;
+  g_autoptr(FpPrint) print = NULL;
+  g_autoptr(GError) error = NULL;
+  EnrollProgressCounts counts = { 0 };
+
+  klass->type = FP_DEVICE_TYPE_VIRTUAL;
+  klass->open = mock_open;
+  klass->close = mock_close;
+  klass->enroll = mock_enroll_diversity;
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  self->engine_enroll = TRUE;
+  self->enroll_diversity = TRUE;
+  g_assert_true (fp_device_open_sync (FP_DEVICE (self), NULL, &error));
+  print = g_object_ref_sink (fp_print_new (FP_DEVICE (self)));
+  g_assert_null (fp_device_enroll_sync (FP_DEVICE (self), print, NULL,
+                                        count_enroll_progress, &counts, &error));
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL);
+  g_clear_error (&error);
+  g_assert_cmpuint (counts.accepted, ==, self->engine_enroll_samples - 1);
+  g_assert_cmpuint (counts.retries, ==, self->engine_enroll_samples);
+  g_assert_cmpint (fpi_print_get_type (print), ==, FPI_PRINT_UNDEFINED);
   g_assert_true (fp_device_close_sync (FP_DEVICE (self), NULL, &error));
   g_clear_object (&self);
   *klass = saved;
@@ -4613,7 +4774,8 @@ mock_verify_wait (FpDevice *dev)
 static void
 test_old_loop_new_action (gconstpointer data)
 {
-  gboolean cancel_wait = GPOINTER_TO_INT (data);
+  gboolean cancel_wait = GPOINTER_TO_INT (data) == 1;
+  gboolean remove_wait = GPOINTER_TO_INT (data) == 2;
   FpDeviceClass *klass = g_type_class_ref (fpi_device_egis0575_get_type ());
   FpDeviceClass saved = *klass;
   g_autoptr(FpDeviceEgis0575) self = NULL;
@@ -4647,7 +4809,22 @@ test_old_loop_new_action (gconstpointer data)
   g_assert_cmpint (g_source_get_ready_time (self->action_start_source), >, 0);
   g_assert_true (self->capture_ssm == old);
   g_assert_true (usb.cancellable == shutdown);
-  if (cancel_wait)
+  if (remove_wait)
+    {
+      guint submitted = usb.submissions;
+
+      fpi_device_remove (FP_DEVICE (self));
+      g_assert_true (g_cancellable_is_cancelled (shutdown));
+      await_action_result (&verify);
+      g_assert_false (fp_device_verify_finish (FP_DEVICE (self), verify.result, &match, NULL, &error));
+      g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
+      g_clear_error (&error);
+      g_assert_null (self->action_start_source);
+      g_assert_true (self->capture_ssm == old);
+      complete_test_transfer (g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "removed"));
+      g_assert_cmpuint (usb.submissions, ==, submitted);
+    }
+  else if (cancel_wait)
     {
       g_cancellable_cancel (cancel);
       await_action_result (&verify);
@@ -4687,8 +4864,11 @@ test_old_loop_new_action (gconstpointer data)
     }
   g_assert_false (self->running);
   g_assert_cmpuint (verify.calls, ==, 1);
-  g_assert_true (fp_device_close_sync (FP_DEVICE (self), NULL, &error));
-  g_assert_no_error (error);
+  g_assert_cmpint (fp_device_close_sync (FP_DEVICE (self), NULL, &error), ==, !remove_wait);
+  if (remove_wait)
+    g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
+  else
+    g_assert_no_error (error);
   g_clear_object (&verify.result);
   g_clear_object (&self);
   *klass = saved;
@@ -4832,10 +5012,608 @@ test_cancel_pending_ack (gconstpointer data)
   g_type_class_unref (klass);
 }
 
+/* Sloping stripes with a gap and deterministic synthetic texture. */
+static void
+profile_test_frames (guint8 *idle, guint8 *raw)
+{
+  for (int i = 0; i < EGIS0575_IMGSIZE; i++)
+    {
+      int x = i % 103, y = i / 103;
+      int ridge = y * 9 + x + (x - 51) * (x - 51) / 30 +
+                  ((x >= 36 && x < 68 && y >= 21 && y < 31) ? 8 : 0);
+
+      idle[i] = 119 + i % 3;
+      raw[i] = (ridge % 32 < 16 ? 210 : 40) + idle[i] - 120 +
+               (x * 17 + y * 29 + (x * y % 31) * 3) % 61 - 30;
+    }
+}
+
+static void
+mock_profile_action (FpDevice *dev)
+{
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  g_autoptr(FpiSsm) ssm = new_test_ssm (self, SM_RESP);
+  gboolean verify = fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_VERIFY;
+  guint8 raw[EGIS0575_IMGSIZE], idle[EGIS0575_IMGSIZE];
+  FpiUsbTransfer transfer = { .buffer = idle, .actual_length = sizeof idle, .ssm = ssm };
+
+  if (verify)
+    {
+      g_autoptr(GVariant) data = NULL;
+      FpPrint *print;
+
+      fpi_device_get_verify_data (dev, &print);
+      g_object_get (print, "fpi-data", &data, NULL);
+      g_assert_true (unpack_engine_frames (data, &self->engine_gallery, &self->engine_gallery_n,
+                                           &self->engine_verify_input));
+      self->engine_mode = TRUE;
+    }
+  reset_action_state (self);
+  self->calibration = new_calibration ();
+  self->cal_state.active.source = EGIS0575_CAL_SOURCE_SENSOR;
+  self->cal_state.active.fill_mean_valid = TRUE;
+  self->cal_state.active.fill_mean = 120;
+  g_assert_true (profile_check_vdm (self));
+  calibration_mark_vdm_valid (self);
+  self->cal_state.uploaded_data_generation = self->cal_state.active.generation;
+  profile_test_frames (idle, raw);
+  frame_time = g_get_monotonic_time ();
+  self->last_full_init_time = frame_time;
+  /* A press between idle reads invalidates the partial mask. */
+  save_img (&transfer, dev);
+  g_assert_nonnull (self->profile);
+  g_assert_false (profile_ready (self));
+  transfer.buffer = raw;
+  save_img (&transfer, dev);
+  g_assert_null (self->profile);
+  transfer.buffer = idle;
+  for (guint i = 0; i < 3; i++)
+    save_img (&transfer, dev);
+  g_assert_true (profile_ready (self));
+  g_assert_cmpuint (self->profile->bad_count, ==, 0);
+  g_assert_true (self->capture_armed);
+  for (guint stage = 0; stage < (verify ? 1 : self->engine_enroll_samples); stage++)
+    {
+      transfer.buffer = raw;
+      save_img (&transfer, dev);
+      frame_time += 250000;
+      save_img (&transfer, dev);
+      g_assert_true (self->profile->press.select.has_best);
+      g_assert_cmpint (self->profile->press.select.best_index, ==, 1);
+      frame_time += 40000;
+      if (stage % 2 == 0)
+        transfer.buffer = idle; /* short turn: finish the winner on lift */
+      for (guint i = 0; i < 10 && self->profile->press.select.has_best; i++)
+        {
+          save_img (&transfer, dev);
+          frame_time += 40000;
+        }
+      g_assert_false (self->profile->press.select.has_best);
+      if (verify)
+        break;
+      g_assert_cmpuint (self->enroll_stage, ==, stage + 1);
+      g_assert_cmpuint (self->engine_enroll_attempts, ==, stage + 1);
+      if (!self->stop)
+        {
+          fpi_ssm_cancel_delayed_state_change (ssm);
+          /* Simulated success of the re-arm upload, same VDM generation. */
+          g_assert_false (profile_ready (self));
+          self->cal_state.uploaded_data_generation = self->cal_state.active.generation;
+          if (self->waiting_for_lift)
+            {
+              guint8 blank[EGIS0575_IMGSIZE] = { 0 };
+
+              transfer.buffer = blank;
+              save_img (&transfer, dev);
+              g_assert_true (self->waiting_for_lift);
+              g_assert_false (self->capture_armed);
+              fpi_ssm_cancel_delayed_state_change (ssm);
+              transfer.buffer = idle;
+              save_img (&transfer, dev);
+              fpi_ssm_cancel_delayed_state_change (ssm);
+            }
+          g_assert_true (self->capture_armed);
+        }
+    }
+  frame_time = 0;
+  g_assert_true (self->stop);
+}
+
+static void
+test_profile_action (gconstpointer data)
+{
+  FpDeviceClass *klass = g_type_class_ref (fpi_device_egis0575_get_type ());
+  FpDeviceClass saved = *klass;
+  g_autoptr(FpDeviceEgis0575) self = NULL;
+  g_autoptr(FpPrint) print = NULL, result = NULL;
+  g_autoptr(GError) error = NULL;
+  EnrollProgressCounts counts = { 0 };
+  gboolean matched = FALSE;
+
+  reset_test_usb ();
+  klass->type = FP_DEVICE_TYPE_VIRTUAL;
+  klass->open = mock_open;
+  klass->close = mock_close;
+  klass->enroll = mock_profile_action;
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  self->engine_enroll_input = GPOINTER_TO_UINT (data);
+  self->enroll_select = TRUE; /* v7 owns its own window */
+  self->finger_settle_ms = 250;
+  self->allow_v7 = TRUE;
+  g_assert_true (profile_supported (self));
+  self->engine_rescue = TRUE;
+  g_assert_false (profile_supported (self));
+  self->engine_rescue = FALSE;
+  self->agc_enabled = TRUE;
+  g_assert_false (profile_supported (self));
+  self->agc_enabled = FALSE;
+  self->cal_skip = TRUE;
+  g_assert_false (profile_supported (self));
+  self->cal_skip = FALSE;
+  self->engine_quality = EGIS0575_ENGINE_QUALITY_NATIVE;
+  g_assert_false (profile_supported (self));
+  self->engine_quality = EGIS0575_ENGINE_QUALITY_OFF;
+  self->adaptive_settle = TRUE;
+  g_assert_false (profile_supported (self));
+  self->adaptive_settle = FALSE;
+  g_assert_true (fp_device_open_sync (FP_DEVICE (self), NULL, &error));
+  print = g_object_ref_sink (fp_print_new (FP_DEVICE (self)));
+  result = fp_device_enroll_sync (FP_DEVICE (self), print, NULL, count_enroll_progress, &counts, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (result);
+  g_assert_cmpuint (counts.accepted, ==, self->engine_enroll_samples);
+  g_assert_cmpuint (counts.retries, ==, 0);
+  self->engine_enroll_input = EGIS0575_ENGINE_INPUT_RAW;
+  self->allow_v7 = FALSE;
+  g_assert_false (fp_device_verify_sync (FP_DEVICE (self), result, NULL, NULL, NULL,
+                                         &matched, NULL, &error));
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
+  g_assert_null (usb.pending);
+  g_clear_error (&error);
+  self->allow_v7 = TRUE;
+  klass->verify = mock_profile_action;
+  g_assert_true (fp_device_verify_sync (FP_DEVICE (self), result, NULL, NULL, NULL,
+                                        &matched, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_true (matched);
+  g_assert_true (fp_device_close_sync (FP_DEVICE (self), NULL, &error));
+  g_clear_object (&self);
+  *klass = saved;
+  g_type_class_unref (klass);
+}
+
+static void
+test_profile_mask (void)
+{
+  g_autoptr(FpDeviceEgis0575) self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  guint8 idle[EGIS0575_IMGSIZE], zeros[3 * EGIS0575_IMGSIZE] = { 0 };
+
+  for (guint i = 0; i < sizeof idle; i++)
+    idle[i] = 120 + i % 3;
+  self->calibration = new_calibration ();
+  self->background_warmup_remaining = 3;
+  calibration_mark_vdm_valid (self);
+  self->cal_state.active.source = EGIS0575_CAL_SOURCE_SENSOR;
+  g_assert_false (profile_sample_idle (self, idle));
+  self->cal_state.active.fill_mean_valid = TRUE;
+  g_assert_false (profile_sample_idle (self, idle));
+  self->cal_state.uploaded_data_generation = self->cal_state.active.generation;
+  self->cal_state.active.source = EGIS0575_CAL_SOURCE_PREVIOUS_SESSION;
+  g_assert_true (profile_check_vdm (self));
+  g_assert_false (profile_sample_idle (self, idle));
+  self->cal_state.active.source = EGIS0575_CAL_SOURCE_SENSOR;
+  g_assert_true (profile_sample_idle (self, idle));
+  self->background_warmup_remaining--;
+  self->cal_state.active.generation++;
+  self->cal_state.uploaded_data_generation++;
+  g_assert_false (profile_sample_idle (self, idle));
+  g_assert_null (self->profile);
+  for (int reject = 1; reject >= 0; reject--)
+    {
+      int index = reject ? EGIS0575_P_BAD_CENTER : 123;
+
+      for (int i = 0; i < 3; i++)
+        {
+          self->background_warmup_remaining = 3 - i;
+          idle[index] = i == 1 ? 220 : 120;
+          g_assert_cmpint (profile_sample_idle (self, idle), ==, !(reject && i == 2));
+        }
+      if (reject)
+        g_assert_null (self->profile);
+    }
+  g_assert_true (profile_ready (self));
+  g_assert_cmpmem (self->profile->samples, sizeof self->profile->samples, zeros, sizeof zeros);
+  g_assert_cmpuint (self->profile->bad_count, ==, 2);
+  g_assert_cmpuint (self->profile->mask[123], ==, 1);
+  g_assert_cmpuint (self->profile->mask[124], ==, 1);
+  stash_calibration (self);
+  g_assert_null (self->profile);
+  /* A high-AD80 VDM must not displace last_good via stash_calibration. */
+  self->calibration = new_calibration ();
+  for (int i = 0; i < EGIS0575_IMGSIZE; i++)
+    {
+      int x = i % 103, y = i / 103;
+      int ridge = y * 9 + x + (x - 51) * (x - 51) / 30;
+
+      self->calibration[i] = (ridge % 32 < 16 ? 210 : 40) + (x * 17 + y * 29 + (x * y % 31) * 3) % 61 - 30;
+    }
+  self->cal_state.active.source = EGIS0575_CAL_SOURCE_SENSOR;
+  self->cal_state.active.fill_mean_valid = TRUE;
+  calibration_mark_vdm_valid (self);
+  self->cal_state.uploaded_data_generation = self->cal_state.active.generation;
+  self->background_warmup_remaining = 3;
+  g_assert_false (profile_check_vdm (self));
+  g_assert_null (self->calibration);
+  stash_calibration (self);
+  g_assert_cmpuint (self->last_session_cal[0], ==, 0x55);
+}
+
+static void
+check_idle_message (const gchar *domain, GLogLevelFlags level, const gchar *message, gpointer data)
+{
+  guint *counts = data;
+
+  if (g_str_has_prefix (message, "EH575 ACK:"))
+    {
+      g_assert_true (g_regex_match_simple ("^EH575 ACK: command=(60|61|62|63|73) address=[0-9a-f]{2} "
+                                           "response=53494745[0-9a-f]{4}01([0-9a-f]{2}){0,11}$",
+                                           message, 0, 0));
+      counts[0]++;
+    }
+  else
+    {
+      g_assert_cmpstr (message, ==, "EH575 idle-only: frames=3 bad_pixels=0");
+      counts[1]++;
+    }
+}
+
+/* Exercise the real action entry points, all USB state transitions, read
+ * and upload generations and shutdown. Only open and USB I/O are mocked. */
+static void
+drive_profile_usb (FpDeviceEgis0575 *self, guint presses, gboolean interrupted)
+{
+  guint frames = 0, uploads = 0, reads = 0;
+  guint8 idle[EGIS0575_IMGSIZE], raw[EGIS0575_IMGSIZE];
+  guint8 command = 0, address = 0;
+
+  profile_test_frames (idle, raw);
+  frame_time = g_get_monotonic_time ();
+  g_assert_true (self->running);
+  while (!self->shutdown_started)
+    {
+      if (!usb.pending)
+        {
+          /* Skip the 20ms inter-press timer; leave its target unchanged. */
+          g_assert_true (self->running);
+          g_assert_cmpint (last_delay_state, ==, SM_POST_RESET);
+          g_assert_cmpuint (last_delay_ms, ==, EGIS0575_POST_CAPTURE_POLL_DELAY_MS);
+          fpi_ssm_cancel_delayed_state_change (self->capture_ssm);
+          fpi_ssm_jump_to_state (self->capture_ssm, last_delay_state);
+        }
+      g_assert_nonnull (usb.pending);
+      g_assert_cmpuint (frames, <=, 3 + 3 * presses);
+      g_assert_cmpuint (usb.submissions, <, 6000);
+      if (frames < 3)
+        g_assert_false (self->capture_armed);
+      if (usb.pending->endpoint == EGIS0575_EPOUT)
+        {
+          if (usb.pending->length == EGIS0575_IMGSIZE)
+            {
+              g_assert_cmpuint (command, ==, 0x73);
+              g_assert_true (usb.pending->buffer == self->calibration);
+              uploads++;
+            }
+          else
+            {
+              command = usb.pending->buffer[4];
+              address = usb.pending->buffer[5];
+            }
+        }
+      else if (command == 0x72 || command == 0x64)
+        {
+          g_assert_cmpint (usb.pending->length, ==, EGIS0575_IMGSIZE);
+          if (command == 0x72)
+            {
+              reads++;
+              memset (usb.pending->buffer, 0, EGIS0575_IMGSIZE);
+              usb.pending->buffer[EGIS0575_IMGSIZE - 1] = 1;
+            }
+          else
+            {
+              g_assert_cmpuint (uploads, ==, frames < 3 ? 1 : frames / 3);
+              g_assert_true (profile_calibration_valid (self));
+              g_assert_cmpuint (self->cal_state.active.fill_mean, ==, 120);
+              frame_time += 250000;
+              if (frames < 3 || frames % 3 == 2)
+                memcpy (usb.pending->buffer, idle, sizeof idle);
+              else
+                memcpy (usb.pending->buffer, raw, sizeof raw);
+              if (interrupted && frames == 5)
+                {
+                  g_assert_true (self->profile->press.select.has_best);
+                  memset (usb.pending->buffer, 60, EGIS0575_IMGSIZE);
+                  usb.pending->actual_length = EGIS0575_IMGSIZE;
+                  g_assert_true (finger_detected (self, usb.pending));
+                }
+              frames++;
+            }
+        }
+      else
+        {
+          guint8 status = address == 0x2d ? 5 : address == 0x35 ? 0 : 1;
+
+          fill_synthetic_ack (usb.pending->buffer, usb.pending->length, status);
+          usb.pending->buffer[4] = address;
+          if (command == 0x62)
+            usb.pending->buffer[9] = frames ? 99 : 120;
+        }
+      complete_test_transfer (NULL);
+    }
+  drain_test_shutdown ();
+  frame_time = 0;
+  g_assert_cmpuint (reads, ==, 1);
+  g_assert_cmpuint (uploads, ==, MAX (1u, presses));
+  g_assert_cmpuint (frames, ==, 3 + 3 * presses);
+  g_assert_null (self->profile);
+}
+
+static void
+test_idle_diagnostic (void)
+{
+  FpDeviceClass *klass = g_type_class_ref (fpi_device_egis0575_get_type ());
+  FpDeviceClass saved = *klass;
+  g_autoptr(FpDeviceEgis0575) self = NULL;
+  g_autoptr(GError) error = NULL;
+  ActionResult capture = { 0 };
+  guint counts[2] = { 0 }, handler;
+
+  reset_test_usb ();
+  klass->type = FP_DEVICE_TYPE_VIRTUAL;
+  klass->open = mock_open;
+  klass->close = dev_close;
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  self->mask_diagnostic = TRUE;
+  g_assert_true (fp_device_open_sync (FP_DEVICE (self), NULL, &error));
+  handler = g_log_set_handler (G_LOG_DOMAIN, G_LOG_LEVEL_MESSAGE, check_idle_message, counts);
+  fp_device_capture (FP_DEVICE (self), TRUE, NULL, collect_action_result, &capture);
+  drive_profile_usb (self, 0, FALSE);
+  await_action_result (&capture);
+  g_log_remove_handler (G_LOG_DOMAIN, handler);
+  g_assert_null (fp_device_capture_finish (FP_DEVICE (self), capture.result, &error));
+  g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_GENERAL);
+  g_assert_cmpstr (error->message, ==, "EH575 idle-only check complete");
+  g_clear_error (&error);
+  g_assert_cmpuint (counts[0], ==, 101);
+  g_assert_cmpuint (counts[1], ==, 1);
+  g_assert_null (self->profile);
+  g_assert_false (self->capture_armed);
+  g_assert_true (fp_device_close_sync (FP_DEVICE (self), NULL, &error));
+  g_clear_object (&capture.result);
+  g_clear_object (&self);
+  *klass = saved;
+  g_type_class_unref (klass);
+}
+
+static void
+test_profile_usb (gconstpointer data)
+{
+  FpDeviceClass *klass = g_type_class_ref (fpi_device_egis0575_get_type ());
+  FpDeviceClass saved = *klass;
+  g_autoptr(FpDeviceEgis0575) self = NULL;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(FpPrint) print = NULL, enrolled = NULL, restored = NULL;
+  g_autofree guint8 *bytes = NULL;
+  gsize size = 0;
+  ActionResult enroll = { 0 };
+  FpDevice *dev;
+
+  reset_test_usb ();
+  klass->type = FP_DEVICE_TYPE_VIRTUAL;
+  klass->open = mock_open;
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  dev = FP_DEVICE (self);
+  self->allow_v7 = TRUE;
+  self->engine_enroll_input = GPOINTER_TO_UINT (data);
+  self->engine_enroll_samples = EGIS0575_E_ENROLL_MIN_SAMPLES;
+  self->finger_settle_ms = 250;
+  g_assert_true (fp_device_open_sync (dev, NULL, &error));
+  print = g_object_ref_sink (fp_print_new (dev));
+  fp_device_enroll (dev, print, NULL, NULL, NULL, NULL, collect_action_result, &enroll);
+  drive_profile_usb (self, self->engine_enroll_samples, FALSE);
+  await_action_result (&enroll);
+  enrolled = fp_device_enroll_finish (dev, enroll.result, &error);
+  g_assert_no_error (error);
+  g_assert_true (fp_print_serialize (enrolled, &bytes, &size, &error));
+  restored = fp_print_deserialize (bytes, size, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (restored);
+  g_clear_object (&enroll.result);
+
+  self->engine_enroll_input = EGIS0575_ENGINE_INPUT_CENTERED;
+  for (guint i = 0; i < 2; i++)
+    {
+      ActionResult verify = { 0 };
+      gboolean matched = FALSE;
+      guint groups;
+
+      match_calls = 0;
+      fp_device_verify (dev, restored, NULL, NULL, NULL, NULL, collect_action_result, &verify);
+      g_assert_cmpint (self->engine_verify_input, ==, GPOINTER_TO_UINT (data));
+      groups = self->engine_gallery_n;
+      g_assert_cmpuint (groups, >, 0);
+      drive_profile_usb (self, 1, i == 0);
+      await_action_result (&verify);
+      g_assert_cmpuint (self->engine_gallery_n, ==, 0);
+      if (i == 0)
+        {
+          g_assert_false (fp_device_verify_finish (dev, verify.result, &matched, NULL, &error));
+          g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_GENERAL);
+          g_assert_cmpuint (match_calls, ==, 0);
+          g_clear_error (&error);
+        }
+      else
+        {
+          g_assert_true (fp_device_verify_finish (dev, verify.result, &matched, NULL, &error));
+          g_assert_no_error (error);
+          g_assert_true (matched);
+          g_assert_cmpuint (match_calls, ==, groups);
+        }
+      g_clear_object (&verify.result);
+    }
+  g_assert_true (fp_device_close_sync (dev, NULL, &error));
+  g_assert_no_error (error);
+  g_clear_object (&self);
+  *klass = saved;
+  g_type_class_unref (klass);
+}
+
+static void
+test_suspend_resume_capture (void)
+{
+  FpDeviceClass *klass = g_type_class_ref (fpi_device_egis0575_get_type ());
+  FpDeviceClass saved = *klass;
+  g_autoptr(FpDeviceEgis0575) self = NULL;
+  g_autoptr(GError) error = NULL;
+  ActionResult capture = { 0 }, suspend = { 0 }, next = { 0 };
+
+  reset_test_usb ();
+  klass->type = FP_DEVICE_TYPE_VIRTUAL;
+  klass->open = mock_open;
+  klass->close = dev_close;
+  klass->capture = mock_capture_pending_ack;
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  g_assert_true (fp_device_open_sync (FP_DEVICE (self), NULL, &error));
+  fp_device_capture (FP_DEVICE (self), TRUE, NULL, collect_action_result, &capture);
+  self->profile = g_new0 (Egis0575Profile, 1);
+  self->profile->collected = 2;
+  fp_device_suspend (FP_DEVICE (self), NULL, collect_action_result, &suspend);
+  while (!self->stop)
+    g_main_context_iteration (NULL, TRUE);
+  g_assert_true (g_cancellable_is_cancelled (usb.cancellable));
+  g_assert_null (suspend.result);
+  complete_test_transfer (g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "suspending"));
+  g_assert_true (self->shutdown_started);
+  g_assert_false (g_cancellable_is_cancelled (usb.cancellable));
+  drain_test_shutdown ();
+  await_action_result (&suspend);
+  g_assert_cmpuint (capture.calls, ==, 1);
+  g_assert_null (fp_device_capture_finish (FP_DEVICE (self), capture.result, &error));
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
+  g_clear_error (&error);
+  g_assert_false (fp_device_suspend_finish (FP_DEVICE (self), suspend.result, &error));
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
+  g_clear_error (&error);
+  g_assert_null (self->profile);
+  g_assert_null (usb.pending);
+  g_assert_true (fp_device_resume_sync (FP_DEVICE (self), NULL, &error));
+  g_assert_no_error (error);
+  klass->capture = dev_capture;
+  fp_device_capture (FP_DEVICE (self), TRUE, NULL, collect_action_result, &next);
+  while (!usb.pending)
+    g_main_context_iteration (NULL, TRUE);
+  g_assert_cmpint (fpi_ssm_get_cur_state (self->capture_ssm), ==, SM_PRE_CAL_RESET);
+  g_assert_cmpuint (self->background_warmup_remaining, ==, 3);
+  g_assert_cmpuint (self->cal_state.uploaded_data_generation, ==, 0);
+  g_assert_false (self->capture_armed);
+  g_assert_null (self->background);
+  fpi_device_remove (FP_DEVICE (self));
+  complete_test_transfer (g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "removed"));
+  await_action_result (&next);
+  g_assert_null (fp_device_capture_finish (FP_DEVICE (self), next.result, &error));
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
+  g_clear_error (&error);
+  g_assert_false (fp_device_close_sync (FP_DEVICE (self), NULL, &error));
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
+  g_clear_object (&next.result);
+  g_clear_object (&capture.result);
+  g_clear_object (&suspend.result);
+  g_clear_object (&self);
+  *klass = saved;
+  g_type_class_unref (klass);
+}
+
+static void
+test_removed_lifecycle (gconstpointer data)
+{
+  guint mode = GPOINTER_TO_UINT (data);
+  FpDeviceClass *klass = g_type_class_ref (fpi_device_egis0575_get_type ());
+  FpDeviceClass saved = *klass;
+  g_autoptr(FpDeviceEgis0575) self = NULL;
+  g_autoptr(GError) error = NULL;
+  ActionResult capture = { 0 };
+  guint submitted;
+
+  reset_test_usb ();
+  klass->type = FP_DEVICE_TYPE_VIRTUAL;
+  klass->open = mock_open;
+  klass->close = dev_close;
+  klass->capture = mode == 4 ? mock_capture_shutdown : mode == 5 ? mock_capture_delayed : mock_capture_pending_ack;
+  self = g_object_new (fpi_device_egis0575_get_type (), NULL);
+  g_object_set_data (G_OBJECT (self), "pending-ack-mode", GUINT_TO_POINTER (mode & 3));
+  g_assert_true (fp_device_open_sync (FP_DEVICE (self), NULL, &error));
+  fp_device_capture (FP_DEVICE (self), TRUE, NULL, collect_action_result, &capture);
+  if (mode == 4)
+    {
+      g_autoptr(FpImage) image = NULL;
+
+      await_action_result (&capture);
+      image = fp_device_capture_finish (FP_DEVICE (self), capture.result, &error);
+      g_assert_no_error (error);
+      g_assert_nonnull (image);
+    }
+  submitted = usb.submissions;
+  if (mode != 1)
+    fpi_device_remove (FP_DEVICE (self));
+  if (mode != 5)
+    {
+      g_assert_true (self->transfer_in_flight);
+      if (mode != 1)
+        g_assert_true (g_cancellable_is_cancelled (usb.cancellable));
+      complete_test_transfer (g_error_new_literal (G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE,
+                                                   "synthetic disconnect"));
+    }
+  if (mode != 4)
+    {
+      await_action_result (&capture);
+      g_assert_null (fp_device_capture_finish (FP_DEVICE (self), capture.result, &error));
+      g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
+      g_clear_error (&error);
+    }
+  g_assert_false (self->running);
+  g_assert_null (self->capture_ssm);
+  g_assert_null (usb.pending);
+  g_assert_cmpuint (usb.submissions, ==, submitted);
+  g_assert_cmpuint (capture.calls, ==, 1);
+  if (mode == 1)
+    fpi_device_remove (FP_DEVICE (self));
+  g_assert_false (fp_device_close_sync (FP_DEVICE (self), NULL, &error));
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
+  g_clear_object (&capture.result);
+  g_clear_object (&self);
+  *klass = saved;
+  g_type_class_unref (klass);
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
+  g_test_add_func ("/egis0575/protocol/linux-short-acks", test_linux_short_acks);
+  g_test_add_func ("/egis0575/enroll/diversity-budget", test_enroll_diversity);
+  g_test_add_func ("/egis0575/profile/idle-diagnostic", test_idle_diagnostic);
+  g_test_add_data_func ("/egis0575/profile/usb-local", GUINT_TO_POINTER (EGIS0575_ENGINE_INPUT_PROFILE_LOCAL), test_profile_usb);
+  g_test_add_data_func ("/egis0575/profile/usb-sensor", GUINT_TO_POINTER (EGIS0575_ENGINE_INPUT_PROFILE_SENSOR), test_profile_usb);
+  g_test_add_func ("/egis0575/lifecycle/suspend-resume-capture", test_suspend_resume_capture);
+  g_test_add_data_func ("/egis0575/disconnect/waiting-action", GINT_TO_POINTER (2), test_old_loop_new_action);
+  g_test_add_func ("/egis0575/profile/idle-mask", test_profile_mask);
+  g_test_add_data_func ("/egis0575/profile/local", GUINT_TO_POINTER (EGIS0575_ENGINE_INPUT_PROFILE_LOCAL), test_profile_action);
+  g_test_add_data_func ("/egis0575/profile/sensor", GUINT_TO_POINTER (EGIS0575_ENGINE_INPUT_PROFILE_SENSOR), test_profile_action);
+  for (guint i = 0; i < 6; i++)
+    {
+      g_autofree char *name = g_strdup_printf ("/egis0575/disconnect/phase-%u", i);
+
+      g_test_add_data_func (name, GUINT_TO_POINTER (i), test_removed_lifecycle);
+    }
   const char *ack_commands[] = { "60", "61", "62-67-03", "63-9", "63-13", "63-18", "73" };
   const char *response_shapes[] = { "success", "bad-magic", "bad-status", "short", "null", "zero-header", "long" };
   for (guint command = 0; command < G_N_ELEMENTS (ack_test_packets); command++)
@@ -4989,6 +5767,7 @@ main (int argc, char **argv)
   g_test_add_func ("/egis0575/enroll/engine-threshold", test_engine_enroll_threshold);
   g_test_add_func ("/egis0575/enroll/engine-results", test_engine_enroll_results);
   g_test_add_func ("/egis0575/enroll/engine-group-bounds", test_engine_enroll_group_bounds);
+  g_test_add_func ("/egis0575/profile/template-v7", test_profile_template);
   g_test_add_func ("/egis0575/enroll/observation-payloads", test_enroll_observation_payloads);
   g_test_add_data_func ("/egis0575/enroll/v3-mixed-reject-cap", GUINT_TO_POINTER (0), test_enroll_candidate_sequence);
   g_test_add_data_func ("/egis0575/enroll/v5-mixed-reject-cap", GUINT_TO_POINTER (1), test_enroll_candidate_sequence);

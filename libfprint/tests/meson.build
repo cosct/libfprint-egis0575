@@ -364,6 +364,13 @@ foreach test_name: unit_tests
             '../libfprint/drivers/egis0575/egis0575-template.c',
             '../libfprint/drivers/egis0575/egis0575-stage2.c',
             '../libfprint/drivers/egis0575/egis0575-debug.c',
+            '../libfprint/drivers/egis0575/egis0575-profile.c',
+            '../libfprint/drivers/egis0575/egis0575-preprocess.c',
+            '../libfprint/drivers/egis0575/egis0575-preprocess-corners.c',
+            '../libfprint/drivers/egis0575/egis0575-preprocess-repair.c',
+            '../libfprint/drivers/egis0575/egis0575-preprocess-quality.c',
+            '../libfprint/drivers/egis0575/egis0575-preprocess-select.c',
+            '../libfprint/drivers/egis0575/egis0575-preprocess-profile.c',
         )
     endif
     if test_name in ['egis0575', 'egis0575-matcher']

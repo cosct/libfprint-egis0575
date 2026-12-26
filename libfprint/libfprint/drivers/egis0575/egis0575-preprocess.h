@@ -252,6 +252,7 @@ typedef struct
   int32_t best_ridge_bands;                /* A55C accepted ridge_bands */
   int32_t best_detect_percentage;          /* A55C accepted detect_percentage */
   uint32_t area_flags;                     /* A30C *a2: 0, 1 (<=1), or 8 (2..7) */
+  int32_t best_index;                      /* 1-based index across both stages */
   int has_best;
   uint8_t best_image[EGIS0575_P_PIXELS];   /* winning post-NOT/corner 103x52 frame */
 } Egis0575PSelectState;

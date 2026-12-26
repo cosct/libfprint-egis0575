@@ -8,6 +8,10 @@ examples = [
     'clear-storage',
 ]
 
+if 'egis0575' in drivers
+    executable('egis0575-idle-check', 'egis0575-idle-check.c', dependencies: libfprint_dep)
+endif
+
 foreach example: examples
     executable(example,
         [ example + '.c', 'storage.c', 'utilities.c' ],

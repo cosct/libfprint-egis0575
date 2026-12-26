@@ -415,6 +415,7 @@ egis0575_p_select_step (Egis0575PSelectState *state,
           next.best_corner8 = quality.corner8;
           next.best_ridge_bands = post_check.ridge_bands;
           next.best_detect_percentage = post_check.detect_percentage;
+          next.best_index = next.down_frames;
           next.has_best = 1;
           memcpy (next.best_image, working.data, S_N);
           next.stage = EGIS0575_P_SELECT_STAGE_BEST;
@@ -442,6 +443,7 @@ egis0575_p_select_step (Egis0575PSelectState *state,
         {
           next.best_quality = quality.quality;
           next.best_corner8 = quality.corner8;
+          next.best_index = next.down_frames + next.best_frames;
           next.has_best = 1;
           memcpy (next.best_image, working.data, S_N);
         }

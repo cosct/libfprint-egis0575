@@ -12,6 +12,38 @@
 #include "egis0575-stage2.h"
 #include "egis0575-template.h"
 
+/* Shared by the driver and the optional NBIS-enabled v7 replay. */
+FpImage *
+egis0575_background_snapshot (const guint8 *pixels, const guint8 *background,
+                              guint active_width, guint padded_width)
+{
+  FpImage *img;
+
+  if (!pixels || !active_width || active_width > EGIS0575_SENSOR_STRIDE_X ||
+      padded_width < active_width || padded_width > EGIS0575_SENSOR_STRIDE_X + 3)
+    return NULL;
+
+  img = fp_image_new (padded_width, EGIS0575_SENSOR_STRIDE_Y);
+  img->flags = FPI_IMAGE_COLORS_INVERTED;
+  /* Keep ppmm at fp_image_new's 0: the NBIS gate was calibrated at ppmm=0.
+   * CAPTURE clients cannot infer physical dimensions from this image. */
+  for (guint y = 0; y < EGIS0575_SENSOR_STRIDE_Y; y++)
+    {
+      guint8 *row = img->data + y * padded_width;
+
+      for (guint x = 0; x < active_width; x++)
+        {
+          guint i = y * EGIS0575_SENSOR_STRIDE_X + x;
+
+          /* SF314-43 presses can fall on either side of the idle baseline. */
+          row[x] = background ? CLAMP (128 + (gint) pixels[i] - background[i], 0, 255) : pixels[i];
+        }
+      for (guint x = active_width; x < padded_width; x++)
+        row[x] = row[active_width - 1];
+    }
+  return img;
+}
+
 gsize
 egis0575_count_finger_pixels_raw (FpiUsbTransfer *transfer)
 {

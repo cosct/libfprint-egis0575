@@ -1,5 +1,5 @@
 /*
- * EH575 biometric memory wiping, calibration-block check, v3/v5/v6 template
+ * EH575 biometric memory wiping, calibration-block check, v3/v5/v6/v7 template
  * packing/unpacking, and legacy gallery match selection.
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -8,7 +8,7 @@
 
 #include <string.h>
 
-#include "drivers_api.h"
+#include "fpi-log.h"
 #include "egis0575-template.h"
 
 /* Biometric material (feature descriptors, probe/template frames) must not
@@ -247,7 +247,7 @@ invalid_frames:
   return FALSE;
 }
 
-/* ---- Windows engine templates (version 5 / 6) ---- */
+/* ---- Windows engine templates (versions 5, 6 and experimental 7) ---- */
 
 void
 egis0575_engine_set_clear (Egis0575EFeatureSet *set)
@@ -273,6 +273,13 @@ egis0575_engine_set_clear (Egis0575EFeatureSet *set)
 gboolean
 egis0575_engine_set_parse (const guint8 *payload, gsize len, Egis0575EFeatureSet *set)
 {
+  return egis0575_engine_set_parse_input (payload, len, EGIS0575_ENGINE_INPUT_RAW, set);
+}
+
+gboolean
+egis0575_engine_set_parse_input (const guint8 *payload, gsize len,
+                                  Egis0575EngineInput input, Egis0575EFeatureSet *set)
+{
   guint count, width, height;
 
   memset (set, 0, sizeof (*set));
@@ -282,7 +289,7 @@ egis0575_engine_set_parse (const guint8 *payload, gsize len, Egis0575EFeatureSet
   width = payload[4] | (payload[5] << 8);
   height = payload[6] | (payload[7] << 8);
   if (count < EGIS0575_ENGINE_STORED_MIN_FEATURES || count > EGIS0575_E_ENROLL_MAX_FEATURES ||
-      width != 308 || height != 154 || payload[8] != EGIS0575_E_CHANNELS ||
+      !egis0575_input_dimensions (input, width, height) || payload[8] != EGIS0575_E_CHANNELS ||
       len != 11 + (gsize) count * 69)
     return FALSE;
 
@@ -341,11 +348,24 @@ egis0575_pack_engine_frames (GBytes **payloads, guint n, Egis0575EngineInput inp
   GVariantBuilder outer;
 
   if (!payloads || n == 0 || n > EGIS0575_E_ENROLL_MAX_SAMPLES ||
-      (input != EGIS0575_ENGINE_INPUT_RAW && input != EGIS0575_ENGINE_INPUT_CENTERED))
+      (input != EGIS0575_ENGINE_INPUT_RAW && input != EGIS0575_ENGINE_INPUT_CENTERED &&
+       !egis0575_is_profile (input)))
     return NULL;
   for (guint i = 0; i < n; i++)
-    if (!payloads[i])
-      return NULL;
+    {
+      if (!payloads[i])
+        return NULL;
+      if (egis0575_is_profile (input))
+        {
+          Egis0575EFeatureSet checked;
+          gsize len;
+          const guint8 *data = g_bytes_get_data (payloads[i], &len);
+
+          if (!egis0575_engine_set_parse_input (data, len, input, &checked))
+            return NULL;
+          egis0575_engine_set_clear (&checked);
+        }
+    }
 
   g_variant_builder_init (&outer, G_VARIANT_TYPE ("aay"));
   for (guint i = 0; i < n; i++)
@@ -356,42 +376,32 @@ egis0575_pack_engine_frames (GBytes **payloads, guint n, Egis0575EngineInput inp
       g_variant_builder_add (&outer, "@ay", g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
                                                                       data, len, 1));
     }
+  if (egis0575_is_profile (input))
+    return g_variant_new ("(yyy@aay)", EGIS0575_ENGINE_TEMPLATE_PROFILE,
+                          EGIS0575_ENGINE_PROFILE_IDLE,
+                          input == EGIS0575_ENGINE_INPUT_PROFILE_SENSOR ? 1 : 0,
+                          g_variant_builder_end (&outer));
   return g_variant_new ("(yy@aay)", (guint8) EGIS0575_ENGINE_TEMPLATE_VERSION,
                         (guint8) input, g_variant_builder_end (&outer));
 }
 
-/* Unpack both historical raw and input-tagged v5/v6 templates. */
+/* The stored policy governs every record, including intermediate groups. */
 gboolean
 egis0575_unpack_engine_frames (GVariant *data, Egis0575EFeatureSet **out_sets, guint *out_n,
                                Egis0575EngineInput *out_input)
 {
   g_autoptr(GVariant) frames = NULL;
-  gboolean tagged_input = FALSE;
-  guint8 version = 0, input = EGIS0575_ENGINE_INPUT_RAW;
+  Egis0575EngineInput input;
   guint n;
 
   *out_sets = NULL;
   *out_n = 0;
   *out_input = EGIS0575_ENGINE_INPUT_RAW;
-  if (!data)
-    return FALSE;
-  if (g_variant_is_of_type (data, G_VARIANT_TYPE ("(yyaay)")))
-    {
-      tagged_input = TRUE;
-      g_variant_get (data, "(yy@aay)", &version, &input, &frames);
-    }
-  else if (g_variant_is_of_type (data, G_VARIANT_TYPE ("(yaay)")))
-    g_variant_get (data, "(y@aay)", &version, &frames);
-  else
-    return FALSE;
-  if ((tagged_input && version != EGIS0575_ENGINE_TEMPLATE_VERSION) ||
-      (!tagged_input && version != EGIS0575_ENGINE_TEMPLATE_VERSION_LEGACY) ||
-      (input != EGIS0575_ENGINE_INPUT_RAW && input != EGIS0575_ENGINE_INPUT_CENTERED))
+  frames = egis0575_engine_container (data, &input);
+  if (!frames)
     return FALSE;
 
   n = (guint) g_variant_n_children (frames);
-  if (n == 0 || n > 64)
-    return FALSE;
 
   Egis0575EFeatureSet *sets = g_new0 (Egis0575EFeatureSet, n);
   for (guint i = 0; i < n; i++)
@@ -400,7 +410,7 @@ egis0575_unpack_engine_frames (GVariant *data, Egis0575EFeatureSet **out_sets, g
       gsize len = 0;
       const guint8 *bytes = g_variant_get_fixed_array (payload, &len, 1);
 
-      if (!egis0575_engine_set_parse (bytes, len, &sets[i]))
+      if (!egis0575_engine_set_parse_input (bytes, len, input, &sets[i]))
         {
           for (guint k = 0; k <= i; k++)
             egis0575_engine_set_clear (&sets[k]);

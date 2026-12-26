@@ -52,18 +52,20 @@
 - **ACK、`fill_mean` 与 VDM 校准元数据**：对已确认的 ACK 命令检查准确长度、`SIGE` 与成功字节再推进校准状态
   （64/72 原始数据及 97/71 未确认字段不套用统一成功位，shutdown 保持 best-effort）；
   分离追踪 VDM-only 来源、数据/上传 generation，并在零额外 USB 流量下从 `CAL_PHASE_3[0]`（`62 67 03`）
-  采集 `resp[9]` 作为 `calib[0x14FA]`（`fill_mean`）。运行时未新增三帧坏点采样、其余 12 标量或磁盘缓存。
+  采集 `resp[9]` 作为 `calib[0x14FA]`（`fill_mean`）。已加入本机 `60/61` 完整短回复回归。其余 12 个键的来源和局限见[校准证据](docs/eh575-calibration-evidence.md)。
+- **[v7 运行时实验](docs/eh575-runtime.md)**：默认关闭。`EGIS0575_ENGINE_INPUT=profile-308` 或 `profile-180` 用现有三帧空闲读数建立本次操作的坏点表，接入 AD80、选帧、NBIS、修复与垂直翻转。两种几何分开保存，禁止混用。`EGIS0575_ALLOW_V7=1` 可只启用验证。旧版驱动无法验证 v7，请仅用隔离测试模板。
+- **录入与设备生命周期**：`EGIS0575_ENROLL_DIVERSITY=1` 可单独试验同位置重试。移除设备时取消并排空传输，支持清理休眠期间移除的设备。实际唤醒恢复与[跨机型验收](docs/eh575-acceptance.md)仍待实测。
 - **空闲背景**：仍需连续 3 帧通过预热检查。前 4 个合格样本逐像素取平均，随后用权重 1/4 的指数移动平均跟踪漂移。这会改变 `centered` 图像的像素值，实际识别效果待真机对照。
 - **录入模板**：[PR #7](https://github.com/cosct/libfprint-egis0575/pull/7) 在新录入定稿时过滤越界坐标与无效角度，丢弃不足 5 个有效特征的组。旧模板不会被改写。
-- **离线回放**：`make -C tools check` 仅用合成数据自测。`egis0575-replay` 不包含 NBIS Stage-2，背景平均需显式指定 `--bg-avg`；结果仅用于离线比较。请勿上传原始帧、模板或会话记录。
-- **离线 180×91 几何与混合尺寸防护**：离线引擎可分别验证 308×154 与直接输入 180×91，提取/匹配/定稿均拒绝混合尺寸，
+- **离线回放**：`make -C tools check` 仅用合成数据自测。`egis0575-replay --compare-geometry` 可在无模板时比较两种尺寸。另有 `egis0575-replay-nbis` 为 v7 加入 NBIS Stage-2。v7 固定平均背景，旧模板可选 `--bg-avg`。请勿上传原始帧、模板或会话记录。
+- **180×91 几何与混合尺寸防护**：实验引擎可分别验证 308×154 与直接输入 180×91，提取/匹配/定稿均拒绝混合尺寸，
   并提供独立反相与垂直翻转步骤，不改变既有 308×154 运行时模板。
 - **独立离线前处理模块群（均不被默认驱动调用）**：
   - `egis0575-preprocess.c`：三帧坏点 mask 基础门、`85D0` 6 字节 `0x26` 检测网格坏点避让搜索
     （`egis0575_p_adjust_detect_grid`）、显式 mask/`fill_mean` 统计与减最小值、整数 offset/Otsu/gain/contrast 与反相。
   - `egis0575-preprocess-corners.c`：独立 160×80 coherence 角区归一链（不以六类质量模型替代）。
   - `egis0575-preprocess-repair.c`：方向、插值与逐点即时更新修复（5357B 完整 mask 与只读 5356B 校准 host 包装，
-    显式 padding，不冒充未初始化的 B848 原入口）。
+    显式 padding；目标版 B848 入口另有 56 组受控对拍）。
   - `egis0575-preprocess-quality.c`：144×80 `AD80` 质量模型（18/18 DLL/C 对拍一致）与 `78B4` VDM 手指在位门（`quality > 185`）。
   - `egis0575-preprocess-select.c`：`154E8` 脊线/占比检测（36/36 DLL/C 对拍一致）与 `A55C`/`A30C` 离线多帧选帧状态机。
   - `egis0575-preprocess-profile.c`：区分 `CAPTURE_SELECTED` 与 `BOOT` 的离线单帧变换（支持外供质量与自包含 AD80 双入口）。

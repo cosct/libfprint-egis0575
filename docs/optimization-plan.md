@@ -8,23 +8,23 @@
 
 - **驱动源码重构与模块边界**：全部 EH575 驱动文件收拢至 `libfprint/libfprint/drivers/egis0575/`；`egis0575.h` 报文表拆入 `egis0575-packets.h`；原 `egis0575.c` 的模板打包/校验、NBIS Stage-2 管线与 0600 调试落盘拆为 `egis0575-template.{c,h}`、`egis0575-stage2.{c,h}`、`egis0575-debug.{c,h}`；6 个离线前处理模块的公共整数/图像/Otsu/coherence helper 抽入纯头文件 `egis0575-preprocess-internal.h`；`libfprint-2.so` 零 `egis` 导出符号。
 - **ACK／生命周期与 `fill_mean` 采集**：60/61、确认的 `62 67 03`、现有 63 和 73 回复按准确长度、`SIGE` 与 `[6] == 1` 校验；`[5]` 保留数据／轮询进度语义；64/72 只校 5356 字节原始数据，97 revision 与 71 的未知字段不套成功位。在零额外 USB 流量前提下，从已发送的 `CAL_PHASE_3[0]`（`62 67 03`）回复采集 `resp[9]` 作为 `calib[0x14FA]`（`fill_mean`），随 `SM_CAL_CHECK` 提交并在异常/fallback/清理路径严格清零。shutdown 保持 best-effort，单传输、取消排空与 200 次 per-claim 预算不变。
-- **校准基础**：来源、VDM-only 有效性、本地数据 generation、硬件成功上传关联与 `fill_mean` 分开保存；reclaim/close 撤销硬件关联但不冒充数据失效。保留原有 fresh-read 与 fallback，只擦除本驱动拥有的内存；没有新增三帧坏点硬件采样、磁盘缓存或其余 12 标量的近似实现。
+- **校准基础**：来源、VDM-only 有效性、本地数据 generation、硬件成功上传关联与 `fill_mean` 分开保存。v7 使用当次通过 AD80 的新校准块与三帧空闲读数，只在本次操作内缓存坏点表。原有模板保留原来的 fresh-read 与 fallback。没有新增磁盘缓存、专用 `85D0` 采集或测量值猜测。
 - **离线几何与算术修复**：现有 extract/finalize 继续严格 308×154；新受限 geometry API 可离线验证 103×52 直接提取到 180×91，`engine_match` 同步拒绝混合尺寸，noise/structured 两组 payload 与 DLL 内部对拍 golden 一致；反相与垂直翻转作为独立纯图像步骤；块分类器平方溢出显式保留 DLL 32 位回绕（UBSan 通过）。
 - **离线前处理、修复、质量、选帧与 profile（均未接入默认运行时）**：
   - `egis0575-preprocess.c`：三帧坏点 mask 基础门、`85D0` 6 字节 `0x26` 检测网格坏点避让搜索（`egis0575_p_adjust_detect_grid`，无解或零步长回退 `{0x06, 0x60, 0x05, 0x05, 0x2F, 0x06}`）、显式 mask／`fill_mean` 的统计与字节减最小值、整数 offset／Otsu／gain／contrast 和固定原生反相；全坏点报错不复制除零。
   - `egis0575-preprocess-corners.c`：独立 160×80 coherence 链，保留 `mean >= 245` 分支、32 位回绕与四角 8×8 分组。
-  - `egis0575-preprocess-repair.c`：固定 103×52/window16，低层 API 统一 5357 字节 mask，校准 host 包装只读 5356 字节原 mask 并显式传入 padding，保留 packed-mask 回绕门、encoded 方向、插值边界与同轮即时 `mask=2`；不执行 B848 未初始化全入口。
+  - `egis0575-preprocess-repair.c`：固定 103×52/window16，低层 API 使用 5357 字节 mask，校准 host 包装只读 5356 字节原 mask 并显式传入 padding。目标 B848 入口 `R10` 的位 32–39 决定初始 padding，真实取值未知。
   - `egis0575-preprocess-quality.c`：144×80 mode 0 的 `AD80` 质量模型（`egis0575_p_quality`）及 `78B4` VDM 手指检测门（`egis0575_p_vdm_finger_check`，`quality > 185`）。
   - `egis0575-preprocess-select.c`：`154E8` 脊线/占比检测（`egis0575_p_finger_check`）与 `A55C`/`A30C` 离线多帧选帧状态机（`egis0575_p_select_*`）。
   - `egis0575-preprocess-profile.c`：明确区分 `CAPTURE_SELECTED` 与 `BOOT` 两种单帧命名变换，提供外部质量（`egis0575_p_profile_apply`）与自包含 AD80（`egis0575_p_profile_apply_measured`）双入口；owned 工作副本成功后一次提交并 volatile 擦除，参数或分配失败不修改调用方存储。
 - **空闲背景更新**：预热仍要求连续 3 帧合格。前 4 个有效空闲样本逐像素求平均，后续每个合格样本以 1/4 权重更新。持续误报按压时，恢复路径用通过空闲检查的新帧重建基线。`centered` 输入像素可能变化，识别率影响待真机对照。
 - **录入定稿**：[PR #7](https://github.com/cosct/libfprint-egis0575/pull/7) 在写入新模板前丢弃图像外的特征和不在 `[0, 360)` 范围内的角度。过滤后少于 5 个有效特征的组跳过，所有组均被丢弃时录入失败。验证端对旧模板的检查保持不变。
-- **离线回放**：`make -C tools check` 用合成数据检查 `egis0575-replay`。回放默认采用单帧背景，`--bg-avg` 才会平均可用的背景帧。回放不运行 NBIS Stage-2，不能替代实际驱动的录入和验证测试。
+- **离线回放**：`make -C tools check` 运行合成回归。v5/v6 通过 `--bg-avg` 启用背景平均，v7 固定平均。额外的 `egis0575-replay-nbis` 对 v7 使用真实 NBIS Stage-2，可在无模板时比较几何，详见[回放方法和结果](eh575-runtime.md)。
 - **当前离线门禁与 DLL/C 对拍汇总**：
   - 普通与 ASan/UBSan 完整 `unit-tests` 均 **13/13** 通过；十组 EH575 单测另以显式泄漏检测与遇错停止直接运行全部通过；`EGIS0575_ENGINE_SAMPLES=8/10/20` 三档驱动回归、离线工具 `make -C tools check` 与 Python `egis_matcher.py --self-test` 全通过。
   - 3.7.2.1 UMDF DLL 真实机器码差分对拍（`tools/egis0575-preprocess-oracle.py`）：基础/角区/修复合并 **789 组 DLL 夹具 / 769 个 C 目标**一致（含修复 592/592、角区 48/48、中间 24/24、基础 105/105；20 组 sum/mean 仅对照独立参考，不计 C 覆盖；dense/all-one 1/2 轮超预算明确未覆盖；B848 动态比较为 0）、纯 `AD80` **18/18** 一致、纯 `154E8` **36/36** 一致、混合 profile **24/24**（含 3/3 自包含 measured 控制）一致。详细 RVA、整数规则、SHA 与复现命令见 [UMDF 校准与离线前处理](windows-engine-pipeline.md#10-3721-umdf-校准与离线前处理未发布)。
 
-尚未接通新的 Windows 运行时输入或 v7 模板。两个 Windows 标量（`+0x09 detect_dc_f_g`、`+0x0A detect_mean`）的 fresh-object 清零与 cache 覆盖路径已查明，但非零硬件测量来源仍缺；Linux 运行时三帧坏点 mask 采样/缓存、`B848` 未初始化 padding 的可重现状态及来源可追溯的 Linux 实机 ACK 正向夹具均未闭合。`AGC_71`、完整录入冗余/学习、hardware detect 与 EH575 `suspend`/`resume` 均需独立真机验证，不因离线测试通过而开启或宣称 Windows parity。v3/v5/v6、默认 `centered` 输入、实时特征下限 11 与 `660/5` 验证门保持不变。
+**后续实验**：[v7 两种几何、AD80 选帧、录入冗余与设备移除](eh575-runtime.md)已接入。v7 和同位置重试默认关闭。新增 15 个 Linux 完整短 ACK 样本，受控模拟另覆盖 [B848 56 组和标量算术 6 组](eh575-calibration-evidence.md)，独立于上面的原 oracle。`+9/+A` 的非零硬件测量来源仍缺。`AGC_71`、完整 Windows 冗余/学习、hardware detect、真实 USB 与睡眠恢复、[跨机型 FAR/FRR](eh575-acceptance.md)仍待验证。v3/v5/v6、默认 `centered`、实时特征下限 11 与 `660/5` 保持不变。
 
 ## 当前实现
 
@@ -59,13 +59,13 @@
 
 ## 录入候选可观测性（当前主实现）
 
-统一 debug 行 `Enroll candidate:` 仅记录观测，不改变门限、legacy 的 12 阶段、v5 的 10（可配置 8..20）样本目标或候选池策略：
+`Enroll candidate:` 记录决策。以下为 v3/v5 默认路径；[v7 实验](eh575-runtime.md)按完成的窗口计 `candidate`，接触确认失败和入选后处理失败另记 `profile-down-failed` 与 `profile-repair-failed`。开启 `EGIS0575_ENROLL_DIVERSITY=1` 后，同位置候选改为 `same-spot` 并要求重试。
 
 - `stage` 记录当前录入进度。legacy 共 12 阶段，v5 默认 10 阶段，按实际配置显示总数。`candidate` 统计本阶段累计评估的帧数，包括未通过质量检查的帧。选帧时 `Enroll selection:` 单独记录窗口内的选中帧序号和帧数，窗口提交只计一次 `attempts`。
 - 原因：`reason=stage2-reject/features-low/features-high/exact-duplicate/same-spot/highly-similar-pooled/engine-extract-failed/engine-match-failed/serialize-failed/accept`。`features-high`、`exact-duplicate` 适用于 legacy；`highly-similar-pooled`、`engine-extract-failed`、`engine-match-failed`、`serialize-failed` 适用于 engine。v5 的同位置 helper 现在用于区分相似入池诊断与真正失败；相似候选仍推进阶段。
 - 质量：`stage2=accept/retry`、`grain` 百分比、`ridge` 像素数、NBIS `minutiae` 数、p5..p99 `stretch` 端点；另记 `features` 和适用时的 engine `binarize` status。未提取或不适用的值为 -1；binarize status 是观测字段，不是新增质量门，也不能据此声称与 DLL 原生质量等价。
 - `match_score`、`threshold`、`pairs`、`matched_stage` 记录当前路径的重叠分、门限、对应配对数与重叠阶段（1 起，0 表示未记录匹配）。v5 数值来自 DLL 对拍的 `ab80` matcher，same-placement 门使用 `score >= 240`、`votes >= 2`、平移严格小于 20 像素、旋转严格落在 0° 附近；它不是 legacy 的 650，也不是 v5 验证的 660/5。尚未评估时的零值也不是候选独立性的证明。
-- 预算：`rejects=N/4` 是本路径连续拒绝计数。`stage2-reject` 只增加 Stage-2 评估计数，不消耗该预算；`accept` 在清零预算后记录。第四个被拒候选终止录入，不存在“拒绝四次后照收”。
+- 预算：`rejects=N/4` 是本路径连续拒绝计数。v3/v5 轮询时的 `stage2-reject` 只增加评估计数，v7 选定的单帧未过 NBIS 则计一次拒绝。`accept` 在清零预算后记录，第四个连续被拒候选终止录入。
 
 该诊断不转储原始图像或描述子，但指标仍可能敏感，不能宣称匿名或隐私无风险；其他独立调试转储功能不由此关闭。
 
@@ -77,7 +77,7 @@
 
 1. **采集质量可观测性验收**：在授权真机回归中核对上述录入原因、每阶段 Stage-2 评估计数和连续拒绝预算；结合已有 engine 的 probe/gallery 数、best score/votes 诊断定位失败，不改变门限，也不因新增日志就宣称真机验收完成。
 2. **分别验证两项默认关闭实验**：先用同一份 v5 模板对比固定和自适应等待，记录从首次检测到手指到结果返回的中位数、p95 和重试次数；再固定验证策略，用分别录入的模板比较选帧开关对录入耗时、重试和跨按压识别的影响。保持质量和匹配门限一致，使用独立按压，分开记录居中和偏移情况。
-3. **真实设备与安全验收（仍待完成）**：当前尚无 0.2.5-1 或本地适配分支系统安装后的独立硬件、身份标注 FAR/FRR 与跨机型验收（历史限定本机记录见 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)）。native 替换因历史 shadow 分歧暂停，AGC 未验证，两项新实验与离线 Windows 3.7.2.1 模块均未默认启用。后续硬件检查须另获授权；原始帧和模板不入仓库，统计分享前仍需审查。
+3. **真实设备与安全验收（仍待完成）**：先在可读写的空闲设备上核实 `73` 上传和三帧预热，再对两种 v7 几何分别录入并按[验收计划](eh575-acceptance.md)独立测试。历史本机记录见 [Local hardware checks](windows-engine-pipeline.md#8-local-hardware-checks)，已有 54 组会话的离线选帧结果见[几何对照](eh575-runtime.md#两种几何的离线对照)。现有记录不能用于跨机型 FAR/FRR 结论。原始帧和模板不入仓库，统计分享前仍需审查。
 
 ## 安全约束
 

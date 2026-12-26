@@ -128,6 +128,8 @@ engine 与 legacy 之间自动回退。这是 Linux 本地模板边界，不是 
 
 ### 6.1 当前候选接纳与失败边界
 
+**开发分支实验**：`EGIS0575_ENROLL_DIVERSITY=1` 对 model-5 新录入启用同位置重试。每个候选只与各已录帧比较一次，同位置最高分并列时记录最早阶段。重复候选不入池，连续 4 次拒绝或用完目标样本数两倍的候选预算仍未完成时失败。最后一次恰好完成目标可成功。这是 Linux 试验策略；下文的相似入池行为仍为默认。v7 每个完成的选帧窗口只提交一个候选，详情见[运行时实验](eh575-runtime.md)。
+
 默认路径都先过 Stage-2 NBIS 门。legacy/v3 保持 **12 阶段，每阶段保留首个通过本路径
 质量、去重及必要序列化检查的候选**；v5 默认目标为 **10 个样本**，可用
 `EGIS0575_ENGINE_SAMPLES` 在 8..20 内覆盖。v5 通过 engine 提取和序列化的候选即使被
@@ -192,14 +194,14 @@ FAR/FRR，不证明当前 matcher 的安全性或覆盖提升，也不是 v5 重
 
 | 字段 | 含义与边界 |
 |---|---|
-| `action=enroll`、`path=v3/v5`、`stage` | 路径与当前阶段（1 起；legacy/v3 总数 12，v5 默认总数 10，可由样本配置覆盖） |
-| `candidate` | 当前阶段累计评估的帧数，包括质量检查失败的帧和同一窗口内参与选帧的各帧 |
-| `reason` | `stage2-reject`、`features-low`、`features-high`、`exact-duplicate`、`same-spot`、`highly-similar-pooled`、`engine-extract-failed`、`engine-match-failed`、`serialize-failed` 或 `accept`；按实际路径适用，不表示每条路径都有全部分支 |
+| `action=enroll`、`path=v3/v5/v7`、`stage` | 路径与当前阶段（1 起；legacy/v3 总数 12，model-5 默认总数 10，可由样本配置覆盖；v7 为实验模板） |
+| `candidate` | 当前阶段累计评估次数。v3/v5 按帧计，含质量失败和窗口各帧；v7 只在窗口收尾时计一次。 |
+| `reason` | `stage2-reject`、`features-low`、`features-high`、`exact-duplicate`、`same-spot`、`highly-similar-pooled`、`engine-extract-failed`、`engine-match-failed`、`serialize-failed` 或 `accept`；v7 另有 `profile-down-failed`（未确认接触）和 `profile-repair-failed`（获选图像处理失败）。 |
 | `stage2`、`grain`、`ridge`、`minutiae`、`stretch` | Stage-2 结果（`accept/retry`）、grain 百分比、ridge 像素数、NBIS minutiae 数、p5..p99 stretch 端点；不是 DLL 原生质量判定 |
 | `features`、`binarize` | 候选特征数，以及适用时的 engine binarize status；尚未提取或不适用的值用 -1，不代表零特征或 binarize 失败 |
 | `match_score`、`threshold`、`pairs`、`matched_stage` | 本路径重叠分、门限、对应配对数与已记录的重叠或重复阶段（1 起，0 表示未记录匹配）。未评估时的零值不证明候选独立，v3/v5 分数不可直接比较 |
-| `rejects` | 当前路径连续拒绝计数 / 本地上限 4；接纳时清零，`stage2-reject` 和 `highly-similar-pooled` 不增加 |
-| `attempts`、`pooled` | v5 累计提交给候选检查的次数，以及本次提交入池前已保存的样本数。一个选帧窗口只提交一次。这两个计数仅供 Linux 诊断。 |
+| `rejects` | 连续拒绝计数 / 本地上限 4，接纳时清零。v3/v5 轮询中的质量失败不计；v7 获选帧未通过 Stage-2 计一次。 |
+| `attempts`、`pooled` | model-5 累计提交给候选检查的次数，以及本次提交入池前已保存的样本数。一个选帧窗口只提交一次。仅在开启 diversity 时 `attempts` 限制总提交次数。 |
 
 其中 `features-high`、`exact-duplicate` 是 legacy 分支原因；
 `highly-similar-pooled`、`engine-extract-failed`、`engine-match-failed`、`serialize-failed` 是

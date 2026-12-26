@@ -35,6 +35,9 @@ do not establish a complete Windows port or security acceptance. Open items live
 |---|---|---|---|
 | 架构对比与决策 / Comparison & decisions | 四实现对比、七个匹配方案失败史、legacy 系数方案与 v5 引擎边界、稳定性工程 / Four-implementation comparison, the seven failed matchers, legacy vs v5 port boundaries, stability work | [comparison.md](comparison.md) | [comparison.en.md](comparison.en.md) |
 | 优化计划 / Optimization plan | 逆向结论 → 优化项的路线图与完成状态（工作文档）/ The reverse-engineering-to-optimization roadmap with status (working doc, Chinese) | [optimization-plan.md](optimization-plan.md) | — |
+| v7 实验 / Experimental v7 | 校准来源、两种几何、ACK、USB 生命周期和回放结果 / Calibration, geometries, ACKs, USB lifecycle and replay | [eh575-runtime.md](eh575-runtime.md) | [Summary](../README.en.md#local-adaptation-development-unreleased) |
+| 校准证据 / Calibration evidence | 标量、采样时序及 B848 的受控对拍 / Scalars, sampling and controlled B848 comparisons | [eh575-calibration-evidence.md](eh575-calibration-evidence.md) | — |
+| 身份标注验收 / Labelled verification | 跨机型 FAR/FRR 分组、区间和验收计划 / Grouped rates, intervals and test plans | [eh575-acceptance.md](eh575-acceptance.md) | — |
 | 阈值标定报告 / Threshold calibration | 录入相似拒绝阈值的数据分布证据 / The corpus distributions behind the enrollment similarity threshold | [enroll-sim-calibration.txt](enroll-sim-calibration.txt) | — |
 | 回馈 FAR 复核报告 / Feedback FAR recheck | 验证模板回馈的离线回放复核与灰区运行定位 / Offline replay recheck of verify-time template feedback, gray-zone runs identified | [verify-feedback-eval.txt](verify-feedback-eval.txt) | — |
 

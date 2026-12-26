@@ -73,8 +73,20 @@ not been system-installed or validated against real USB hardware:
   data and unconfirmed 97/71 fields are excluded; shutdown remains best-effort);
   track VDM-only provenance and data/upload generations separately, and capture
   `resp[9]` from the already-sent `CAL_PHASE_3[0]` (`62 67 03`) reply as
-  `calib[0x14FA]` (`fill_mean`) with zero extra USB traffic. No runtime
-  three-frame bad-pixel sampling, remaining 12 scalars, or disk cache are added.
+  `calib[0x14FA]` (`fill_mean`) with zero extra USB traffic. Tests include complete
+  Linux 60/61 replies. See [calibration evidence](docs/eh575-calibration-evidence.md)
+  for the remaining keys and limits of the comparison.
+- **[Experimental v7](docs/eh575-runtime.md)** (off by default): set
+  `EGIS0575_ENGINE_INPUT=profile-308` or `profile-180` for isolated test enrollments.
+  Each action builds an in-memory bad-pixel mask from three idle reads. The driver
+  selects one exposure using AD80, applies the NBIS gate, repairs pixels and flips
+  the image vertically. The geometry is stored in the template. Older drivers
+  cannot verify v7. `EGIS0575_ALLOW_V7=1` permits verification without changing
+  the enrollment default. Do not replace a working login template with v7.
+- **Enrollment and power management**: `EGIS0575_ENROLL_DIVERSITY=1` requests
+  a retry for repeated positions. Device removal cancels pending transfers and
+  allows cleanup even during suspend. Resume on actual hardware and [multi-model
+  acceptance](docs/eh575-acceptance.md) still need testing.
 - **Idle background**: warm-up still requires three consecutive qualifying frames.
   The driver averages the first four accepted idle frames per pixel, then tracks
   drift with a 1/4-weight exponential moving average. This changes `centered`
@@ -83,10 +95,12 @@ not been system-installed or validated against real USB hardware:
   filters out-of-bounds coordinates and invalid angles before storage and drops
   groups with fewer than five valid features. Existing templates stay untouched.
 - **Offline replay**: `make -C tools check` uses synthetic data only. The
-  `egis0575-replay` tool omits NBIS Stage-2 and requires `--bg-avg` for background
-  averaging. Use its results for offline comparisons only. Keep frames,
+  `egis0575-replay` tool omits NBIS Stage-2 and supports `--compare-geometry`
+  without a template. `egis0575-replay-nbis` adds the actual v7 NBIS gate.
+  Background averaging is built into v7 and opt-in via
+  `--bg-avg` for older templates. Keep frames,
   templates and session records private.
-- **Offline 180×91 geometry & mixed-size guard**: offline engine APIs support
+- **180×91 geometry & mixed-size guard**: the experimental engine APIs support
   both 308×154 and direct 180×91 extraction, reject mixed sizes across extract,
   match, and finalize, and provide standalone inversion/vertical-flip stages
   without changing existing 308×154 runtime templates.
@@ -98,7 +112,7 @@ not been system-installed or validated against real USB hardware:
   - `egis0575-preprocess-corners.c`: standalone 160×80 coherence corner normalization.
   - `egis0575-preprocess-repair.c`: direction, interpolation, and immediate per-pixel
     updates (5357 B full mask and read-only 5356 B calibrated host wrapper with
-    explicit padding, not the uninitialized B848 entry).
+    explicit padding; 56 controlled comparisons cover the target B848 entry).
   - `egis0575-preprocess-quality.c`: 144×80 `AD80` quality model (18/18 exact DLL/C
     agreement) and `78B4` VDM finger-presence gate (`quality > 185`).
   - `egis0575-preprocess-select.c`: `154E8` ridge/percentage detector (36/36 exact

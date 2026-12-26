@@ -150,6 +150,14 @@ a Linux local-template boundary, not Windows-storage compatibility.
 
 ### 6.1 Current candidate admission and failure boundaries
 
+**Development branch experiment:** `EGIS0575_ENROLL_DIVERSITY=1` requests a
+retry for a repeated position during model-5 enrollment. The first highest-scoring
+same-placement stage wins ties. The driver stops after four consecutive rejections
+or twice the target number of submitted candidates. Completing enrollment on the
+last attempt is allowed. This Linux policy is opt-in. The default still pools
+similar frames as described below. Each [v7 selection window](eh575-runtime.md)
+submits at most one candidate.
+
 By default both paths first pass the Stage-2 NBIS gate. Legacy/v3 retains
 **12 stages**, keeping at each stage the first candidate that passes that path's
 quality, deduplication, and serialization checks. V5 targets **10 samples by
@@ -240,14 +248,14 @@ stage and the candidate decision.
 
 | Field | Meaning and limits |
 |---|---|
-| `action=enroll`, `path=v3/v5`, `stage` | Path and current stage (1-based; legacy/v3 out of 12, v5 out of 10 by default and configurable by sample target) |
-| `candidate` | Total frame evaluations at this stage, including failed quality checks and each frame evaluated in a selection window |
-| `reason` | `stage2-reject`, `features-low`, `features-high`, `exact-duplicate`, `same-spot`, `highly-similar-pooled`, `engine-extract-failed`, `engine-match-failed`, `serialize-failed`, or `accept`; applicable to the actual path, not a claim that both paths have every branch |
+| `action=enroll`, `path=v3/v5/v7`, `stage` | Path and current stage (1-based; legacy/v3 out of 12, model-5 out of 10 by default; v7 is experimental) |
+| `candidate` | v3/v5 count individual frames evaluated at this stage, including failed quality checks. v7 counts completed selection windows. |
+| `reason` | `stage2-reject`, `features-low`, `features-high`, `exact-duplicate`, `same-spot`, `highly-similar-pooled`, `engine-extract-failed`, `engine-match-failed`, `serialize-failed`, or `accept`. v7 also reports `profile-down-failed` for unconfirmed contact and `profile-repair-failed` for a failed transform of the selected image. |
 | `stage2`, `grain`, `ridge`, `minutiae`, `stretch` | Stage-2 outcome (`accept/retry`), grain percentage, ridge-pixel count, NBIS minutiae count, and p5..p99 stretch endpoints; not a DLL-native quality verdict |
 | `features`, `binarize` | Candidate feature count and, where applicable, engine binarize status; -1 means unavailable or not applicable, not zero features or binarization failure |
 | `match_score`, `threshold`, `pairs`, `matched_stage` | Path-specific overlap score, gate, pair count, and overlapping or duplicate stage (1-based, 0 means no match recorded). Zero values before evaluation do not establish candidate independence. The two paths use different score scales. |
-| `rejects` | Current path's consecutive-rejection count / local limit 4; reset on acceptance and not incremented by `stage2-reject` or `highly-similar-pooled` |
-| `attempts`, `pooled` | For v5, total submissions to the candidate check and samples already in the pool before adding this candidate. Each completed selection window counts as one submission. Both counters are Linux diagnostics. |
+| `rejects` | Consecutive rejected submissions / limit 4. v3/v5 polling failures do not count. A completed v7 window rejected at Stage-2 counts once. An accepted submission resets the counter. |
+| `attempts`, `pooled` | For model-5, total submissions to the candidate check and samples already in the pool before adding this candidate. Each completed selection window counts as one submission. Only the diversity experiment uses `attempts` to enforce a total submission limit. |
 
 `features-high` and `exact-duplicate` are legacy-branch reasons;
 `highly-similar-pooled`, `engine-extract-failed`, `engine-match-failed`, and

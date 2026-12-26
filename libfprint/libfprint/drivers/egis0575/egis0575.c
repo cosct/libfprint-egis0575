@@ -40,20 +40,54 @@
 
 #define FP_COMPONENT "egis0575"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <glib/gstdio.h>
-#include <nbis.h>
 
 #include "egis0575.h"
+#include "egis0575-packets.h"
 #include "egis0575-engine.h"
 #include "egis0575-quality.h"
 #include "egis0575-matcher.h"
+#include "egis0575-template.h"
+#include "egis0575-stage2.h"
+#include "egis0575-debug.h"
 #include "drivers_api.h"
+
+/* Preserve internal helper names for egis0575.c and test-egis0575.c. */
+#define secure_wipe egis0575_secure_wipe
+#define calibration_block_is_broken egis0575_calibration_block_is_broken
+#define calibration_block_clear egis0575_calibration_block_clear
+#define feature_frames_equal egis0575_feature_frames_equal
+#define pack_feature_frames egis0575_pack_feature_frames
+#define unpack_feature_frames egis0575_unpack_feature_frames
+#define engine_set_clear egis0575_engine_set_clear
+#define engine_set_parse egis0575_engine_set_parse
+#define engine_set_pack egis0575_engine_set_pack
+#define pack_engine_frames egis0575_pack_engine_frames
+#define unpack_engine_frames egis0575_unpack_engine_frames
+#define probe_matches_gallery egis0575_probe_matches_gallery
+#define select_matching_probe egis0575_select_matching_probe
+#define count_finger_pixels_raw egis0575_count_finger_pixels_raw
+#define count_nonzero_bytes egis0575_count_nonzero_bytes
+#define frame_is_uniform egis0575_frame_is_uniform
+#define frame_pixel_std egis0575_frame_pixel_std
+#define normalize_snapshot_image_for_stage2 egis0575_normalize_snapshot_image_for_stage2
+#define histogram_percentile_value egis0575_histogram_percentile_value
+#define enhance_snapshot_image_stretch5 egis0575_enhance_snapshot_image_stretch5
+#define denoise_snapshot_median3x3 egis0575_denoise_snapshot_median3x3
+#define stage2_grain_pct_x1000 egis0575_stage2_grain_pct_x1000
+#define stage2_minutiae_count egis0575_stage2_minutiae_count
+#define image_basic_stats egis0575_image_basic_stats
+#define image_tone_stats egis0575_image_tone_stats
+#define debug_dump_max_files egis0575_debug_dump_max_files
+#define write_file_0600 egis0575_write_file_0600
+#define append_file_0600 egis0575_append_file_0600
+#define write_image_pgm egis0575_write_image_pgm
+#define maybe_write_live_frame_pgm egis0575_maybe_write_live_frame_pgm
+#define pgm_debug_enabled egis0575_pgm_debug_enabled
+#define pgm_debug_control_active egis0575_pgm_debug_control_active
+#define pgm_debug_interval_ms egis0575_pgm_debug_interval_ms
+#define dump_verify_image egis0575_dump_verify_image
 
 /*
  * ==================== Basic definitions ====================
@@ -98,12 +132,6 @@ typedef enum
   EGIS0575_ENGINE_QUALITY_SHADOW,
   EGIS0575_ENGINE_QUALITY_NATIVE,
 } Egis0575EngineQuality;
-
-typedef enum
-{
-  EGIS0575_ENGINE_INPUT_RAW,
-  EGIS0575_ENGINE_INPUT_CENTERED,
-} Egis0575EngineInput;
 
 typedef struct
 {
@@ -459,7 +487,6 @@ typedef enum
 static void report_finger_status (FpDeviceEgis0575 *self, gboolean present, const char *reason);
 static void calculate_finger_heuristics (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer,
                                          int *out_coverage, int *out_intensity);
-static gsize count_finger_pixels_raw (FpiUsbTransfer *transfer);
 static gboolean recycle_interface_claim (FpDevice *dev, const char *reason, GError **error);
 static void cancel_watchdog_cb (FpDevice *dev, gpointer user_data);
 static void capture_transfer_submit (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer,
@@ -467,27 +494,6 @@ static void capture_transfer_submit (FpDeviceEgis0575 *self, FpiUsbTransfer *tra
 static void agc_parse_response (FpDeviceEgis0575 *self, const Packet *pkt,
                                 FpiUsbTransfer *transfer);
 static void agc_reset_state (FpDeviceEgis0575 *self);
-static void secure_wipe (void *p, gsize len);
-
-static gboolean
-calibration_block_is_broken (const guint8 *calibration)
-{
-  guint8 last = calibration[EGIS0575_IMGSIZE - 1];
-
-  for (int i = EGIS0575_IMGSIZE - 2; i > EGIS0575_IMGSIZE - EGIS0575_CAL_BROKEN_TAIL_RUN; i--)
-    if (calibration[i] != last)
-      return FALSE;
-
-  return TRUE;
-}
-
-static void
-calibration_block_clear (guint8 **block)
-{
-  if (*block)
-    secure_wipe (*block, EGIS0575_IMGSIZE);
-  g_clear_pointer (block, g_free);
-}
 
 static void
 calibration_clear_active (FpDeviceEgis0575 *self)
@@ -702,464 +708,6 @@ report_finger_status (FpDeviceEgis0575 *self,
   fpi_device_report_finger_status (FP_DEVICE (self),
                                   present ? FP_FINGER_STATUS_PRESENT :
                                   self->capture_armed ? FP_FINGER_STATUS_NEEDED : FP_FINGER_STATUS_NONE);
-}
-
-/* Feature-template serialization:
- *   version 1: (y aa(qqyay)) — a version byte plus frames of features
- *              (x, y, orientation index, 64-byte descriptor);
- *   version 2: (y aa(qqyay) ay) — additionally embeds the 5356-byte
- *              calibration block captured at enroll time. The block is the
- *              VDM-only host fallback carried through fprintd's print
- *              storage, not the full Windows calibration state: when the
- *              sensor-side calibration read is invalidated (post-session all-zero
- *              block, §8 #3) the embedded copy is uploaded instead.
- *
- * The v0.2.0 driver wrote aa(qqay) and silently dropped the orientation
- * index even though scoring depends on it; prints stored in that format
- * cannot match after a reload and are rejected on unpack (re-enroll).
- * v3 marks signed-centered preprocessing and the reciprocal matcher policy.
- * v1/v2 cannot distinguish legacy clipping from the earlier untagged signed
- * pipeline. Reject them rather than silently mixing incompatible features. */
-#define EGIS0575_TEMPLATE_VERSION 3
-
-static GVariant *
-pack_feature_frames (const Egis0575MFeatureSet *sets, guint n_sets,
-                     const guint8 *calibration)
-{
-  GVariantBuilder outer;
-
-  g_variant_builder_init (&outer, G_VARIANT_TYPE ("aa(qqyay)"));
-  for (guint s = 0; s < n_sets; s++)
-    {
-      g_variant_builder_open (&outer, G_VARIANT_TYPE ("a(qqyay)"));
-      for (int i = 0; i < sets[s].n; i++)
-        {
-          const Egis0575MFeature *f = &sets[s].f[i];
-
-          g_variant_builder_add (&outer, "(qqy@ay)",
-                                 f->x, f->y, f->orient,
-                                 g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
-                                                            f->desc,
-                                                            EGIS0575_M_DESC_BYTES,
-                                                            1));
-        }
-      g_variant_builder_close (&outer);
-    }
-
-  return g_variant_new ("(y@aa(qqyay)@ay)",
-                        (guint8) EGIS0575_TEMPLATE_VERSION,
-                        g_variant_builder_end (&outer),
-                        g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
-                                                   calibration,
-                                                   calibration ? EGIS0575_IMGSIZE : 0,
-                                                   1));
-}
-
-/* Biometric material (feature descriptors, probe/template frames) must not
- * linger in freed heap memory. glib 2.68 (our minimum) has no
- * g_explicit_bzero, so wipe through a volatile pointer the compiler cannot
- * elide. */
-static void
-secure_wipe (void *p, gsize len)
-{
-  volatile guint8 *v = p;
-
-  while (len--)
-    *v++ = 0;
-}
-
-static gboolean
-feature_frames_equal (const Egis0575MFeatureSet *a, const Egis0575MFeatureSet *b)
-{
-  gboolean used[EGIS0575_M_MAX_FEATURES] = { FALSE };
-
-  if (a->n != b->n || a->n < 0 || a->n > EGIS0575_M_MAX_FEATURES)
-    return FALSE;
-  for (int i = 0; i < a->n; i++)
-    {
-      int j;
-
-      for (j = 0; j < b->n; j++)
-        if (!used[j] && a->f[i].x == b->f[j].x && a->f[i].y == b->f[j].y &&
-            a->f[i].orient == b->f[j].orient &&
-            memcmp (a->f[i].desc, b->f[j].desc, EGIS0575_M_DESC_BYTES) == 0)
-          {
-            used[j] = TRUE;
-            break;
-          }
-      if (j == b->n)
-        return FALSE;
-    }
-  return TRUE;
-}
-
-static gboolean
-unpack_feature_frames (GVariant             *data,
-                       Egis0575MFeatureSet **out_sets,
-                       guint                *out_n,
-                       guint8              **out_cal)
-{
-  Egis0575MFeatureSet *sets;
-  GVariant *frames;
-  guint8 version;
-  guint n_frames, fi;
-  guint8 *cal_copy = NULL;
-
-  *out_sets = NULL;
-  *out_n = 0;
-  if (out_cal)
-    *out_cal = NULL;
-
-  if (g_variant_is_of_type (data, G_VARIANT_TYPE ("aa(qqay)")))
-    {
-      fp_warn ("Enrolled print uses the v0 template format (no orientation data); "
-               "it is incompatible; re-enroll manually when ready");
-      return FALSE;
-    }
-
-  if (g_variant_is_of_type (data, G_VARIANT_TYPE ("(yaa(qqyay))")))
-    {
-      g_variant_get (data, "(y@aa(qqyay))", &version, &frames);
-      fp_warn ("Enrolled print has unsupported template version %u; preprocessing identity is required", version);
-      g_variant_unref (frames);
-      return FALSE;
-    }
-  else if (g_variant_is_of_type (data, G_VARIANT_TYPE ("(yaa(qqyay)ay)")))
-    {
-      GVariant *cal;
-      gsize cal_len = 0;
-      gconstpointer cal_data;
-
-      g_variant_get (data, "(y@aa(qqyay)@ay)", &version, &frames, &cal);
-      if (version != EGIS0575_TEMPLATE_VERSION)
-        {
-          fp_warn ("Enrolled print has unsupported template version %u; preprocessing identity is required", version);
-          g_variant_unref (frames);
-          g_variant_unref (cal);
-          return FALSE;
-        }
-      cal_data = g_variant_get_fixed_array (cal, &cal_len, 1);
-      if (cal_len != 0 && cal_len != EGIS0575_IMGSIZE)
-        {
-          fp_warn ("Enrolled print embeds a %zu-byte calibration block (expected %d); ignoring it",
-                   cal_len, EGIS0575_IMGSIZE);
-        }
-      else if (cal_len == EGIS0575_IMGSIZE)
-        {
-          /* Copied to the caller only on success: every FALSE return must
-           * leave *out_cal NULL and wipe this copy before freeing. */
-          cal_copy = g_memdup2 (cal_data, EGIS0575_IMGSIZE);
-        }
-      g_variant_unref (cal);
-    }
-  else
-    return FALSE;
-
-  n_frames = (guint) g_variant_n_children (frames);
-  if (n_frames == 0 || n_frames > 64)
-    {
-      calibration_block_clear (&cal_copy);
-      g_variant_unref (frames);
-      return FALSE;
-    }
-
-  sets = g_new0 (Egis0575MFeatureSet, n_frames);
-
-  for (fi = 0; fi < n_frames; fi++)
-    {
-      GVariant *frame = g_variant_get_child_value (frames, fi);
-      guint nf = (guint) g_variant_n_children (frame);
-      guint k;
-
-      if (nf < EGIS0575_M_MIN_FEATURES || nf > EGIS0575_M_MAX_FEATURES)
-        {
-          g_variant_unref (frame);
-          goto invalid_frames;
-        }
-
-      for (k = 0; k < nf; k++)
-        {
-          GVariant *feat = g_variant_get_child_value (frame, k);
-          GVariant *desc;
-          Egis0575MFeature *f = &sets[fi].f[k];
-          gsize len = 0;
-          const void *raw;
-
-          g_variant_get (feat, "(qqy@ay)", &f->x, &f->y, &f->orient, &desc);
-          raw = g_variant_get_fixed_array (desc, &len, 1);
-          if (len != EGIS0575_M_DESC_BYTES || f->orient >= EGIS0575_M_N_ORIENT ||
-              f->x >= ((EGIS0575_SENSOR_STRIDE_X + 3) / 4 * 4) * EGIS0575_RESIZE ||
-              f->y >= EGIS0575_SENSOR_STRIDE_Y * EGIS0575_RESIZE)
-            {
-              g_variant_unref (desc);
-              g_variant_unref (feat);
-              g_variant_unref (frame);
-              goto invalid_frames;
-            }
-          memcpy (f->desc, raw, EGIS0575_M_DESC_BYTES);
-          g_variant_unref (desc);
-          g_variant_unref (feat);
-          for (guint previous = 0; previous < k; previous++)
-            if (f->x == sets[fi].f[previous].x && f->y == sets[fi].f[previous].y)
-              {
-                g_variant_unref (frame);
-                goto invalid_frames;
-              }
-          sets[fi].n++;
-        }
-      g_variant_unref (frame);
-      for (guint previous = 0; previous < fi; previous++)
-        if (feature_frames_equal (&sets[fi], &sets[previous]))
-          goto invalid_frames;
-    }
-  g_variant_unref (frames);
-
-  if (out_cal)
-    *out_cal = g_steal_pointer (&cal_copy);
-  else
-    calibration_block_clear (&cal_copy);
-
-  *out_sets = sets;
-  *out_n = n_frames;
-  return TRUE;
-
-invalid_frames:
-  calibration_block_clear (&cal_copy);
-  g_variant_unref (frames);
-  secure_wipe (sets, (gsize) n_frames * sizeof (*sets));
-  g_free (sets);
-  return FALSE;
-}
-
-/* ---- Windows engine templates (version 5) ----
- *
- * Each frame is stored as the engine's own serialised feature payload (the
- * bytes egis0575_e_serialize() produces after its length wrapper).
- * New (yyaay) prints tag the input policy; historical (yaay) prints used raw
- * sensor pixels. Verification follows the template rather than the enrollment
- * environment so a preprocessing change cannot silently mix the two domains. */
-#define EGIS0575_ENGINE_TEMPLATE_VERSION_LEGACY 5
-#define EGIS0575_ENGINE_TEMPLATE_VERSION 6
-#define EGIS0575_ENGINE_STORED_MIN_FEATURES 5
-
-static void
-engine_set_clear (Egis0575EFeatureSet *set)
-{
-  if (!set)
-    return;
-  if (set->features)
-    {
-      secure_wipe (set->features, (gsize) MAX (set->count, 0) * sizeof (*set->features));
-      g_free (set->features);
-    }
-  if (set->match_image.data)
-    {
-      secure_wipe (set->match_image.data,
-                   (gsize) MAX (set->match_image.width, 0) * MAX (set->match_image.height, 0));
-      egis0575_e_image_free (&set->match_image);
-    }
-  memset (set, 0, sizeof (*set));
-}
-
-/* Rebuild a feature set from a serialised payload (header 0x47, 11 bytes,
- * then 69-byte records). */
-static gboolean
-engine_set_parse (const guint8 *payload, gsize len, Egis0575EFeatureSet *set)
-{
-  guint count, width, height;
-
-  memset (set, 0, sizeof (*set));
-  /* payload starts at the 0x47 header: 11 bytes, then 69-byte records */
-  if (!payload || len < 11 || payload[0] != 0x47 || payload[1] != 0x01)
-    return FALSE;
-  count = payload[2] | (payload[3] << 8);
-  width = payload[4] | (payload[5] << 8);
-  height = payload[6] | (payload[7] << 8);
-  /* The feature payload is produced by the model-5 extractor. Keep malformed
-   * or hand-crafted prints from turning the matcher into an unbounded parser
-   * or allocator. */
-  if (count < EGIS0575_ENGINE_STORED_MIN_FEATURES || count > EGIS0575_E_ENROLL_MAX_FEATURES ||
-      width != 308 || height != 154 || payload[8] != EGIS0575_E_CHANNELS ||
-      len != 11 + (gsize) count * 69)
-    return FALSE;
-
-  set->count = (int) count;
-  set->width = (int) width;
-  set->height = (int) height;
-  set->binarize_status = payload[9];
-  set->features = g_new0 (Egis0575EFeature, count);
-  for (guint i = 0; i < count; i++)
-    {
-      const guint8 *record = payload + 11 + (gsize) i * 69;
-      guint32 packed = record[3] | (record[4] << 8) | (record[5] << 16) | ((guint32) record[6] << 24);
-
-      set->features[i].x = record[0] | ((int32_t) (packed >> 18 & 7) << 8);
-      set->features[i].y = record[1] | ((int32_t) (packed >> 14 & 7) << 8);
-      set->features[i].angle = (int16_t) (record[2] | ((packed >> 13 & 1) << 8));
-      set->features[i].value = (int32_t) (packed & 0x1fff);
-      set->features[i].flag = (guint8) (packed >> 22 & 1);
-      set->features[i].priority = (int8_t) record[7];
-      /* The serializer omits unoriented (-1) features. Stored angles are
-       * canonical degrees, not arbitrary nine-bit values; coordinates are
-       * pixels inside the declared model-5 image. */
-      if (set->features[i].x >= set->width || set->features[i].y >= set->height ||
-          set->features[i].angle >= 360)
-        {
-          engine_set_clear (set);
-          return FALSE;
-        }
-      memcpy (set->features[i].desc, record + 8, EGIS0575_E_DESC_BYTES);
-    }
-  return TRUE;
-}
-
-/* Serialise one frame into a GBytes payload. */
-static GBytes *
-engine_set_pack (const Egis0575EFeatureSet *set)
-{
-  gsize capacity;
-  g_autofree guint8 *buffer = NULL;
-  int size;
-
-  if (!set || set->count < 1 || set->count > EGIS0575_E_ENROLL_MAX_FEATURES ||
-      (gsize) set->count > (G_MAXSIZE - 16) / 69)
-    return NULL;
-  capacity = 5 + 11 + (gsize) set->count * 69;
-  if (capacity > G_MAXINT)
-    return NULL;
-  buffer = g_malloc0 (capacity);
-  size = egis0575_e_serialize (set, buffer, (int) capacity);
-
-  if (size <= 5)
-    return NULL;
-  return g_bytes_new (buffer + 5, (gsize) size - 5);
-}
-
-static GVariant *
-pack_engine_frames (GBytes **payloads, guint n, Egis0575EngineInput input)
-{
-  GVariantBuilder outer;
-
-  if (!payloads || n == 0 || n > EGIS0575_E_ENROLL_MAX_SAMPLES ||
-      (input != EGIS0575_ENGINE_INPUT_RAW && input != EGIS0575_ENGINE_INPUT_CENTERED))
-    return NULL;
-  for (guint i = 0; i < n; i++)
-    if (!payloads[i])
-      return NULL;
-
-  g_variant_builder_init (&outer, G_VARIANT_TYPE ("aay"));
-  for (guint i = 0; i < n; i++)
-    {
-      gsize len = 0;
-      const guint8 *data = g_bytes_get_data (payloads[i], &len);
-
-      g_variant_builder_add (&outer, "@ay", g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
-                                                                      data, len, 1));
-    }
-  return g_variant_new ("(yy@aay)", (guint8) EGIS0575_ENGINE_TEMPLATE_VERSION,
-                        (guint8) input, g_variant_builder_end (&outer));
-}
-
-/* Unpack both historical raw and input-tagged v5 templates. */
-static gboolean
-unpack_engine_frames (GVariant *data, Egis0575EFeatureSet **out_sets, guint *out_n,
-                      Egis0575EngineInput *out_input)
-{
-  g_autoptr(GVariant) frames = NULL;
-  gboolean tagged_input = FALSE;
-  guint8 version = 0, input = EGIS0575_ENGINE_INPUT_RAW;
-  guint n;
-
-  *out_sets = NULL;
-  *out_n = 0;
-  *out_input = EGIS0575_ENGINE_INPUT_RAW;
-  if (!data)
-    return FALSE;
-  if (g_variant_is_of_type (data, G_VARIANT_TYPE ("(yyaay)")))
-    {
-      tagged_input = TRUE;
-      g_variant_get (data, "(yy@aay)", &version, &input, &frames);
-    }
-  else if (g_variant_is_of_type (data, G_VARIANT_TYPE ("(yaay)")))
-    g_variant_get (data, "(y@aay)", &version, &frames);
-  else
-    return FALSE;
-  if ((tagged_input && version != EGIS0575_ENGINE_TEMPLATE_VERSION) ||
-      (!tagged_input && version != EGIS0575_ENGINE_TEMPLATE_VERSION_LEGACY) ||
-      (input != EGIS0575_ENGINE_INPUT_RAW && input != EGIS0575_ENGINE_INPUT_CENTERED))
-    return FALSE;
-
-  n = (guint) g_variant_n_children (frames);
-  if (n == 0 || n > 64)
-    return FALSE;
-
-  Egis0575EFeatureSet *sets = g_new0 (Egis0575EFeatureSet, n);
-  for (guint i = 0; i < n; i++)
-    {
-      g_autoptr(GVariant) payload = g_variant_get_child_value (frames, i);
-      gsize len = 0;
-      const guint8 *bytes = g_variant_get_fixed_array (payload, &len, 1);
-
-      if (!engine_set_parse (bytes, len, &sets[i]))
-        {
-          for (guint k = 0; k <= i; k++)
-            engine_set_clear (&sets[k]);
-          g_free (sets);
-          return FALSE;
-        }
-    }
-  *out_sets = sets;
-  *out_n = n;
-  *out_input = input;
-  return TRUE;
-}
-
-/* A probe needs both the best-score threshold and gallery-frame agreement.
- * Experimental second chance is opt-in and never used to authorize feedback.
- * Historical score calibration predates reciprocal matching and the signed
- * preprocessing pipeline; unchanged numbers are not a FAR guarantee. */
-static gboolean
-probe_matches_gallery (const Egis0575MFeatureSet *probe,
-                       const Egis0575MFeatureSet *gallery,
-                       guint                     gallery_n,
-                       gboolean                  allow_second_chance,
-                       int                      *best_out)
-{
-  int best = 0;
-  guint agree = 0;
-
-  for (guint g = 0; g < gallery_n; g++)
-    {
-      int s = egis0575_m_score (probe, &gallery[g], NULL);
-
-      if (s > best)
-        best = s;
-      if (s >= EGIS0575_M_AGREE_SCORE)
-        agree++;
-    }
-
-  if (allow_second_chance &&
-      best >= EGIS0575_M_MATCH_THRESHOLD && agree < EGIS0575_M_AGREE_FRAMES)
-    {
-      guint relaxed = 0;
-
-      for (guint g = 0; g < gallery_n; g++)
-        if (egis0575_m_score_ex (probe, &gallery[g], NULL,
-                                 EGIS0575_M_SC_POS_TOL_PX,
-                                 EGIS0575_M_SC_ANGLE_TOL_DEG) >= EGIS0575_M_AGREE_SCORE)
-          relaxed++;
-
-      if (relaxed >= EGIS0575_M_AGREE_FRAMES)
-        {
-          fp_info ("Second chance: agree %u -> %u with relaxed tolerances (best %d)",
-                   agree, relaxed, best);
-          agree = relaxed;
-        }
-    }
-
-  if (best_out)
-    *best_out = best;
-  return best >= EGIS0575_M_MATCH_THRESHOLD && agree >= EGIS0575_M_AGREE_FRAMES;
 }
 
 /* Field diagnostics, counts only: no descriptor, coordinate or image
@@ -1460,70 +1008,6 @@ clear_background (FpDeviceEgis0575 *self)
   self->background_warmup_started_at = 0;
 }
 
-static gsize
-count_finger_pixels_raw (FpiUsbTransfer *transfer)
-{
-  gsize count = 0;
-
-  for (gsize i = 0; i < transfer->actual_length; i++)
-    {
-      guint8 val = transfer->buffer[i];
-      if (val > 15 && val < 150)
-        count++;
-    }
-
-  return count;
-}
-
-static gsize
-count_nonzero_bytes (FpiUsbTransfer *transfer)
-{
-  gsize nonzero = 0;
-
-  for (size_t i = 0; i < transfer->actual_length; i++)
-    if (transfer->buffer[i] != 0)
-      nonzero++;
-
-  return nonzero;
-}
-
-/* A frame whose every byte is identical (all-0x00 cold, all-0xFF broken
- * imaging) carries no structure. Healthy idle frames have a narrow but
- * non-zero spread, so uniformity is a clean "imaging is broken" signal. */
-static gboolean
-frame_is_uniform (FpiUsbTransfer *transfer)
-{
-  if (transfer->actual_length == 0)
-    return TRUE;
-
-  for (size_t i = 1; i < transfer->actual_length; i++)
-    if (transfer->buffer[i] != transfer->buffer[0])
-      return FALSE;
-
-  return TRUE;
-}
-
-/* Population standard deviation for the empirical background heuristic;
- * low spread alone does not prove absence of a finger. */
-static double
-frame_pixel_std (FpiUsbTransfer *transfer)
-{
-  double sum = 0.0, sq = 0.0;
-  gsize n = transfer->actual_length;
-
-  if (n == 0)
-    return 0.0;
-
-  for (gsize i = 0; i < n; i++)
-    {
-      double v = transfer->buffer[i];
-      sum += v;
-      sq += v * v;
-    }
-
-  return sqrt (fmax (sq / n - (sum / n) * (sum / n), 0.0));
-}
-
 static void
 settle_reference_clear (FpDeviceEgis0575 *self)
 {
@@ -1614,219 +1098,19 @@ update_warm_background (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer)
   return TRUE;
 }
 
-/* Debug sinks (PGM/raw dumps, metrics log) hold biometric data and can run
- * for hours on a forgotten session: every sink is written 0600 into 0700
- * dirs and capped at EGIS0575_DEBUG_MAX_FILES files (default 5000, ~26 MB
- * of raw frames) so disk usage is bounded. */
-#define EGIS0575_DEBUG_DUMP_MAX_FILES_DEFAULT 5000
-
-static guint
-debug_dump_max_files (void)
-{
-  const gchar *env = g_getenv ("EGIS0575_DEBUG_MAX_FILES");
-  guint64 v;
-
-  if (!env || !env[0])
-    return EGIS0575_DEBUG_DUMP_MAX_FILES_DEFAULT;
-
-  v = g_ascii_strtoull (env, NULL, 10);
-  return (v > 0 && v <= G_MAXUINT) ? (guint) v : EGIS0575_DEBUG_DUMP_MAX_FILES_DEFAULT;
-}
-
-/* Biometric sinks (frame dumps, verify images, metrics logs) must never be
- * briefly group/world-readable: g_file_set_contents() creates with
- * 0666 & ~umask (typically 0644) and only a later chmod tightens it. Create
- * with an owner-only mode up front and pin it with fchmod() while the file
- * is still empty, so the permissive window never holds fingerprint data. */
-static gboolean
-write_file_0600 (const gchar *path,
-                 gconstpointer data,
-                 gsize         len,
-                 GError      **error)
-{
-  const guchar *buf = data;
-  int fd = g_open (path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  gsize off = 0;
-
-  if (fd < 0)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "Failed to create %s: %s", path, g_strerror (errno));
-      return FALSE;
-    }
-
-  fchmod (fd, 0600);
-
-  while (off < len)
-    {
-      ssize_t n = write (fd, buf + off, len - off);
-
-      if (n < 0)
-        {
-          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                       "Failed to write %s: %s", path, g_strerror (errno));
-          close (fd);
-          return FALSE;
-        }
-      off += n;
-    }
-
-  close (fd);
-  return TRUE;
-}
-
-/* fopen("a") analogue for the metrics log: the append stream is created
- * owner-only from the very first line. */
-static FILE *
-append_file_0600 (const gchar *path)
-{
-  int fd = g_open (path, O_WRONLY | O_CREAT | O_APPEND, 0600);
-  FILE *f;
-
-  if (fd < 0)
-    return NULL;
-
-  fchmod (fd, 0600);
-  f = fdopen (fd, "a");
-  if (!f)
-    close (fd);
-  return f;
-}
-
-static void
-maybe_write_live_frame_pgm (FpImage *img)
-{
-  const gchar *path = g_getenv ("EGIS0575_LIVE_FRAME_PATH");
-  gchar header[64];
-  int header_len;
-  gsize data_len;
-  g_autofree gchar *buf = NULL;
-  g_autoptr(GError) error = NULL;
-
-  if (!path || !path[0])
-    return;
-
-  header_len = g_snprintf (header, sizeof (header), "P5 %u %u 255\n", img->width, img->height);
-  data_len = (gsize) img->width * img->height;
-  buf = g_malloc (header_len + data_len);
-  memcpy (buf, header, header_len);
-  memcpy (buf + header_len, img->data, data_len);
-
-  if (!write_file_0600 (path, buf, header_len + data_len, &error))
-    fp_dbg ("live frame write failed: %s", error->message);
-}
-
 static void
 dump_frame_if_requested (FpDeviceEgis0575 *self,
                          FpiUsbTransfer    *transfer,
                          gsize              nonzero)
 {
-  const gchar *dump_dir = g_getenv ("EGIS0575_FRAME_DUMP_DIR");
-  g_autofree gchar *path = NULL;
-  g_autofree gchar *base = NULL;
-  g_autoptr(GError) error = NULL;
-  guint cap = debug_dump_max_files ();
-
-  if (!dump_dir || dump_dir[0] == '\0')
-    return;
-
-  if (transfer->actual_length != EGIS0575_IMGSIZE)
-    return;
-
-  if (self->frame_counter >= cap)
-    {
-      if (self->frame_counter == cap)
-        {
-          fp_warn ("EH575 frame dump cap reached (%u files); skipping further frames", cap);
-          self->frame_counter++;   /* one-shot latch: warn only once */
-        }
-      return;
-    }
-
-  if (g_mkdir_with_parents (dump_dir, 0700) != 0)
-    {
-      fp_warn ("Failed to create EH575 frame dump dir: %s", dump_dir);
-      return;
-    }
-
-  base = g_strdup_printf ("%04u-%s-nonzero-%zu.bin",
-                          self->frame_counter++,
-                          packet_array_name (self->pkt_array),
-                          nonzero);
-  path = g_build_filename (dump_dir, base, NULL);
-
-  if (!write_file_0600 (path, transfer->buffer, transfer->actual_length, &error))
-    {
-      fp_warn ("Failed to dump EH575 frame to %s: %s", path, error->message);
-      return;
-    }
-
-  fp_dbg ("Dumped EH575 frame to %s", path);
+  egis0575_dump_raw_frame_if_requested (&self->frame_counter,
+                                        packet_array_name (self->pkt_array),
+                                        transfer,
+                                        nonzero);
 }
 
-static gboolean
-write_image_pgm (FpImage     *img,
-                 const gchar *path,
-                 GError     **error)
-{
-  gchar header[64];
-  int header_len;
-  gsize data_len;
-  g_autofree gchar *buf = NULL;
-
-  header_len = g_snprintf (header, sizeof (header), "P5 %u %u 255\n", img->width, img->height);
-  data_len = (gsize) img->width * img->height;
-  buf = g_malloc (header_len + data_len);
-  memcpy (buf, header, header_len);
-  memcpy (buf + header_len, img->data, data_len);
-
-  return write_file_0600 (path, buf, header_len + data_len, error);
-}
-
-static gboolean
-pgm_debug_enabled (void)
-{
-  const gchar *dir = g_getenv ("EGIS0575_PGM_DEBUG_DIR");
-
-  return dir && dir[0];
-}
-
-static void dump_verify_image (const gchar *kind, guint index, FpImage *img);
 static void close_poll_cb (FpDevice *dev, gpointer user_data);
 static void egis0575_finish_close (FpDevice *dev);
-
-static gboolean
-pgm_debug_control_active (void)
-{
-  const gchar *control_path = g_getenv ("EGIS0575_PGM_DEBUG_CONTROL");
-  g_autofree gchar *contents = NULL;
-  gsize len = 0;
-
-  if (!control_path || !control_path[0])
-    return TRUE;
-
-  if (!g_file_get_contents (control_path, &contents, &len, NULL) || len == 0)
-    return FALSE;
-
-  return contents[0] == '1' || contents[0] == 'f' || contents[0] == 'F' ||
-         g_str_has_prefix (contents, "running");
-}
-
-static guint
-pgm_debug_interval_ms (void)
-{
-  const gchar *value = g_getenv ("EGIS0575_PGM_DEBUG_INTERVAL_MS");
-  gint64 parsed;
-
-  if (!value || !value[0])
-    return 100;
-
-  parsed = g_ascii_strtoll (value, NULL, 10);
-  if (parsed < 1)
-    return 100;
-
-  return (guint) CLAMP (parsed, 1, 10000);
-}
 
 /*
  * ==================== Data processing ====================
@@ -1878,255 +1162,6 @@ finger_detected (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer)
          raw_finger_pixels >= EGIS0575_PRESENCE_MIN_RAW_FINGER_PIXELS;
 }
 
-/* Normalize the processed image into the polarity NBIS expects before applying
- * the Stage-2 quality gate.  The snapshot images are marked COLORS_INVERTED,
- * so the gate runs on the final resized output geometry that NBIS will
- * actually see. */
-static void
-normalize_snapshot_image_for_stage2 (FpImage *img)
-{
-  if (!(img->flags & FPI_IMAGE_COLORS_INVERTED))
-    return;
-
-  for (gsize i = 0; i < (gsize) img->width * img->height; i++)
-    img->data[i] = 0xff - img->data[i];
-
-  img->flags &= ~FPI_IMAGE_COLORS_INVERTED;
-}
-
-static guint
-histogram_percentile_value (const guint histogram[256],
-                            guint       total,
-                            guint       pct)
-{
-  guint target;
-  guint cumulative = 0;
-
-  if (total == 0)
-    return 0;
-
-  target = (guint) (((guint64) (total - 1) * pct) / 100);
-
-  for (guint i = 0; i < 256; i++)
-    {
-      cumulative += histogram[i];
-      if (cumulative > target)
-        return i;
-    }
-
-  return 255;
-}
-
-/* Offline testing (EH577) found the ImageMagick-like "stretch5" transform to be
- * the best visibility/minutiae tradeoff so far: map the 5th..99th percentile
- * range of the final normalized snapshot into 20..245. This improves ridge
- * contrast without the heavier local-normalization variants that risk creating
- * synthetic minutiae. The submitted image is intentionally the enhanced image so
- * libfprint/NBIS and saved capture PGMs see the same pixels. Return the
- * post-stretch ridge count using the same histogram and integer mapping. */
-static guint
-enhance_snapshot_image_stretch5 (FpImage *img,
-                                 guint   *out_p5,
-                                 guint   *out_p99)
-{
-  guint histogram[256] = { 0 };
-  guint8 lut[256];
-  guint total = img->width * img->height;
-  guint ridge = 0;
-  guint lo, hi;
-  guint in_range;
-  guint out_range = EGIS0575_ENHANCE_STRETCH_OUT_HI - EGIS0575_ENHANCE_STRETCH_OUT_LO;
-
-  if (total == 0)
-    return 0;
-
-  for (gsize i = 0; i < (gsize) total; i++)
-    histogram[img->data[i]]++;
-
-  lo = histogram_percentile_value (histogram, total, EGIS0575_ENHANCE_STRETCH_LO_PCT);
-  hi = histogram_percentile_value (histogram, total, EGIS0575_ENHANCE_STRETCH_HI_PCT);
-
-  if (out_p5)
-    *out_p5 = lo;
-  if (out_p99)
-    *out_p99 = hi;
-
-  if (hi <= lo || g_strcmp0 (g_getenv ("EGIS0575_DISABLE_STRETCH"), "1") == 0)
-    {
-      if (hi <= lo)
-        fp_dbg ("Skipping stretch5 enhancement due to flat histogram (lo=%u hi=%u)", lo, hi);
-      else
-        fp_dbg ("Skipping stretch5 enhancement because EGIS0575_DISABLE_STRETCH=1");
-      for (guint v = 0; v < EGIS0575_STAGE2_RIDGE_PIXEL_THRESHOLD; v++)
-        ridge += histogram[v];
-      return ridge;
-    }
-
-  in_range = hi - lo;
-  for (guint v = 0; v < G_N_ELEMENTS (lut); v++)
-    {
-      guint offset = CLAMP (v, lo, hi) - lo;
-
-      lut[v] = EGIS0575_ENHANCE_STRETCH_OUT_LO +
-               (offset * out_range + in_range / 2) / in_range;
-      if (lut[v] < EGIS0575_STAGE2_RIDGE_PIXEL_THRESHOLD)
-        ridge += histogram[v];
-    }
-  for (guint i = 0; i < total; i++)
-    img->data[i] = lut[img->data[i]];
-
-  fp_dbg ("Applied stretch5 enhancement: p%u=%u p%u=%u -> %u..%u",
-          EGIS0575_ENHANCE_STRETCH_LO_PCT,
-          lo,
-          EGIS0575_ENHANCE_STRETCH_HI_PCT,
-          hi,
-          EGIS0575_ENHANCE_STRETCH_OUT_LO,
-          EGIS0575_ENHANCE_STRETCH_OUT_HI);
-  return ridge;
-}
-
-typedef struct
-{
-  guint8 lo, mid, hi;
-} MedianTriple;
-
-static inline MedianTriple
-sort_three (guint8 a, guint8 b, guint8 c)
-{
-  guint8 lo = MIN (a, b), hi = MAX (a, b);
-  guint8 mid = MIN (hi, c);
-
-  return (MedianTriple) { MIN (lo, mid), MAX (lo, mid), MAX (hi, c) };
-}
-
-/* In three sorted rows, the two smallest row minima and the two largest
- * row maxima can be discarded. Only the middle of the three row medians
- * can affect the result alongside the remaining minimum and maximum. */
-static inline guint8
-median9 (const guint8 *top, const guint8 *center, const guint8 *bottom)
-{
-  MedianTriple a = sort_three (top[-1], top[0], top[1]);
-  MedianTriple b = sort_three (center[-1], center[0], center[1]);
-  MedianTriple c = sort_three (bottom[-1], bottom[0], bottom[1]);
-  guint8 lo = MAX (a.lo, MAX (b.lo, c.lo));
-  guint8 mid = sort_three (a.mid, b.mid, c.mid).mid;
-  guint8 hi = MIN (a.hi, MIN (b.hi, c.hi));
-
-  return sort_three (lo, mid, hi).mid;
-}
-
-/* In-place 3x3 median denoise. The press snapshot carries high-frequency
- * speckle that stretch5 then amplifies (a narrow p5..p99 range means a large
- * stretch gain, turning a few grey levels of sensor wobble into >25-level jumps
- * that the grain metric counts as noise). A median filter removes that speckle
- * while preserving ridge edges, so it runs *before* the stretch. Interior
- * pixels only; the 1px border is left untouched (the grain metric ignores it
- * too). Keep two original rows. The next row is still untouched. */
-static void
-denoise_snapshot_median3x3 (FpImage *img)
-{
-  guint w = img->width;
-  guint h = img->height;
-  guint8 rows[2][((EGIS0575_SENSOR_STRIDE_X + 3) / 4 * 4) * EGIS0575_RESIZE];
-
-  if (w < 3 || h < 3)
-    return;
-
-  g_return_if_fail (w <= sizeof rows[0]);
-  memcpy (rows[0], img->data, w);
-  for (guint y = 1; y + 1 < h; y++)
-    {
-      const guint8 *top = rows[(y - 1) % 2];
-      guint8 *center = rows[y % 2];
-      guint8 *out = img->data + y * w;
-      const guint8 *bottom = out + w;
-
-      memcpy (center, out, w);
-      for (guint x = 1; x + 1 < w; x++)
-        out[x] = median9 (top + x, center + x, bottom + x);
-    }
-  secure_wipe (rows, sizeof rows);
-}
-
-static guint
-stage2_grain_pct_x1000 (FpImage *img)
-{
-  guint w = img->width, h = img->height;
-  guint64 noisy_pixels = 0;
-  guint64 interior_pixels;
-
-  if (w < 3 || h < 3)
-    return G_MAXUINT;
-
-  interior_pixels = (guint64) (w - 2) * (h - 2);
-  for (guint y = 1; y + 1 < h; y++)
-    {
-      const guint8 *row = img->data + y * w;
-
-      for (guint x = 1; x + 1 < w; x++)
-        {
-          const guint8 *center = row + x;
-          guint8 med = median9 (center - w, center, center + w);
-
-          if (ABS ((gint) *center - med) > EGIS0575_STAGE2_GRAIN_DIFF_THRESHOLD)
-            noisy_pixels++;
-        }
-    }
-
-  return (guint) ((noisy_pixels * 100000ULL) / interior_pixels);
-}
-
-static gboolean
-stage2_minutiae_count (FpImage *img, guint *out_minutiae)
-{
-  MINUTIAE *minutiae = NULL;
-  g_autofree int *quality_map = NULL;
-  g_autofree int *direction_map = NULL;
-  g_autofree int *low_contrast_map = NULL;
-  g_autofree int *low_flow_map = NULL;
-  g_autofree int *high_curve_map = NULL;
-  g_autofree unsigned char *binarized = NULL;
-  g_autofree LFSPARMS *lfsparms = NULL;
-  int map_w = 0, map_h = 0;
-  int bw = 0, bh = 0, bd = 0;
-  int r;
-
-  lfsparms = g_memdup2 (&g_lfsparms_V2, sizeof (LFSPARMS));
-  lfsparms->remove_perimeter_pts = (img->flags & FPI_IMAGE_PARTIAL) ? TRUE : FALSE;
-
-  r = get_minutiae (&minutiae,
-                    &quality_map,
-                    &direction_map,
-                    &low_contrast_map,
-                    &low_flow_map,
-                    &high_curve_map,
-                    &map_w,
-                    &map_h,
-                    &binarized,
-                    &bw,
-                    &bh,
-                    &bd,
-                    img->data,
-                    img->width,
-                    img->height,
-                    8,
-                    img->ppmm,
-                    lfsparms);
-  if (r)
-    {
-      fp_warn ("Stage-2 minutiae scan failed, code %d", r);
-      if (minutiae)
-        free_minutiae (minutiae);
-      return FALSE;
-    }
-
-  *out_minutiae = minutiae ? minutiae->num : 0;
-  if (minutiae)
-    free_minutiae (minutiae);
-
-  return TRUE;
-}
-
 static gboolean
 stage2_snapshot_quality_ok (FpDeviceEgis0575 *self,
                             FpImage          *img,
@@ -2136,47 +1171,13 @@ stage2_snapshot_quality_ok (FpDeviceEgis0575 *self,
                             guint            *out_stretch_p5,
                             guint            *out_stretch_p99)
 {
-  guint grain_pct_x1000;
-  guint ridge_pixels;
-  guint minutiae = 0;
-  guint stretch_p5 = 0;
-  guint stretch_p99 = 0;
-
-  normalize_snapshot_image_for_stage2 (img);
-  denoise_snapshot_median3x3 (img);
-  ridge_pixels = enhance_snapshot_image_stretch5 (img, &stretch_p5, &stretch_p99);
-  grain_pct_x1000 = stage2_grain_pct_x1000 (img);
-
-  if (!stage2_minutiae_count (img, &minutiae))
-    {
-      if (out_grain_pct_x1000)
-        *out_grain_pct_x1000 = grain_pct_x1000;
-      if (out_ridge_pixels)
-        *out_ridge_pixels = ridge_pixels;
-      if (out_minutiae)
-        *out_minutiae = 0;
-      if (out_stretch_p5)
-        *out_stretch_p5 = stretch_p5;
-      if (out_stretch_p99)
-        *out_stretch_p99 = stretch_p99;
-      return FALSE;
-    }
-
-  if (out_grain_pct_x1000)
-    *out_grain_pct_x1000 = grain_pct_x1000;
-  if (out_ridge_pixels)
-    *out_ridge_pixels = ridge_pixels;
-  if (out_minutiae)
-    *out_minutiae = minutiae;
-  if (out_stretch_p5)
-    *out_stretch_p5 = stretch_p5;
-  if (out_stretch_p99)
-    *out_stretch_p99 = stretch_p99;
-
-  return grain_pct_x1000 < EGIS0575_STAGE2_GRAIN_PCT_X1000 &&
-         minutiae > EGIS0575_STAGE2_MIN_MINUTIAE &&
-         minutiae < EGIS0575_STAGE2_MAX_MINUTIAE &&
-         ridge_pixels > EGIS0575_STAGE2_MIN_RIDGE_PIXELS;
+  (void) self;
+  return egis0575_stage2_snapshot_quality_ok (img,
+                                              out_grain_pct_x1000,
+                                              out_ridge_pixels,
+                                              out_minutiae,
+                                              out_stretch_p5,
+                                              out_stretch_p99);
 }
 
 static gboolean
@@ -2335,62 +1336,6 @@ create_processed_snapshot (FpDeviceEgis0575 *self,
     return NULL;
 
   return fpi_image_resize (img, EGIS0575_RESIZE, EGIS0575_RESIZE);
-}
-
-static void
-image_basic_stats (FpImage *img,
-                   guint   *out_min,
-                   guint   *out_max,
-                   guint   *out_mean)
-{
-  gsize n = (gsize) img->width * img->height;
-  guint min = 255;
-  guint max = 0;
-  guint64 sum = 0;
-
-  for (gsize i = 0; i < n; i++)
-    {
-      guint v = img->data[i];
-      min = MIN (min, v);
-      max = MAX (max, v);
-      sum += v;
-    }
-
-  if (out_min)
-    *out_min = min;
-  if (out_max)
-    *out_max = max;
-  if (out_mean)
-    *out_mean = n ? (guint) (sum / n) : 0;
-}
-
-/* Aggregate tone of an accepted frame, numbers only: mean level and the
- * share of pixels pinned at the stretch rails. */
-static void
-image_tone_stats (FpImage *img,
-                  guint   *out_mean,
-                  guint   *out_low_rail_x1000,
-                  guint   *out_high_rail_x1000)
-{
-  gsize n = (gsize) img->width * img->height;
-  guint64 sum = 0;
-  gsize low = 0, high = 0;
-
-  for (gsize i = 0; i < n; i++)
-    {
-      guint v = img->data[i];
-
-      sum += v;
-      low += v <= EGIS0575_ENHANCE_STRETCH_OUT_LO;
-      high += v >= EGIS0575_ENHANCE_STRETCH_OUT_HI;
-    }
-
-  if (out_mean)
-    *out_mean = n ? (guint) (sum / n) : 0;
-  if (out_low_rail_x1000)
-    *out_low_rail_x1000 = n ? (guint) (low * 1000ULL / n) : 0;
-  if (out_high_rail_x1000)
-    *out_high_rail_x1000 = n ? (guint) (high * 1000ULL / n) : 0;
 }
 
 static void
@@ -2625,35 +1570,6 @@ restart_for_next_poll (FpDeviceEgis0575 *self,
                        const char       *reason)
 {
   restart_for_next_poll_delayed (self, ssm, dev, reason, 0);
-}
-
-/* Keep a candidate's verdict and score together: another probe's success
- * must never authorize teaching a higher-scoring, nonmatching candidate. */
-static const Egis0575MFeatureSet *
-select_matching_probe (const GPtrArray *probes,
-                       const Egis0575MFeatureSet *gallery, guint gallery_n,
-                       gboolean allow_second_chance, int *best_out)
-{
-  const Egis0575MFeatureSet *selected = NULL;
-  int best_matching = 0, best_overall = 0;
-
-  for (guint p = 0; p < probes->len; p++)
-    {
-      const Egis0575MFeatureSet *probe = g_ptr_array_index (probes, p);
-      int best = 0;
-      gboolean matches = probe_matches_gallery (probe, gallery, gallery_n,
-                                                allow_second_chance, &best);
-
-      best_overall = MAX (best_overall, best);
-      if (matches && (!selected || best > best_matching))
-        {
-          selected = probe;
-          best_matching = best;
-        }
-    }
-  if (best_out)
-    *best_out = selected ? best_matching : best_overall;
-  return selected;
 }
 
 static void
@@ -5750,25 +4666,6 @@ dev_enroll (FpDevice *dev)
     g_clear_pointer (&self->engine_enroll_payloads[i], g_bytes_unref);
 
   start_capture_action (dev);
-}
-
-/* Dump verify-time probes and the stored gallery to PGM files for offline
- * matcher analysis (EGIS0575_VERIFY_DUMP_DIR). */
-static void
-dump_verify_image (const gchar *kind, guint index, FpImage *img)
-{
-  const gchar *dir = g_getenv ("EGIS0575_VERIFY_DUMP_DIR");
-  g_autofree gchar *path = NULL;
-  g_autoptr(GError) error = NULL;
-
-  if (!dir || !dir[0])
-    return;
-
-  g_mkdir_with_parents (dir, 0700);
-
-  path = g_strdup_printf ("%s/%s-%03u.pgm", dir, kind, index);
-  if (!write_image_pgm (img, path, &error))
-    fp_warn ("verify dump: failed to write %s: %s", path, error->message);
 }
 
 static void

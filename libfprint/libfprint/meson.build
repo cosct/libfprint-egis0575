@@ -118,6 +118,9 @@ driver_sources = {
     'egis0570' : files('drivers/egis0570.c'),
     'egis0575' : files(
         'drivers/egis0575/egis0575.c',
+        'drivers/egis0575/egis0575-template.c',
+        'drivers/egis0575/egis0575-stage2.c',
+        'drivers/egis0575/egis0575-debug.c',
         'drivers/egis0575/egis0575-matcher.c',
         'drivers/egis0575/egis0575-engine.c',
         'drivers/egis0575/egis0575-quality.c',

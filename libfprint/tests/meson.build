@@ -359,6 +359,13 @@ foreach test_name: unit_tests
 
     basename = 'test-' + test_name
     test_sources = [basename + '.c']
+    if test_name == 'egis0575'
+        test_sources += files(
+            '../libfprint/drivers/egis0575/egis0575-template.c',
+            '../libfprint/drivers/egis0575/egis0575-stage2.c',
+            '../libfprint/drivers/egis0575/egis0575-debug.c',
+        )
+    endif
     if test_name in ['egis0575', 'egis0575-matcher']
         test_sources += files('../libfprint/drivers/egis0575/egis0575-matcher.c')
     endif

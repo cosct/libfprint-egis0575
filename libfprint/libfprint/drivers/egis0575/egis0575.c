@@ -2881,10 +2881,52 @@ engine_prepare_enroll_candidate (FpDeviceEgis0575           *self,
 }
 
 static GVariant *
+pack_engine_groups (Egis0575EFeatureSet *groups, int n_groups, Egis0575EngineInput input)
+{
+  GBytes *payloads[EGIS0575_E_ENROLL_MAX_SAMPLES] = { 0 };
+  guint n_payloads = 0;
+  GVariant *feats = NULL;
+
+  for (int i = 0; i < n_groups; i++)
+    {
+      Egis0575EFeatureSet *group = &groups[i];
+      Egis0575EFeatureSet stored = *group;
+
+      /* Merging aligns samples into a common coordinate system, and some
+       * features can land outside the model-5 image recorded in the payload.
+       * Keep only records the verifier can load. Preserve the original count
+       * on the owning set so cleanup still wipes the entire allocation. */
+      stored.count = 0;
+      for (int j = 0; j < group->count; j++)
+        {
+          const Egis0575EFeature *feature = &group->features[j];
+
+          if (feature->x >= 0 && feature->x < group->width &&
+              feature->y >= 0 && feature->y < group->height &&
+              feature->angle >= 0 && feature->angle < 360)
+            stored.features[stored.count++] = *feature;
+        }
+
+      if (stored.count < EGIS0575_ENGINE_STORED_MIN_FEATURES)
+        continue;
+      payloads[n_payloads] = engine_set_pack (&stored);
+      if (!payloads[n_payloads])
+        goto out;
+      n_payloads++;
+    }
+
+  feats = pack_engine_frames (payloads, n_payloads, input);
+
+out:
+  for (guint i = 0; i < n_payloads; i++)
+    g_bytes_unref (payloads[i]);
+  return feats;
+}
+
+static GVariant *
 engine_enroll_finalize_template (FpDeviceEgis0575 *self)
 {
   Egis0575EFeatureSet *frames = NULL, *groups = NULL;
-  GBytes *group_payloads[EGIS0575_E_ENROLL_MAX_SAMPLES] = { 0 };
   GVariant *feats = NULL;
   guint n_frames = 0;
   int n_groups = 0;
@@ -2904,30 +2946,15 @@ engine_enroll_finalize_template (FpDeviceEgis0575 *self)
       n_frames++;
     }
   if (valid && egis0575_e_enroll_finalize (frames, (int) n_frames,
-                                           &groups, &n_groups) == 0 &&
+                                            &groups, &n_groups) == 0 &&
       n_groups > 0 && n_groups <= EGIS0575_E_ENROLL_MAX_SAMPLES)
-    {
-      for (int i = 0; i < n_groups; i++)
-        {
-          group_payloads[i] = engine_set_pack (&groups[i]);
-          if (!group_payloads[i])
-            {
-              valid = FALSE;
-              break;
-            }
-        }
-      if (valid)
-        feats = pack_engine_frames (group_payloads, (guint) n_groups,
-                                    self->engine_enroll_input);
-    }
+    feats = pack_engine_groups (groups, n_groups, self->engine_enroll_input);
   for (guint i = 0; i < n_frames; i++)
     engine_set_clear (&frames[i]);
   g_free (frames);
   for (int i = 0; i < n_groups; i++)
     engine_set_clear (&groups[i]);
   g_free (groups);
-  for (int i = 0; i < n_groups; i++)
-    g_clear_pointer (&group_payloads[i], g_bytes_unref);
   return feats;
 }
 
